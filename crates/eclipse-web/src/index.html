@@ -649,6 +649,17 @@
   #tagfilter .tag:hover { color:var(--fg); }
   #tagfilter .tag.on { color:var(--fg); background:color-mix(in srgb, var(--accent) 26%, transparent);
     border-color:color-mix(in srgb, var(--accent) 45%, transparent); }
+  /* `#2994`: the project filter's row is the tag row's own shape — the same chips, the same
+     toggle — so a rail with both on reads as one control with two questions. */
+  #workspacefilter { display:flex; flex-wrap:wrap; gap:5px; padding:0 16px 8px; flex:none; }
+  #workspacefilter[hidden] { display:none; }
+  #workspacefilter .tag { font:10.5px/1.5 ui-monospace, monospace; padding:2px 7px; border-radius:6px;
+    color:var(--dim); background:color-mix(in srgb, var(--fg) 6%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 12%, transparent); cursor:pointer;
+    transition:color .13s ease, background .13s ease, border-color .13s ease; }
+  #workspacefilter .tag:hover { color:var(--fg); }
+  #workspacefilter .tag.on { color:var(--fg); background:color-mix(in srgb, var(--accent) 26%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 45%, transparent); }
   /* One control per row. The menu exists in the DOM whether or not it is open — a node built on
      hover cannot be reached by Tab — and the ⋮ stays invisible until the row is hovered, focused,
      or the menu is open. */
@@ -1649,6 +1660,10 @@
        narrows the rail to the sessions that carry it. The bar below appears only once a row is
        ticked, so a rail nobody is tidying looks exactly as it did. -->
   <div id="tagfilter" hidden></div>
+  <!-- `#2994`: the project filter, a row of chips like the tags above it: one per project a
+       session in this list recorded, and a row with no recorded workspace is kept by every one
+       of them. Hidden until there is more than nothing to choose between. -->
+  <div id="workspacefilter" hidden></div>
   <div id="bulkbar" hidden>
     <span class="count">none ticked</span>
     <button type="button" data-bulk="archive">archive</button>
@@ -2126,9 +2141,14 @@
   // something to show — a tag on a row, a session ticked — so an ordinary visit never sees either.
   const tagfilter = document.getElementById('tagfilter');
   const bulkbar = document.getElementById('bulkbar');
+  // `#2994`: the project filter's row, hidden the same way until a row records a workspace.
+  const workspacefilter = document.getElementById('workspacefilter');
   // Which tag the rail is filtered to, or `null`. One value, because one filter at a time is what
   // the filter means: picking a second tag replaces the first rather than narrowing further.
   let tagOnly = null;
+  // `#2994`: which project the rail is filtered to, or `null` for every project. A separate value
+  // from `tagOnly` on purpose — they answer different questions and are allowed to combine.
+  let workspaceOnly = null;
   const openbar = document.getElementById('open');
   const openname = document.getElementById('openname');
   const openlive = document.getElementById('openlive');
@@ -4209,6 +4229,11 @@
     // row like `cost` and `served`, so the filter is a comparison on the row and not a second
     // request: the list is already the store's list.
     li.dataset.tags = (s.tags || []).join(' ');
+    // `#2994`: the project this session ran in, and whether it recorded one at all. An empty
+    // string is a row with no recorded workspace, and it **matches every workspace** — the rule
+    // the server's column follows, so an upgrade does not empty the rail.
+    li.dataset.workspace = s.workspace || '';
+    li.dataset.noworkspace = s.workspace ? '0' : '1';
     const name = document.createElement('div');
     name.className = 'name';
     // `#1323`: the row is one line and the tail is cut, so the whole title lives here — the same
@@ -4473,9 +4498,11 @@
     // `#3016`: the tag filter narrows what the rail draws, and it is a filter over the rows that
     // are already here rather than a second request: `dataset.tags` is the space-joined list the
     // server sent with the row, so a tag with a space in it cannot exist and the match is exact.
-    const rows = tagOnly
-      ? master.filter(li => (li.dataset.tags || '').split(' ').includes(tagOnly))
-      : master;
+    // `#2994`: the project filter is the same kind of filter, over `dataset.workspace`, and a row
+    // that recorded no workspace (`noworkspace`) is kept — a NULL matches every workspace.
+    const rows = master.filter(li =>
+      (!tagOnly || (li.dataset.tags || '').split(' ').includes(tagOnly)) &&
+      (!workspaceOnly || li.dataset.noworkspace === '1' || li.dataset.workspace === workspaceOnly));
     if (!rows.length) {
       // A filter that matches nothing is a rail with nothing in it — not the previous draw, for
       // the same reason as above — and the chip row still says which filter is on.
@@ -4538,6 +4565,8 @@
         // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the
         // filter's own chips come from the same answer.
         (s.tags || []).join(' '),
+        // `#2994`: and the project, which the row carries and the filter's chips are built from.
+        s.workspace || '',
         s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : ''].join('\u001f'))
       .join('\u001e');
   }
@@ -4567,6 +4596,9 @@
     // everywhere stops being offered.
     rawRows = rows;
     paintTagFilter(rows);
+    // `#2994`: and the project filter's chips come from the same answer, one per workspace a
+    // session recorded, so the rail can be narrowed to one project without a second request.
+    paintWorkspaceFilter(rows);
     master = rows.map(sessionRow);
     groupList();
     markActive();
@@ -4683,6 +4715,49 @@
     const name = chip.dataset.tag;
     tagOnly = tagOnly === name ? null : name;
     paintTagFilter(rawRows);
+    groupList();
+    markActive();
+  });
+
+  // `#2994`: the projects the rail is filtered to. Built the same way as the tag chips — from the
+  // list the server just answered with, so a project whose last session was deleted stops being
+  // offered without a second request — and drawn one chip per project a session recorded. A row
+  // with no recorded workspace carries no chip and is kept by every filter (a NULL matches every
+  // workspace), so an install upgraded a minute ago still shows its whole history.
+  function paintWorkspaceFilter(rows) {
+    const names = new Set();
+    for (const s of (rows || [])) if (s.workspace) names.add(s.workspace);
+    // A filter whose project has no sessions left clears itself: the chip it was clicked on is
+    // gone, and a filter with no chip on screen is a rail with no way back.
+    if (workspaceOnly && !names.has(workspaceOnly)) workspaceOnly = null;
+    if (!names.size) {
+      workspacefilter.hidden = true;
+      workspacefilter.replaceChildren();
+      return;
+    }
+    const out = [];
+    for (const name of [...names].sort()) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag' + (workspaceOnly === name ? ' on' : '');
+      chip.dataset.workspace = name;
+      // A path is long; the tail names it in the rail and the whole one is in the tooltip.
+      const tail = name.split('/').filter(Boolean).pop() || name;
+      chip.textContent = tail;
+      chip.title = workspaceOnly === name
+        ? 'clear the project filter (every project)'
+        : 'show only sessions from ' + name;
+      chip.setAttribute('aria-pressed', workspaceOnly === name ? 'true' : 'false');
+      out.push(chip);
+    }
+    workspacefilter.replaceChildren(...out);
+    workspacefilter.hidden = false;
+  }
+  workspacefilter.addEventListener('click', ev => {
+    const chip = ev.target.closest('.tag');
+    if (!chip) return;
+    workspaceOnly = workspaceOnly === chip.dataset.workspace ? null : chip.dataset.workspace;
+    paintWorkspaceFilter(rawRows);
     groupList();
     markActive();
   });

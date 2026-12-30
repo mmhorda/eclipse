@@ -978,6 +978,11 @@ enum SessionsCmd {
         /// Show only sessions carrying this tag (`#3016`)
         #[arg(long)]
         tag: Option<String>,
+        /// Show only sessions recorded in this project (`#2994`). Defaults to the workspace this
+        /// command runs in; `any` lists every project's sessions, and a row with no recorded
+        /// workspace matches every project.
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Print a session transcript
     Show {
@@ -4728,16 +4733,20 @@ async fn check_config(
     )
 }
 
-/// The session `--continue` should reopen: the most recently touched one for this profile.
+/// The session `--continue` should reopen: the most recently touched one **in this workspace**.
 ///
 /// A subagent's session is never it: the child of the last run is newer than the conversation
 /// that started it, and continuing it would put the user inside a job they never typed.
 ///
-/// Deliberately *not* workspace-scoped: the store does not record which workspace a session was
-/// used in, and guessing from the preview would be worse than saying so. One workspace, one
-/// history — until a `workspace` column exists.
+/// `#2994`: since the store records the project a session ran in, this is scoped to it — the
+/// column exists so that `-c` in project A reopens A's newest session instead of yesterday's in
+/// project B. **A row with no recorded workspace matches every workspace** (`SessionInfo::
+/// in_workspace`): one written before the column existed, and one with no project of its own, so
+/// nothing disappears from `-c` after the upgrade. The filter runs first and the newest match
+/// wins, which is the simpler of the two rules the issue offers.
 fn newest_session(cfg: &Config) -> Result<String> {
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let workspace = cfg.workspace_root(&process_env).display().to_string();
     let mut sessions = store.list()?;
     // A subagent is a child of a conversation, and an `api` session is a headless call: neither is
     // something a person typed, so `--continue` must not open one. Without the second filter a
@@ -4747,9 +4756,12 @@ fn newest_session(cfg: &Config) -> Result<String> {
             && !s.is_flare()
             && !s.is_bot()
             && s.origin != SessionStore::API_ORIGIN
+            && s.in_workspace(&workspace)
     });
     if sessions.is_empty() {
-        anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
+        anyhow::bail!(
+            "no sessions to continue in {workspace} yet — send a message first, or drop --continue"
+        );
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
     Ok(sessions.remove(0).id)
@@ -6570,7 +6582,11 @@ async fn real_main() -> Result<()> {
                 // store has to be told where those live.
                 .with_attachments_root(cfg.attachments_dir(&process_env));
             match action {
-                SessionsCmd::List { archived, tag } => {
+                SessionsCmd::List {
+                    archived,
+                    tag,
+                    workspace,
+                } => {
                     // `--archived` is the same listing with the filed-away rows back in it, marked:
                     // a second method would be a second ordering rule (`#240`). `#1494`: a lane's
                     // conversation is one of these rows, badged rather than filtered out.
@@ -6578,6 +6594,19 @@ async fn real_main() -> Result<()> {
                         store.list_all_with_archived()?
                     } else {
                         store.list_all()?
+                    };
+                    // `#2994`: the project filter. Only an explicit `--workspace` filters: the bare
+                    // listing has always shown every session in the store, and a listing that
+                    // quietly hid another project's rows would be a listing that lies about what
+                    // is on disk. `--workspace <path>` asks for one project's history, and a row
+                    // with no recorded workspace matches every one of them.
+                    let want = match workspace.as_deref() {
+                        Some("any") | None => None,
+                        Some(other) => Some(other.to_string()),
+                    };
+                    let list: Vec<_> = match want.as_deref() {
+                        Some(w) => list.into_iter().filter(|s| s.in_workspace(w)).collect(),
+                        None => list,
                     };
                     // `#3016`: `--tag` filters the same listing rather than asking the store for a
                     // second one — the order stays the one ordering rule, and a tag nobody carries
@@ -6593,11 +6622,15 @@ async fn real_main() -> Result<()> {
                         None => list,
                     };
                     if list.is_empty() {
-                        match tag.as_deref() {
-                            Some(want) => {
+                        match (tag.as_deref(), &want) {
+                            (Some(want), _) => {
                                 println!("no sessions tagged `{want}` in {}", store.dir().display())
                             }
-                            None => println!("no sessions in {}", store.dir().display()),
+                            (None, Some(w)) => println!(
+                                "no sessions in workspace `{w}` in {}",
+                                store.dir().display()
+                            ),
+                            (None, None) => println!("no sessions in {}", store.dir().display()),
                         }
                     }
                     for s in list {
@@ -6658,8 +6691,19 @@ async fn real_main() -> Result<()> {
                             ),
                             _ => String::new(),
                         };
+                        // `#2994`: the project the session ran in, drawn as its last path segment —
+                        // a whole root is longer than a rail row can carry, and the tail is the
+                        // part that names it. Absent for a row with no recorded workspace (`-`
+                        // would read as "none", which is not what NULL means: it means *every*).
+                        let workspace = match s.workspace.as_deref() {
+                            Some(w) => {
+                                let tail = w.trim_end_matches('/').rsplit('/').next().unwrap_or(w);
+                                format!("  {}", style.dim(&format!("[{tail}]")))
+                            }
+                            None => String::new(),
+                        };
                         println!(
-                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}{tagged}",
+                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}{workspace}{tagged}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,

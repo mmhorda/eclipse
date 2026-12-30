@@ -4433,7 +4433,12 @@ impl Agent {
         let store = SessionStore::new(cfg.sessions_dir(env)?)
             // `#1396`: the pictures live under the workspace, not beside the sessions, so the
             // store is told where they are instead of guessing it at delete time.
-            .with_attachments_root(cfg.attachments_dir(env));
+            .with_attachments_root(cfg.attachments_dir(env))
+            // `#2994`: and the same workspace is what a session row records, so `--continue` and
+            // the rail can tell one project's history from another's. `workspace` above is
+            // `Config::workspace_root` — the directory the file tools are confined to, so a
+            // session and the files it wrote name one directory.
+            .in_workspace(Some(workspace.clone()));
         let loop_hooks = crate::hooks::from_config_reporting(cfg, &store, reporting)?;
         let mut registry = registry_sharing_model(
             cfg,

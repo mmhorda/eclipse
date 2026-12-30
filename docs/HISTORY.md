@@ -37,7 +37,7 @@ issue; nothing in this file is work to pick up by reading it.
 | **M25** | shipped, **partial** | channels are hardcoded, not plugins; no `--repair` for a stopped endpoint (`#3006`) |
 | M12 | done | aux tokens counted nowhere; no `[provider.roles]` (`#3007`); no per-turn model selection (`#3000`) |
 | M13 | done | no waiting-approval count on the dashboard, no resume from the panel (`#3008`) |
-| M17 | done | no `workspace` column on a session (`#2994`) |
+| M17 | done | nothing outstanding — a session records its `workspace` (`#2994`) |
 | M18 | done | `--dry-run` cannot show what is new; held-run check is a snapshot (`#3018`) |
 | M19 | done | `/clear`, `/resume`, `/model` missing from the plain REPL; no argument completion (`#3009`) |
 | M20 | done | no wildcard but a trailing `*`; `tool_search` ignores parameter descriptions (`#3010`) |
@@ -235,9 +235,10 @@ a `[user]` overlay that differs per profile *surface* (CLI vs dashboard) — the
 today, **deliberate, not filed**; and a `MEMORY.md` conflict strategy beyond "last writer wins
 inside the lock" (no merging, no provenance) — **deliberate, not filed.**
 
-## M17 — Resume and switch sessions — DONE (workspace scoping open, `#2994`)
+## M17 — Resume and switch sessions — DONE
 
-**Done.** `eclipse -c` reopens the most recently used session for the profile; `/resume` lists
+**Done.** `eclipse -c` reopens the most recently used session for the profile **in this
+workspace** (`#2994`); `/resume` lists
 the recent ones in the interface (age, size, id) and switches without a restart; `/new` starts a
 fresh session; `sessions show <id> --last N` is the look-before-you-switch.
 
@@ -257,11 +258,15 @@ Decisions:
   `✗ … the run was interrupted` and opening the session warns once.
 
 **Not done, deliberately:**
-- **Workspace scoping.** "Most recent across two projects is a coin flip" stands: the `sessions`
-  table has no `workspace` column, and `--continue` says it is per profile rather than guessing
-  from a preview. Adding the column is a small migration, but old rows would have no value, so
-  the rule needs deciding (probably: an unknown workspace matches, and the newest matching row
-  wins) rather than being bolted on. **Still open — filed as `#2994`.**
+- ~~**Workspace scoping.**~~ — **since done** by `#2994`. The `sessions` table carries a nullable
+  `workspace` column, stamped with the canonical root (`[tools] workspace_root` when set, else the
+  process cwd — the same rule the file tools use) when a row is created. `-c` filters on it,
+  `sessions list` prints it and takes `--workspace`, and the dashboard's rail filters on it with a
+  chip row. **The rule for `NULL`, decided rather than inferred:** a `NULL` row matches **every**
+  workspace — a row written before the column existed, and a session with no project of its own
+  (`origin = 'api'`, a `subagent:` or `flare:` child). The filter runs first and the newest
+  matching row wins, so no install looks empty the morning after the upgrade. Stated in
+  `docs/USER.md`.
 - ~~**The dashboard has no session list.**~~ — **since done** by M23: the rail is built from
   `GET /api/sessions` and carries pin, rename, archive and delete (`#240`, `#2701`).
 - **`eclipse resume` as a subcommand.** `-c` covers it; a second spelling of the same thing is

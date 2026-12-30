@@ -5592,6 +5592,8 @@ eclipse sessions tag <id> release           # a label on the session; many per s
 eclipse sessions tag <id> release --remove  # take it off again
 eclipse sessions tags                       # every tag, and how many sessions carry it
 eclipse sessions list --tag release         # the same list, narrowed to one tag
+eclipse sessions list --workspace /path     # only sessions recorded in that project (#2994)
+eclipse sessions list --workspace any       # every project's sessions, ignoring the filter
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
@@ -5613,8 +5615,23 @@ the same ones a terminal would save. Ticking a row's box brings up a bar over th
 a single-id press would get, and the bar says how many went and how many were refused.
 
 **Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
-used session for this profile — no id to remember. `-s <id>` is still the precise form, and
-`-c run "…"` continues the newest session for a single prompt.
+used session for this profile **in this workspace** — no id to remember. `-s <id>` is still the
+precise form, and `-c run "…"` continues the newest session for a single prompt.
+
+**A session records the project it ran in (`#2994`).** The `sessions` table has a nullable
+`workspace` column, stamped when the row is created with the canonical workspace root — `[tools]
+workspace_root` when it is set, else the process cwd, the same answer the file tools are confined
+to. `-c` filters on it, so `-c` in one project reopens that project's newest session instead of
+yesterday's in another; `sessions list` prints it as `[<last segment>]` beside the row and takes
+`--workspace <path>`, with `--workspace any` for every project at once; and the dashboard's
+`GET /api/sessions` carries it per row so the rail filters on it with a chip per project.
+
+**The rule for a row with no workspace — decided, not inferred.** A `NULL` workspace **matches
+every workspace**: the filter runs first and the newest matching row wins. Two kinds of row are
+`NULL` — one written before the column existed (so nothing disappears from `-c` the morning after
+an upgrade, and no install looks empty), and one with no project of its own: `origin = 'api'` and
+a `subagent:` or `flare:` child. A session a person or a bot held gets the workspace; a child does
+not inherit one rather than inherit a guess.
 
 **`-s` opens one session or says which one it means — it never creates.** An id the store does not
 hold stops the CLI before it draws anything: a non-zero exit and one line carrying the id in full,

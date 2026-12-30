@@ -11952,3 +11952,131 @@ fn a_resize_re_cuts_the_approval_menu_it_cut_when_the_prompt_opened() {
         screen.lock().unwrap()
     );
 }
+
+/// `#2994`: a session records the project it ran in, so `-c` in one project reopens that project's
+/// newest session and never another's — the coin flip the issue names. A session written before
+/// the column existed has no workspace, and **that matches every workspace**, so an upgrade does
+/// not empty `-c`.
+#[test]
+fn continue_reopens_this_projects_newest_session_and_never_anothers() {
+    use eclipse_core::message::Message;
+    use eclipse_core::session::SessionStore;
+    let home = tempfile::tempdir().unwrap();
+    let project_a = home.path().join("project-a");
+    let project_b = home.path().join("project-b");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::create_dir_all(&project_b).unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let dir = home.path().join(".eclipse/state/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    // One session written in each project, through the store a run writes with: the canonical
+    // workspace root — no `[tools] workspace_root` here, so it is the process cwd.
+    let in_project = |cwd: &std::path::Path| {
+        SessionStore::new(dir.clone()).in_workspace(Some(cwd.to_path_buf()))
+    };
+    let a = in_project(&project_a);
+    let a_id = a.new_id();
+    a.append(&a_id, &Message::user("from project a")).unwrap();
+    // B's row is the newer one — it is written second, so it is newer or ties and wins the
+    // `rowid DESC` tiebreak — and a workspace-blind `-c` from A would reopen it.
+    let b = in_project(&project_b);
+    let b_id = b.new_id();
+    b.append(&b_id, &Message::user("from project b")).unwrap();
+
+    // A listing filtered to one project names only that project's session.
+    let only_a = stdout(&run(
+        home.path(),
+        &[
+            "sessions",
+            "list",
+            "--workspace",
+            project_a.to_str().unwrap(),
+        ],
+    ));
+    let only_b = stdout(&run(
+        home.path(),
+        &[
+            "sessions",
+            "list",
+            "--workspace",
+            project_b.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        only_a.lines().count(),
+        1,
+        "A's listing names A's session alone: {only_a}"
+    );
+    assert_eq!(
+        only_b.lines().count(),
+        1,
+        "B's listing names B's session alone: {only_b}"
+    );
+    assert!(only_a.contains(&a_id), "{only_a}");
+    assert!(only_b.contains(&b_id), "{only_b}");
+    // The listing draws the workspace as a column, so a row says which project it belongs to.
+    assert!(
+        only_a.contains("project-a"),
+        "the listing draws the workspace each row is in: {only_a}"
+    );
+    assert!(
+        !only_a.contains("project-b"),
+        "and never the other project's: {only_a}"
+    );
+    // `--workspace any` is the explicit opt-out: both projects.
+    let both = stdout(&run(
+        home.path(),
+        &["sessions", "list", "--workspace", "any"],
+    ));
+    assert!(
+        both.contains(&a_id) && both.contains(&b_id),
+        "`any` lists every project: {both}"
+    );
+
+    // `-c` from A reopens A's session, not B's — the newest match *in this workspace*, where B's
+    // is the newer row overall. The provider is unreachable, so the run fails after the session
+    // is chosen; what is asserted is which session it chose.
+    let from_a = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--continue", "run", "next"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .current_dir(&project_a)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&from_a.stderr).into_owned();
+    assert!(
+        !err.contains("no sessions to continue"),
+        "-c from A must find A's own session, though B's is the newer row: {err}"
+    );
+    let a_after = a.load(&a_id).unwrap();
+    assert!(
+        a_after.len() >= 2,
+        "the continued turn was appended to A's session: {a_after:?}"
+    );
+    assert_eq!(
+        b.load(&b_id).unwrap().len(),
+        1,
+        "B's session was left alone"
+    );
+
+    // A session with no recorded workspace — the shape of every row written before the column
+    // existed — is found in every workspace, so the upgrade empties nobody's `-c`. A bare store
+    // that was never told a project writes exactly that row.
+    let bare = SessionStore::new(dir.clone());
+    let legacy = bare.new_id();
+    bare.append(&legacy, &Message::user("from before")).unwrap();
+    for (cwd, what) in [(&project_a, "project-a"), (&project_b, "project-b")] {
+        let listed = stdout(&run(
+            home.path(),
+            &["sessions", "list", "--workspace", cwd.to_str().unwrap()],
+        ));
+        assert!(
+            listed.contains(&legacy),
+            "a NULL workspace matches {what} too: {listed}"
+        );
+    }
+}

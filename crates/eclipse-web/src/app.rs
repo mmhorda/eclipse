@@ -3149,6 +3149,12 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         // would make the page branch) — an empty list for the ordinary session,
                         // which is what the row draws nothing for.
                         "tags": tags.get(&s.id).cloned().unwrap_or_default(),
+                        // `#2994`: the project this session ran in, so the rail can filter on it.
+                        // `null` for a row with no recorded workspace — one written before the
+                        // column existed, or an `api` / subagent / flare child — and **a null
+                        // matches every workspace**: the rail's filter keeps null rows, so nothing
+                        // disappears from the rail after an upgrade.
+                        "workspace": s.workspace,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -16043,9 +16049,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the\n        // filter's own chips come from the same answer.\n        (s.tags || []).join(' '),\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the\n        // filter's own chips come from the same answer.\n        (s.tags || []).join(' '),\n        // `#2994`: and the project, which the row carries and the filter's chips are built from.\n        s.workspace || '',\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), `#3008`'s waiting count and `#3016`'s tags"
+            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), `#3008`'s waiting count, `#3016`'s tags and `#2994`'s workspace"
         );
         let compare = body
             .lines()
@@ -26556,6 +26562,76 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(store.session_tags(&plain).unwrap().is_empty());
+    }
+
+    /// `#2994`: `GET /api/sessions` carries the workspace per row, and the rail filters on it with
+    /// no second request — the row carries it and a chip row is built from the same answer.
+    #[tokio::test]
+    async fn the_rail_carries_the_workspace_and_filters_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        // A row written by a store that knows its project, and one written by a bare store — the
+        // shape of every row from before the column existed.
+        let known = SessionStore::new(dir.path().join("sessions"))
+            .in_workspace(Some(std::path::PathBuf::from("/tmp/some-project")));
+        let id = known.new_id();
+        known.append(&id, &Message::user("hi")).unwrap();
+        let loose = store.new_id();
+        store.append(&loose, &Message::user("hi")).unwrap();
+        let app = router(st);
+
+        let listed = body_text(
+            app.oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        let mine = rows
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .expect("the row that recorded a workspace");
+        assert_eq!(
+            mine["workspace"],
+            json!("/tmp/some-project"),
+            "the row carries the project it ran in: {mine}"
+        );
+        let other = rows
+            .iter()
+            .find(|r| r["id"] == json!(loose))
+            .expect("the row with no recorded workspace");
+        assert!(
+            other["workspace"].is_null(),
+            "a row with no recorded workspace is null, not a guess: {other}"
+        );
+
+        // The page keeps it on the row and filters on it, and a null matches every workspace.
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(
+            row_fn.contains("li.dataset.workspace = s.workspace || ''"),
+            "the row keeps the workspace the server sent: {row_fn}"
+        );
+        let group = function_body(INDEX_HTML, "groupList").expect("groupList");
+        assert!(
+            group.contains(
+                "li.dataset.noworkspace === '1' || li.dataset.workspace === workspaceOnly"
+            ),
+            "the filter is a comparison on the row, and a null matches every workspace: {group}"
+        );
+        assert!(
+            INDEX_HTML.contains("function paintWorkspaceFilter(rows)"),
+            "the chip row is drawn from the list the server answered with"
+        );
+        assert!(
+            INDEX_HTML.contains("chip.dataset.workspace = name;"),
+            "a chip names the project it filters to"
+        );
+        let sig = function_body(INDEX_HTML, "listSignature").expect("listSignature");
+        assert!(
+            sig.contains("s.workspace || ''"),
+            "a row that gained a workspace has to redraw: {sig}"
+        );
     }
 
     /// `#3016`: the rail filters on the tag without asking the server again — the row carries the

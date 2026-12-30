@@ -165,6 +165,12 @@ pub struct SessionInfo {
     /// session that has never settled a turn, or one written before this was recorded — which
     /// every surface draws as no marker, never as a problem.
     pub verdict: Option<crate::verdict::TurnVerdict>,
+    /// `#2994`: the project this session ran in — `[tools] workspace_root` when set, else the
+    /// process cwd, the same rule the file tools use. `None` for a row written before this column
+    /// existed, and for a session that has no workspace of its own (`api`, a subagent/flare
+    /// child). A `NULL` row **matches every workspace**: the filter asks "is this session's
+    /// workspace either mine or unrecorded", so nothing disappears after an upgrade.
+    pub workspace: Option<String>,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -295,6 +301,21 @@ impl SessionInfo {
     /// Whether this session is one worker of a flare run rather than a conversation.
     pub fn is_flare(&self) -> bool {
         self.flare().is_some()
+    }
+
+    /// Whether this row was written in `workspace` (`#2994`).
+    ///
+    /// **The rule for `NULL`:** a row that recorded no workspace — one written before the column
+    /// existed, or one with no project of its own — **matches every workspace**. The upgrade
+    /// therefore empties nobody's `--continue` and no install reads as empty the morning after the
+    /// new build. Pass the canonical root (`Config::workspace_root`: `[tools] workspace_root` when
+    /// set, else the process cwd), the same answer the column was stamped from, or two spellings
+    /// of one directory would not match.
+    pub fn in_workspace(&self, workspace: &str) -> bool {
+        match self.workspace.as_deref() {
+            Some(recorded) => recorded == workspace,
+            None => true,
+        }
     }
 
     /// [`label`](Self::label), with `[subagent · route]` in front of a child's, `[bot · name]` in
@@ -610,6 +631,13 @@ pub struct SessionStore {
     /// [`SessionStore::with_attachments_root`]; without it `delete` falls back to the legacy
     /// sibling guess, which is all a bare store can honestly do.
     attachments_root: Option<PathBuf>,
+    /// The project a session written through this store belongs to (`#2994`).
+    ///
+    /// Set with [`SessionStore::in_workspace`] by a caller that has a `Config`; a bare store has
+    /// none, so its sessions record no workspace — the honest answer for a store that was never
+    /// told which project it is writing for. `None` here and an unrecorded `NULL` column are the
+    /// same thing on purpose: `NULL` matches every workspace.
+    workspace: Option<String>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -1065,6 +1093,8 @@ fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
         // Same rule as the cost above, for the same reason: a verdict nobody can read is not one.
         verdict: verdict.and_then(|s| serde_json::from_str(&s).ok()),
+        // `#2994`: the project row, as written. `NULL` reads as "unrecorded" — never as a guess.
+        workspace: r.get(10)?,
     })
 }
 
@@ -1101,6 +1131,7 @@ impl SessionStore {
                 std::sync::Mutex::new(std::collections::HashMap::new()),
             ),
             attachments_root: None,
+            workspace: None,
         }
     }
 
@@ -1122,6 +1153,33 @@ impl SessionStore {
     pub fn with_attachments_root(mut self, root: Option<PathBuf>) -> Self {
         self.attachments_root = root;
         self
+    }
+
+    /// Tell the store which project its sessions belong to (`#2994`).
+    ///
+    /// Takes the canonical workspace root — `Config::workspace_root`, the same answer the file
+    /// tools are confined to, so a session's column and the files it wrote name one directory.
+    /// A caller that has no `Config`, and every test that builds a bare store, leaves it unset and
+    /// records no workspace, which is a `NULL` row: one that matches every workspace.
+    pub fn in_workspace(mut self, root: Option<PathBuf>) -> Self {
+        self.workspace = root.map(|p| p.to_string_lossy().into_owned());
+        self
+    }
+
+    /// The workspace to stamp on a row of this `origin`, or `None` for one that has none of its
+    /// own (`#2994`).
+    ///
+    /// A session a person or a bot held belongs to the project this store was told about. A
+    /// subagent or flare child (`subagent:…`, `flare:…`) and an API call (`api`) have no project
+    /// of their own — the issue's own rule — so they stay `NULL` rather than inherit a guess.
+    fn workspace_for_origin(&self, origin: &str) -> Option<&str> {
+        if origin == Self::API_ORIGIN
+            || origin.starts_with(SUBAGENT_ORIGIN)
+            || origin.starts_with(FLARE_ORIGIN)
+        {
+            return None;
+        }
+        self.workspace.as_deref()
     }
 
     pub fn dir(&self) -> &Path {
@@ -1237,10 +1295,14 @@ impl SessionStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                 VALUES (?1, ?2, ?2, 0, 'native')
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![goal.session, goal.created_ms],
+                params![
+                    goal.session,
+                    goal.created_ms,
+                    self.workspace_for_origin("native")
+                ],
             )
             .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             tx.execute(
@@ -1288,10 +1350,10 @@ impl SessionStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                 VALUES (?1, ?2, ?2, 0, 'native')
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![session, now as i64],
+                params![session, now as i64, self.workspace_for_origin("native")],
             )
             .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             tx.execute(
@@ -1568,10 +1630,10 @@ impl SessionStore {
         self.with_db(|db| {
             db.conn
                 .execute(
-                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                     VALUES (?1, ?2, ?2, 0, 'native')
+                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin, workspace)
+                     VALUES (?1, ?2, ?2, 0, 'native', ?3)
                      ON CONFLICT(id) DO NOTHING",
-                    params![id, now],
+                    params![id, now, self.workspace_for_origin("native")],
                 )
                 .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
             Ok(())
@@ -1970,12 +2032,16 @@ impl SessionStore {
         let seq = self.with_db(|db| {
             let tx = db.conn.transaction()?;
             // The session row first: the foreign key on `messages` is immediate, and a
-            // message cannot be inserted before the thing it belongs to exists.
+            // message cannot be inserted before the thing it belongs to exists. The row written
+            // here is a person's session, so it records the project it was typed in (`#2994`) —
+            // the same stamp `begin_row` puts on the row `append` creates.
+            let workspace = self.workspace_for_origin("native");
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, 'native')
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, 'native', ?3)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, now],
+                params![id, now, workspace],
             )?;
             let seq: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE session_id = ?1",
@@ -2452,11 +2518,13 @@ impl SessionStore {
             if let Some(id) = found {
                 return Ok(id);
             }
+            let workspace = self.workspace_for_origin(&origin);
             tx.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                  ON CONFLICT(id) DO NOTHING",
-                params![candidate, now_ms() as i64, origin],
+                params![candidate, now_ms() as i64, origin, workspace],
             )?;
             tx.commit()?;
             Ok(candidate.clone())
@@ -2577,10 +2645,16 @@ impl SessionStore {
                 Some(id) => id,
                 None => {
                     tx.execute(
-                        "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                         VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                        "INSERT INTO sessions
+                             (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                         VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                          ON CONFLICT(id) DO NOTHING",
-                        params![candidate, now_ms() as i64, origin],
+                        params![
+                            candidate,
+                            now_ms() as i64,
+                            origin,
+                            self.workspace_for_origin(&origin)
+                        ],
                     )?;
                     candidate.clone()
                 }
@@ -2616,12 +2690,14 @@ impl SessionStore {
     fn begin_row(&self, id: &str, origin: &str) -> Result<()> {
         validate_id(id)?;
         let now = now_ms() as i64;
+        let workspace = self.workspace_for_origin(origin);
         self.with_db(|db| {
             db.conn.execute(
-                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
-                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                "INSERT INTO sessions
+                     (id, created_ms, updated_ms, title, preview, messages, origin, workspace)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3, ?4)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, now, origin],
+                params![id, now, origin, workspace],
             )?;
             Ok(())
         })
@@ -4276,7 +4352,7 @@ impl SessionStore {
             // which conversation is actually the later one.
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost,
-                        last_verdict
+                        last_verdict, workspace
                    FROM sessions
                   WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
                   ORDER BY pinned DESC, updated_ms DESC, rowid DESC",
@@ -4324,7 +4400,7 @@ impl SessionStore {
                 .query_row(
                     &format!(
                         "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived,
-                                last_cost, last_verdict
+                                last_cost, last_verdict, workspace
                            FROM sessions
                           WHERE {structural} OR COALESCE(title, '') LIKE ?3 ESCAPE '\\'
                           ORDER BY CASE WHEN {structural} THEN 0 ELSE 1 END,
@@ -4904,6 +4980,13 @@ impl Db {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN last_verdict TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#2994`: which project a session belongs to. Additive and nullable — an old row
+            // keeps `NULL`, and `NULL` matches every workspace (see `SessionStore::workspace_of`),
+            // so no install looks empty after the upgrade and no row is rewritten to guess.
+            if !has_column(&tx, "sessions", "workspace").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN workspace TEXT")
+                    .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -5079,7 +5162,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   title_source TEXT,
   title_note  TEXT,
   last_cost   TEXT,
-  last_verdict TEXT
+  last_verdict TEXT,
+  workspace   TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -8614,6 +8698,7 @@ mod tests {
             archived: false,
             cost: None,
             verdict: None,
+            workspace: None,
         };
         assert_eq!(info.bot(), Some("nox"));
         assert!(info.is_bot());
@@ -9793,5 +9878,164 @@ mod tests {
         assert!(s.add_tag("no-such-session", "release").is_err());
         // And a tag that was fine is unchanged by the refusals above.
         assert_eq!(s.session_tags(a).unwrap(), vec!["audit".to_string()]);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#2994`: a session records the project it ran in, so `-c` and the rail are not a coin flip
+    // across projects.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_session_records_the_workspace_it_was_created_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_a = "/tmp/one-project";
+        let s = store(dir.path()).in_workspace(Some(PathBuf::from(project_a)));
+
+        // Both create paths, because a session reaches its row through two of them: `append`
+        // writes a `native` row itself, and `begin_bot`/`begin_subagent` go through `begin_row`.
+        let typed = s.new_id();
+        s.append(&typed, &Message::user("hello")).unwrap();
+        let bot = s.bot_session("nox").unwrap();
+        s.append(&bot, &Message::user("hello")).unwrap();
+
+        let rows = s.list_all().unwrap();
+        let typed_row = rows.iter().find(|r| r.id == typed).expect("the typed row");
+        assert_eq!(
+            typed_row.workspace.as_deref(),
+            Some(project_a),
+            "a session a person typed records the project it was typed in"
+        );
+        let bot_row = rows.iter().find(|r| r.id == bot).expect("the bot row");
+        assert_eq!(bot_row.workspace.as_deref(), Some(project_a));
+
+        // `origin = 'api'`, a subagent child and a flare child have no project of their own, and
+        // the issue's rule is that they stay NULL rather than inherit a guess.
+        let api = s.new_id();
+        s.begin_api(&api).unwrap();
+        let child = s.new_id();
+        s.begin_subagent(&child, &typed, "fast").unwrap();
+        let flare = s.new_id();
+        s.begin_flare(&flare, "f-1", 1).unwrap();
+        let rows = s.list_all().unwrap();
+        for (id, what) in [
+            (&api, "an api call"),
+            (&child, "a subagent"),
+            (&flare, "a flare"),
+        ] {
+            let row = rows.iter().find(|r| r.id == *id).expect(what);
+            assert_eq!(
+                row.workspace, None,
+                "{what} has no workspace of its own — it stays NULL"
+            );
+        }
+
+        // A store never told which project it writes for records none: that is a NULL row, and
+        // NULL matches every workspace (`SessionInfo::in_workspace`) — which is what keeps a bare
+        // store's sessions, and every session written before this column existed, in `-c`.
+        let bare = store(dir.path());
+        let loose = bare.new_id();
+        bare.append(&loose, &Message::user("hello")).unwrap();
+        let found = s
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == loose)
+            .expect("the row the bare store wrote");
+        assert_eq!(found.workspace, None);
+        assert!(
+            found.in_workspace(project_a),
+            "an unrecorded workspace matches every workspace"
+        );
+
+        // And the rule itself: a row that recorded one matches only that one, and a row that
+        // recorded none matches every one.
+        assert!(typed_row.in_workspace(project_a));
+        assert!(!typed_row.in_workspace("/tmp/another-project"));
+    }
+
+    #[test]
+    fn the_migration_adds_the_workspace_column_and_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions");
+        let (a, b) = {
+            let store = SessionStore::new(path.clone()).in_workspace(Some(PathBuf::from("/tmp/a")));
+            let a = store.new_id();
+            store.append(&a, &Message::user("one")).unwrap();
+            let b = store.new_id();
+            store.append(&b, &Message::user("two")).unwrap();
+            store.rename(&a, "named before the migration").unwrap();
+            store.add_tag(&b, "kept").unwrap();
+            (a, b)
+        };
+        let db = path.join("sessions.db");
+        // Every column the migration must leave exactly as it found them — everything but the one
+        // it adds. A tuple alias rather than a struct: this is a comparison, not a shape the store
+        // hands out, and the read sits beside it.
+        type Snapshot = (String, Option<String>, i64, Option<String>, i64);
+        // The database an older build left behind: no `workspace` column at all, so both rows
+        // are what this install's 496 rows are.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN workspace")
+                .unwrap();
+        }
+        let before: Vec<Snapshot> = {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, messages, preview, updated_ms FROM sessions ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        // Opening the store is what runs the migration.
+        let store = SessionStore::new(path.clone());
+        let rows = store.list_all().unwrap();
+        assert_eq!(rows.len(), 2, "the rows are all still there");
+        for row in &rows {
+            assert_eq!(
+                row.workspace, None,
+                "a row written before the column existed keeps NULL, which matches every workspace"
+            );
+        }
+        assert_eq!(
+            rows.iter().find(|r| r.id == a).map(|r| r.title.clone()),
+            Some(Some("named before the migration".to_string())),
+            "the title survived"
+        );
+        assert_eq!(
+            store.session_tags(&b).unwrap(),
+            vec!["kept".to_string()],
+            "the tags survived"
+        );
+        let after: Vec<Snapshot> = {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, messages, preview, updated_ms FROM sessions ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            before, after,
+            "the migration adds one column and rewrites nothing else"
+        );
+        // Additive: the old rows are still findable by the filter the upgrade must not empty.
+        assert!(store
+            .list_all()
+            .unwrap()
+            .iter()
+            .all(|r| r.in_workspace("/tmp/a")));
     }
 }
