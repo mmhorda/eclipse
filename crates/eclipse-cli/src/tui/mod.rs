@@ -6509,6 +6509,88 @@ mod tests {
         );
     }
 
+    /// `#3030`: a resize while a long answer is streaming wipes the visible screen. The rows the
+    /// reader had held that answer's speaker head and the part of it already handed to the
+    /// scrollback — the live region starts drawing *after* those, so a redock that put back only
+    /// the finished blocks left the answer beginning mid-word under no name at all.
+    #[test]
+    fn a_resize_puts_back_the_handed_over_head_of_a_streaming_answer() {
+        let mut a = app();
+        a.blocks.push(Block::User("how does it work".into()));
+        a.blocks.push(Block::Reply {
+            text: (1..=20)
+                .map(|i| format!("LINE{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            done: false,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+        // What `paint`'s hand-over does with the head and the first twelve lines.
+        let text = match view::tail_reply(&a) {
+            Some((text, false)) => text.to_owned(),
+            other => panic!("the streaming reply is the printer's block: {other:?}"),
+        };
+        a.tail_chars = text
+            .find("LINE12")
+            .expect("the twelfth line is in the answer");
+        a.tail_header = true;
+
+        let text_of = |lines: Vec<ratatui::text::Line<'static>>| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // The head of the answer is what the reader sees above the live region, and its first
+        // line is the first line of the answer — not the tail of the finished transcript alone.
+        let shown = text_of(view::transcript_tail(&a, 80, 24, 40));
+        assert!(
+            shown.contains("◐ eclipse"),
+            "the speaker header the resize wiped has to come back: {shown}"
+        );
+        assert!(
+            shown.contains("LINE01"),
+            "and the start of the answer under it, not the middle of it: {shown}"
+        );
+        assert!(
+            shown.contains("LINE11"),
+            "the handed-over prefix runs to the cut, not past the head: {shown}"
+        );
+        assert!(
+            !shown.contains("LINE12") && !shown.contains("LINE20"),
+            "the live region still owns the rest of the answer: {shown}"
+        );
+
+        // And the seam is closed: the rows above the live region end where the live region
+        // begins, so every line of the answer is drawn exactly once and the name comes once.
+        let live = view::transcript_lines_between(&a, a.printed, a.blocks.len(), 80, 24);
+        let both = format!(
+            "{}\n{}",
+            text_of(view::transcript_tail(&a, 80, 24, 40)),
+            text_of(live)
+        );
+        assert_eq!(
+            both.matches("◐ eclipse").count(),
+            1,
+            "one speaker head, not two: {both}"
+        );
+        for i in 1..=20 {
+            let line = format!("LINE{i:02}");
+            assert_eq!(
+                both.matches(&line).count(),
+                1,
+                "{line} was drawn twice or not at all: {both}"
+            );
+        }
+    }
+
     /// `#2924`: `/clear` has to empty the screen the reader was reading. The blocks go with it, so
     /// what comes back is the header and nothing else — not the tail of the conversation that was
     /// just cleared.

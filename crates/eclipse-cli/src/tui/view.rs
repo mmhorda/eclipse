@@ -421,9 +421,34 @@ pub fn transcript_lines_between(
 /// were visible are blank. This is what puts the tail of the conversation back into them, and it
 /// stops at [`finished_blocks`] so a reply that is still streaming is drawn by the live window and
 /// nowhere else — printing it here as well would show it twice.
+///
+/// `#3030`: the exception is the part of a streaming answer that has *already* been handed over —
+/// its speaker head and `0..app.tail_chars`. Those rows are in the scrollback already and the live
+/// region deliberately does not redraw them, so a wipe would take them off the screen for good.
+/// They come back here, and only them.
 pub fn transcript_tail(app: &App, width: usize, height: usize, lines: usize) -> Vec<Line<'static>> {
     let finished = finished_blocks(app);
-    let all = transcript_lines_between(app, 0, finished, width, height);
+    let mut all = transcript_lines_between(app, 0, finished, width, height);
+    // `#3030`: an answer that has already handed part of itself to the scrollback is not in
+    // `finished_blocks` — it is still streaming — but the rows the reader had on screen held its
+    // head and its handed-over prefix. `build_lines_from` skips both for the live region while
+    // `app.tail_header` is true, so a redock that redrew only the finished blocks would leave the
+    // answer starting mid-sentence under no speaker. Put back exactly what was handed over: the
+    // head and `0..tail_chars`, so the live region still owns the rest and nothing is drawn twice.
+    //
+    // `finished == app.printed` asks whether the streaming reply is the next block to be printed
+    // and nothing finished sits in front of it; `tail_reply` then confirms it is an answer and
+    // that the hand-over really happened before `finished_blocks` stopped.
+    if app.tail_header && finished == app.printed {
+        if let Some((text, false)) = tail_reply(app) {
+            let (indent, budget) = margin(width);
+            all.extend(reply_head(app, width));
+            let upto = app.tail_chars.min(text.chars().count());
+            if upto > 0 {
+                all.extend(reply_lines(text, 0, upto, budget, indent));
+            }
+        }
+    }
     let keep = lines.min(all.len());
     all[all.len() - keep..].to_vec()
 }
