@@ -1651,11 +1651,15 @@ pub struct Advertised {
 /// to prevent.
 ///
 /// Four dialects, tried in order:
-/// 1. `/props` at the root — llama.cpp's own `default_generation_settings.n_ctx`. A bare
+/// 1. `/props?model=<id>` — routers that expose per-model props, which is the only props
+///    answer that is about the model we asked for. A bare `/props` describes whichever model
+///    the server happens to have loaded, so on a router that answers it `200` the bare dialect
+///    reports someone else's window (`#3026`), which is why it is no longer asked first.
+/// 2. `/props` at the root — llama.cpp's own `default_generation_settings.n_ctx`. A bare
 ///    `/props` describes the one model that server loaded, so when a single-model server
-///    answers, its id is the one we asked about.
-/// 2. `/props?model=<id>` — routers that expose per-model props. Best effort: llama-swap
-///    answers `model not found` to the ids it lists, so this is a try, not a promise.
+///    answers, its id is the one we asked about. Asked second, and not at all when the
+///    per-model probe was refused with `409 Conflict`: that is a router saying the model is
+///    not the one loaded, so the bare answer is the same wrong answer it just declined to give.
 ///
 /// Both carry `autoload=false` (`#2495`). A router that swaps models on demand (llama-swap)
 /// starts the model a `/props` names and stops whatever else was resident — so a probe that
@@ -1705,19 +1709,34 @@ pub async fn advertised_model(
         return Advertised::default();
     };
 
-    // 1 & 2: llama.cpp's props, bare and per-model. `autoload=false` on both (`#2495`): llama-swap
-    // treats a props request without it as a dispatch and starts the model it names, stopping
-    // whatever else was resident — a probe that swaps lanes is not a probe. llama.cpp ignores the
-    // unknown query parameter and still answers its `n_ctx`.
-    for url in [
-        format!("{root}/props?autoload=false"),
-        format!("{root}/props?model={}&autoload=false", encode_query(model)),
+    // 1 & 2: llama.cpp's props, per-model then bare. `autoload=false` on both (`#2495`):
+    // llama-swap treats a props request without it as a dispatch and starts the model it names,
+    // stopping whatever else was resident — a probe that swaps lanes is not a probe. llama.cpp
+    // ignores the unknown query parameter and still answers its `n_ctx`.
+    //
+    // The per-model dialect goes first (`#3026`): it is the only props answer that is about the
+    // model we asked for. A router that answers a **bare** `/props` with `200` reports whichever
+    // model it happens to have loaded, so asking bare first returned that model's `n_ctx` — 328K
+    // for the resident lane where the configured model's window is 512K.
+    for (url, per_model) in [
+        (
+            format!("{root}/props?model={}&autoload=false", encode_query(model)),
+            true,
+        ),
+        (format!("{root}/props?autoload=false"), false),
     ] {
         let mut req = client.get(url);
         if let Some(key) = api_key {
             req = req.bearer_auth(key);
         }
         let Ok(resp) = req.send().await else { continue };
+        // `409 Conflict` is a router answering the per-model question with "that model is not the
+        // one loaded, and `autoload=false` forbids starting it". The bare `/props` it would be
+        // asked next describes exactly the model it just said is not ours, so there is nothing to
+        // learn from it — skip to `/models`, then `/api/show` (`#3026`).
+        if per_model && resp.status() == reqwest::StatusCode::CONFLICT {
+            break;
+        }
         if !resp.status().is_success() {
             continue;
         }
@@ -4285,7 +4304,8 @@ mod tests {
         vec![PROPS_404, PROPS_404, ("200 OK", "", models)]
     }
 
-    /// `#2495`: neither props URL may be sent without `autoload=false`.
+    /// `#2495` and `#3026`: neither props URL may be sent without `autoload=false`, and the
+    /// per-model dialect is asked first.
     ///
     /// llama-swap's `handleProps` refuses a model it is not running **only** when `autoload` is
     /// present and not `true`/`1`; with the parameter absent it dispatches, and a dispatch
@@ -4294,6 +4314,10 @@ mod tests {
     /// and had evicted the resident lane, while the same request with `&autoload=false` answered
     /// 409 and left it alone. The gateway sends these two requests once a minute, so this was
     /// a probe that reloaded the default model behind Max's back.
+    ///
+    /// The order is the half `#3026` added: `/props?model=<id>` first, because the bare `/props`
+    /// describes whichever model the server happens to have loaded. `seen[0]` and `seen[1]` are
+    /// asserted by content, not by count, so a swap in either direction fails here.
     ///
     /// The assertion is on the request line the server actually received — the count-only
     /// helper the other probe tests use cannot see a URL, which is why none of them caught it.
@@ -4313,16 +4337,17 @@ mod tests {
             3,
             "two props probes and the model list: {seen:?}"
         );
-        // `GET /props?autoload=false HTTP/1.1` — the bare dialect, guarded.
+        // `GET /props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false HTTP/1.1` — the per-model
+        // dialect, asked first and guarded (`#3026`).
         assert!(
-            seen[0].contains("/props?autoload=false"),
-            "the bare /props probe must carry autoload=false: {:?}",
+            seen[0].contains("/props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false"),
+            "the per-model /props probe is asked first and must carry autoload=false: {:?}",
             seen[0]
         );
-        // `GET /props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false HTTP/1.1` — the per-model one.
+        // `GET /props?autoload=false HTTP/1.1` — the bare dialect, guarded, and second.
         assert!(
-            seen[1].contains("/props?model=mmnuc%2Fqwen4-35b-a3b&autoload=false"),
-            "the per-model /props probe must carry autoload=false: {:?}",
+            seen[1].contains("/props?autoload=false"),
+            "the bare /props probe is asked second and must carry autoload=false: {:?}",
             seen[1]
         );
     }
@@ -4330,6 +4355,13 @@ mod tests {
     /// The half of `#2495` that keeps the fix from breaking llama-swap: a 409 is just another
     /// non-2xx, so the guarded probe falls through to `/models` — which already carries
     /// `context_length` for every lane — and the window still resolves.
+    ///
+    /// `#3026` added the second half: a 409 to the per-model probe stops the props dialects
+    /// there. A router refusing to autoload names the model it *has* loaded, so asking the bare
+    /// `/props` next would report that model's window — the wrong answer the per-model question
+    /// just declined to give. The script below therefore scripts **two** answers, not three:
+    /// the 409 and the list. A build that still sends the bare probe would hang on an answer
+    /// that is not scripted, and one that sends it and reads it would fail the `seen[1]` check.
     #[tokio::test]
     async fn a_router_refusing_to_autoload_still_answers_the_window_from_the_model_list() {
         let rows = r#"{"data":[{"id":"mmnuc/muse-glimmer-1.5-30b","context_length":524288},
@@ -4339,8 +4371,7 @@ mod tests {
             "",
             r#"{"error":"model mmnuc/qwen4-35b-a3b is not loaded; autoload=false requests cannot start it"}"#,
         );
-        let (base, h) =
-            serve_script_recording(vec![conflict, conflict, ("200 OK", "", rows)]).await;
+        let (base, h) = serve_script_recording(vec![conflict, ("200 OK", "", rows)]).await;
         let got = advertised_context_window(
             &base,
             None,
@@ -4350,8 +4381,86 @@ mod tests {
         .await;
         assert_eq!(got, Some(327680), "the list's figure, not an invented one");
         let seen = h.await.unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "a 409 to the per-model probe skips the bare /props entirely (`#3026`): {seen:?}"
+        );
         assert!(seen[0].contains("autoload=false"), "{:?}", seen[0]);
-        assert!(seen[1].contains("autoload=false"), "{:?}", seen[1]);
+        assert!(
+            seen[0].contains("/props?model=mmnuc%2Fqwen4-35b-a3b"),
+            "the refused probe is the per-model one: {:?}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("/models"),
+            "the bare /props is never asked after a 409 — the next question is the list: {:?}",
+            seen[1]
+        );
+    }
+
+    /// `#3026`: a router that answers the **bare** `/props` with `200` (whichever model it has
+    /// loaded) must not be allowed to report that model's window for the model we asked about.
+    ///
+    /// llama-swap answers bare `/props?autoload=false` with the resident lane's `n_ctx`, so
+    /// asking it first returned 328K where the configured model's window is 512K. The server
+    /// here answers both dialects honestly — per-model `524288`, bare `327680` — which is the
+    /// shape only a URL-aware server can express, and the per-model figure is the one required.
+    #[tokio::test]
+    async fn a_bare_props_answer_never_speaks_for_the_model_we_asked_about() {
+        let per_model = r#"{"default_generation_settings":{"n_ctx":524288}}"#;
+        let bare = r#"{"default_generation_settings":{"n_ctx":327680}}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut seen: Vec<String> = Vec::new();
+            // Up to four answers; every one is chosen by the URL the request carried, so the
+            // server is honest about both dialects at once. The accept times out when the probe
+            // stops asking, which is how the loop ends.
+            for _ in 0..4 {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept());
+                let Ok(Ok((mut s, _))) = accepted.await else {
+                    break;
+                };
+                let req = read_request(&mut s).await;
+                let line = req.lines().next().unwrap_or_default().to_string();
+                // The per-model dialect carries `model=`; the bare one does not.
+                let body = if line.contains("model=") {
+                    per_model
+                } else {
+                    bare
+                };
+                seen.push(line);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let got = advertised_context_window(
+            &base,
+            None,
+            "mmnuc/inkling-2-mini",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(
+            got,
+            Some(524_288),
+            "the configured model's own window, not the resident lane's 328K (`#3026`)"
+        );
+        let seen = h.await.unwrap();
+        assert!(
+            seen[0].contains("/props?model=mmnuc%2Finkling-2-mini"),
+            "the per-model dialect is the first props question: {seen:?}"
+        );
+        assert_eq!(
+            seen.len(),
+            1,
+            "and it answered, so nothing followed: {seen:?}"
+        );
     }
 
     #[tokio::test]
