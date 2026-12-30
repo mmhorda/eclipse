@@ -487,7 +487,11 @@ list, dedupes and takes ten; then each term is one `SessionStore::search` call (
 results are merged into `(session, seq) → number of terms matched`. Per-term queries rather than
 one query because the store's FTS requires *every* word of a query in one message, which for a
 whole prompt matches nothing. The best row per session wins (score, then recency), sessions sort
-by score, `results` truncates. No model is involved at any point, so the block cannot contain a
+by score with `#3017`'s demotion as a tie-break (`automation_rank`: `api` and `subagent:*` rank
+below a session the person wrote; `bot:*` and `flare:*` never reach here, `search` leaves them
+out), `results` truncates. And only the **top** hit carries the full snippet window — the rest
+get the headline row — so the cap buys more sessions instead of a long excerpt each. No model is
+involved at any point, so the block cannot contain a
 fact that was not in the archive.
 
 *What it costs, and the cap.* One `list()` plus up to ten FTS queries per prompt — microseconds

@@ -5938,6 +5938,15 @@ Decisions worth knowing:
 - **The session you are writing is excluded** (`include_this_session = false`): its text is
   already in the request, and recalling it would be an echo. Subagent sessions are excluded too —
   a child's rows are the parent's work, not a conversation.
+- **Your own sessions outrank the agent's own traffic** (`#3017`). At the same term overlap a
+  session you wrote ranks above one an automation started — `api` and `subagent:*` are demoted,
+  and `bot:*`/`flare:*` never reach this code at all (`sessions search` leaves them out). The
+  demotion is a **tie-break, not a multiplier**: an automation session that matches your prompt
+  *better* still wins. It exists because on an install with more automation turns than typed
+  ones, a busy cron job used to crowd out the conversation you meant.
+- **Only the top hit is read at length** (`#3017`). The first row carries the full snippet
+  window and the pointer; the ones after it carry the headline row. The cap is the same either
+  way, so the short form buys more sessions rather than one long excerpt on each.
 - **It is silent when it has nothing.** No match, a prompt shorter than `min_query_chars`, an
   archive that will not open: nothing is injected and the run is unchanged. An empty archive on
   a fresh install therefore costs nothing.
