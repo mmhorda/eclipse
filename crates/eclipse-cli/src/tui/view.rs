@@ -1537,8 +1537,13 @@ fn build_lines_from(
                         ]));
                     }
                     if hidden > 0 {
+                        // `#3054`: `⋯` (midline) and `line(s)` here, `…` and a real plural in
+                        // every other count in this file. One ellipsis and one plural rule.
                         out.push(Line::from(Span::styled(
-                            format!("{indent}  ⋯ {hidden} more line(s)"),
+                            format!(
+                                "{indent}  … {hidden} more {}",
+                                if hidden == 1 { "line" } else { "lines" }
+                            ),
                             Style::default().fg(FAINT),
                         )));
                     }
@@ -2061,12 +2066,12 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
             format!(
                 " {} {} · {} ",
                 match picker.kind {
-                    app::PickerKind::Sessions => "Resume",
-                    app::PickerKind::Provider => "Ask",
-                    app::PickerKind::Model => "Switch",
+                    app::PickerKind::Sessions => "resume",
+                    app::PickerKind::Provider => "ask",
+                    app::PickerKind::Model => "switch",
                     // Opening a task or a child opens the session it runs in: the same verb, and
                     // the one the reader is about to do.
-                    app::PickerKind::Tasks | app::PickerKind::Children => "Open",
+                    app::PickerKind::Tasks | app::PickerKind::Children => "open",
                 },
                 picker.title,
                 picker.count_label()
@@ -2146,7 +2151,7 @@ fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(" Help ", Style::default().fg(ACCENT)));
+        .title(Span::styled(" help ", Style::default().fg(ACCENT)));
     let _ = help;
     f.render_widget(
         Paragraph::new(Text::from(lines))
@@ -2636,7 +2641,9 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             if app.busy() {
                 "esc stop "
             } else {
-                "/help · ⌃D quit "
+                // `#3054`: every other key hint in this interface writes a control key `^D`
+                // (49 of them); this was the one `⌃D`.
+                "/help · ^D quit "
             },
             Style::default().fg(FAINT),
         ),
@@ -5790,7 +5797,7 @@ mod tests {
             .expect("the removed row is drawn");
         assert_eq!(lines[removed].spans[1].style.fg, Some(BAD), "red removes");
         assert!(
-            text_of(&lines).contains("⋯ 3 more line(s)"),
+            text_of(&lines).contains("… 3 more lines"),
             "the cap is said out loud: {:#?}",
             text_of(&lines)
         );
@@ -6128,7 +6135,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(screen.contains("Ask"), "{screen}");
+        assert!(screen.contains(" ask "), "{screen}");
         assert!(screen.contains("provider"), "{screen}");
         assert!(screen.contains("2 configured"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
@@ -6249,7 +6256,7 @@ mod tests {
         let rows = rows_of(&term);
         let top = rows
             .iter()
-            .position(|l| l.contains("Switch model"))
+            .position(|l| l.contains("switch model"))
             .expect("the box's top border");
         let bottom = rows
             .iter()
@@ -6521,7 +6528,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(screen.contains("Switch"), "{screen}");
+        assert!(screen.contains("switch"), "{screen}");
         assert!(screen.contains("model"), "{screen}");
         assert!(screen.contains("3 served"), "{screen}");
         assert!(screen.contains("gemma-4-12b"), "{screen}");
@@ -7891,6 +7898,28 @@ mod readout_bar_tests {
             !bar.contains("retaining"),
             "the module's own verb is not user-facing copy: {bar:?}"
         );
+    }
+
+    /// `#3054`: the interface had grown a `⋯` beside its `…`, a `⌃D` beside its `^D`, and Title
+    /// Case modal titles beside lowercase ones. None is a bug on its own; together they are two
+    /// glyphs for two things. This pins what the surfaces actually draw, not the source text.
+    #[test]
+    fn the_readout_bar_writes_control_keys_the_way_the_rest_of_the_ui_does() {
+        let mut app = app();
+        let idle = bar(&app, 110);
+        assert!(
+            !idle.contains('⌃'),
+            "`⌃D` beside the `^D` the other key hints write: {idle:?}"
+        );
+        assert!(
+            idle.contains("^D quit"),
+            "the quit hint is still there: {idle:?}"
+        );
+        // While a run is in flight the bar says what esc does and names no control key at all.
+        app.running = true;
+        let busy = bar(&app, 110);
+        assert!(busy.contains("esc stop"), "{busy:?}");
+        assert!(!busy.contains('⌃'), "{busy:?}");
     }
 
     /// `#2903`: a provider that sends no `usage` object used to print `Σ 0/0` right after a reply
