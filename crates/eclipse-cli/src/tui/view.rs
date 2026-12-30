@@ -1966,6 +1966,11 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     let chrome = LIST_CHROME.min(area.height);
     let capacity = area.height.saturating_sub(chrome) as usize;
     let names = picker.items.len().min(capacity);
+    // `#3031`: an empty filter match drew one body row (`no match — esc clears the filter`) the
+    // height never charged for, so the box asked for three lines and pushed two into its one inner
+    // row — the footer went every time, and with it the filter the reader was typing into and the
+    // keys that would clear it. The row is charged here, and clamped to what the region has.
+    let empty_row = usize::from(picker.items.is_empty()).min(capacity);
     // A window that follows the cursor rather than moving the list.
     let first = picker.cursor.saturating_sub(names.saturating_sub(1));
     let detail_rows = picker
@@ -1975,9 +1980,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
         .take(names)
         .filter(|i| has_detail(picker.kind, i))
         .count()
-        .min(capacity.saturating_sub(names));
+        .min(capacity.saturating_sub(names).saturating_sub(empty_row));
     let h = chrome
-        .saturating_add(names as u16)
+        .saturating_add((names + empty_row) as u16)
         .saturating_add(detail_rows as u16);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -2023,7 +2028,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
     // title, an empty middle and a footer. The command list already says `no command matches` in
     // that case, and this is the same sentence for the same reason: a list that vanishes reads as
     // a list that broke.
-    if picker.items.is_empty() {
+    // `#3031`: only when the region gave the row a line to sit on — on a three-row frame the
+    // footer the reader is typing into is worth more than the sentence saying there is no match.
+    if picker.items.is_empty() && empty_row > 0 {
         lines.push(Line::from(Span::styled(
             truncate("  no match — esc clears the filter", inner),
             Style::default().fg(FAINT),
@@ -7750,6 +7757,34 @@ mod empty_list_tests {
         assert!(
             screen.contains("enter open"),
             "a list with rows in it lost its keys:\n{screen}"
+        );
+    }
+
+    /// `#3031`: the empty-filter picker asked the frame for three rows (the chrome) and then drew
+    /// two into its one inner row, so the footer — the filter the reader is typing into and the
+    /// key that clears it — was clipped off every time. The old test passed only because the body
+    /// row itself contains the word `esc`.
+    #[test]
+    fn an_empty_filter_picker_still_shows_its_filter_line_and_keys() {
+        let mut app = app();
+        app.open_models_from(None, vec!["muse-glimmer".to_string()]);
+        for c in "zzzz".chars() {
+            app.picker.as_mut().expect("picker").type_char(c);
+        }
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(screen.contains("no match"), "{screen}");
+        // The footer, which is the part that was cut: the word `filter` and what was typed into it.
+        assert!(
+            screen.contains("filter"),
+            "the filter line was clipped off the box:\n{screen}"
+        );
+        assert!(
+            screen.contains("zzzz"),
+            "the query the reader typed is not on screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("esc clears/closes"),
+            "the key that clears the filter is off the box:\n{screen}"
         );
     }
 
