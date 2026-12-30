@@ -5,7 +5,7 @@
 //! once the width is known, which is only known inside `draw`.
 
 use super::app::{
-    self, Activity, App, Block, Menu, NewConfirm, NoteKind, Picker, ToolState, Welcome,
+    self, Activity, App, Block, Help, Menu, NewConfirm, NoteKind, Picker, ToolState, Welcome,
 };
 use crate::approve::Choice;
 use crate::status;
@@ -103,6 +103,10 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         Some(new_session(f, area, c))
     } else if let Some(p) = &app.picker {
         Some(picker(f, area, p))
+    } else if let Some(h) = &app.help {
+        // `#2925`: the help page draws over the whole frame like a list does — `draw` returns the
+        // rect so the rule can give way across it.
+        Some(help_page(f, area, h))
     } else {
         if let Some(m) = &app.menu {
             menu(f, area, rows[3], m);
@@ -2059,6 +2063,81 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) -> Rect {
             ),
             Style::default().fg(ACCENT),
         ));
+    f.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .alignment(Alignment::Left),
+        rect,
+    );
+    rect
+}
+
+/// `#2925`: the `/help` page, drawn as a bordered window over the frame.
+///
+/// The text is longer than any frame — thirty-three commands, the key hints and the field legend —
+/// so printing it into the scrollback put the top of it above the screen where nothing could
+/// reach it, while the rows above the composer sat blank. The page shows a window over the rows,
+/// with a title carrying the position so a reader knows how far down they are, and a footer naming
+/// the keys that move it.
+fn help_page(f: &mut Frame, area: Rect, help: &Help) -> Rect {
+    // The same box the picker and the approval card draw: two thirds of the frame, centred, with
+    // the rows that fit inside it.
+    let w = (area.width as f32 * 0.7) as u16;
+    let inner = w.saturating_sub(2) as usize;
+    // Two borders and the footer line; the footer is what says how far down the page the reader is.
+    let chrome = 3u16.min(area.height);
+    let rows = area.height.saturating_sub(chrome).max(1) as usize;
+    let h = (rows + chrome as usize).min(area.height as usize) as u16;
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    // The window: `help.top` clamped here as well as in `move_by`, so a page opened before the
+    // frame had its height cannot draw past its own end.
+    let top = help.top.min(help.lines.len().saturating_sub(rows));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line in help.lines.iter().skip(top).take(rows) {
+        lines.push(Line::from(Span::styled(
+            truncate(line, inner),
+            Style::default().fg(DIM),
+        )));
+    }
+    // The last row of the box: where the reader is, and the keys that move them. A page that fits
+    // says so and offers only `esc`, so it does not advertise movement it cannot do.
+    let fits = help.lines.len() <= rows;
+    let footer = if fits {
+        " esc closes".to_string()
+    } else {
+        let last = (top + rows).min(help.lines.len());
+        format!(
+            " {}-{} of {} · ↑↓ · PgUp/PgDn · Home/End · esc closes{}",
+            top + 1,
+            last,
+            help.lines.len(),
+            if top > 0 && help.at_end() {
+                " · end"
+            } else {
+                ""
+            }
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        truncate(&footer, inner),
+        Style::default().fg(FAINT),
+    )));
+
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" Help ", Style::default().fg(ACCENT)));
+    let _ = help;
     f.render_widget(
         Paragraph::new(Text::from(lines))
             .block(block)

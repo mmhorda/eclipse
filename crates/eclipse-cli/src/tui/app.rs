@@ -399,6 +399,9 @@ pub enum Overlay {
     NewSession,
     /// The session, model or task list.
     Picker,
+    /// `#2925`: the `/help` page — a window over a list longer than the frame, so the top of it is
+    /// reachable instead of scrolled off and gone.
+    Help,
     /// The `/` command menu.
     Menu,
     /// The composer, with a run in flight: Enter steers and escape cancels.
@@ -422,6 +425,10 @@ impl App {
             Overlay::NewSession
         } else if self.picker.is_some() {
             Overlay::Picker
+        } else if self.help.is_some() {
+            // `#2925`: the help page owns the keyboard the way a list does — it is a window over a
+            // text that does not fit, and the keys that move it are the ones a list would take.
+            Overlay::Help
         } else if self.menu.is_some() {
             Overlay::Menu
         } else if self.running {
@@ -578,6 +585,14 @@ pub struct App {
     pub model: String,
     /// The `/resume` list, when it is up.
     pub picker: Option<Picker>,
+    /// `#2925`: the `/help` page, when it is up. It owns the keyboard the way a list does.
+    pub help: Option<Help>,
+    /// `#2925`: the width the painter drew the frame at, so `/help` wraps its text to the same
+    /// one. Set every frame by `paint`; 0 before the first frame, which `/help` floors.
+    pub help_width: usize,
+    /// `#2925`: how many rows the help page may show — the frame's height less its chrome, worked
+    /// out by the painter and read by the page so `PageDown` moves by exactly a screenful.
+    pub help_rows: usize,
     /// The slash-command list, when it is up. It owns a few keys, not the keyboard: anything it
     /// does not use goes to the line as usual.
     pub menu: Option<Menu>,
@@ -1091,6 +1106,56 @@ impl Picker {
     }
 }
 
+/// `#2925`: the `/help` page. Thirty-three commands and two legends are more rows than the live
+/// region has, so printing them inline put the top of the list above the screen with the reader
+/// unable to get back to it (`--help` in a pipe is fine — this is the interactive frame). The
+/// page is a window over the same text, moved by the keys a reader already expects.
+#[derive(Debug, Clone, Default)]
+pub struct Help {
+    /// The rows, already wrapped to the width the page was opened at.
+    pub lines: Vec<String>,
+    /// The row drawn first. Clamped to the last pageful by `move_by`.
+    pub top: usize,
+    /// How many rows the frame had, so `End` and the clamp know what a pageful is.
+    pub rows: usize,
+}
+
+impl Help {
+    pub fn new(text: &str, width: usize, rows: usize) -> Self {
+        // The same wrap the transcript uses for a note, so a long command line reads identically
+        // on the page and in the scrollback.
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            let wrapped = crate::tui::view::wrap(line, width.max(1));
+            if wrapped.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(wrapped);
+            }
+        }
+        Self {
+            lines,
+            top: 0,
+            rows: rows.max(1),
+        }
+    }
+
+    /// The last row that may be drawn first: a pageful less than the count, and never negative.
+    fn max_top(&self) -> usize {
+        self.lines.len().saturating_sub(self.rows)
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        let next = self.top as isize + delta;
+        self.top = next.clamp(0, self.max_top() as isize) as usize;
+    }
+
+    /// Whether the page is showing its last row, for the footer.
+    pub fn at_end(&self) -> bool {
+        self.top >= self.max_top()
+    }
+}
+
 /// The slash-command list that opens above the line on `/` or Tab: the commands whose word
 /// starts with what has been typed so far.
 #[derive(Debug, Clone, Default)]
@@ -1191,6 +1256,9 @@ impl App {
             models: Vec::new(),
             listing_models: false,
             picker: None,
+            help: None,
+            help_width: 0,
+            help_rows: 0,
             menu: None,
             menu_dismissed: false,
             workspace: workspace.to_string(),
