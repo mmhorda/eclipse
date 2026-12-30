@@ -98,6 +98,10 @@ pub enum StoreRead {
     /// count is left alone rather than flattened to zero — a read-out that cannot answer must not
     /// claim there is nothing to tell you.
     Notices(Option<usize>),
+    /// `#3061`: the background panel's rows, read on a blocking thread like the flare rows. This is
+    /// a directory of files on the one-second clock; on the terminal thread it was a `read_dir`
+    /// plus a parse per task standing between a keystroke and its frame.
+    Tasks(Vec<eclipse_core::tasks::Row>),
 }
 
 /// A tool waiting for a decision. The reply channel is how the approval reaches the
@@ -1812,6 +1816,15 @@ impl App {
                 true
             }
             StoreRead::Notices(None) => false,
+            // `#3061`: the background panel's rows, the same comparison the flare rows make so a
+            // read that changed nothing does not force a repaint.
+            StoreRead::Tasks(rows) => {
+                if rows == self.tasks {
+                    return false;
+                }
+                self.set_task_rows(rows);
+                true
+            }
         }
     }
 

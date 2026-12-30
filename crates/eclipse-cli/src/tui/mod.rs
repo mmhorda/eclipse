@@ -829,6 +829,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // store could otherwise stack a hundred of them behind the clock; the flag clears when the
     // answer arrives, whatever it says.
     let mut flares_inflight = false;
+    // `#3061`: the same guard for the notices read, which had none. `spawn_notices` was dispatched
+    // on every tick with nothing checking whether the last one had come back, so a slow or
+    // contended store stacked a `spawn_blocking` task per second with no ceiling — and each one
+    // holds a store lock the frame is waiting behind.
+    let mut notices_inflight = false;
+    // `#3061`: and the background panel's rows, which were read on the terminal thread.
+    let mut tasks_inflight = false;
     // `#2078`: one loop-record read in flight at a time, for the same reason. The tick's record is
     // read and written on a blocking thread now, so the next tick has to wait for the answer.
     let mut tick_inflight = false;
@@ -912,11 +919,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // has to reach the row without anything being typed — the panel exists to answer
                 // "is it still alive", and a read-out that only moves when poked does not.
                 if app.ticks.is_multiple_of(10) {
+                    // `#3061`: read off the loop thread, like the flare and notice clocks — a
+                    // `read_dir` plus a parse per task must not stand between a keystroke and its
+                    // frame. One read at a time, and the guard clears on the answer.
                     if let Some(spawner) = &l.spawner {
-                        let rows = spawner.registry.rows();
-                        if rows != app.tasks {
-                            app.set_task_rows(rows);
-                            redraw = true;
+                        if may_dispatch(&mut tasks_inflight) {
+                            spawn_tasks(&l, spawner.registry.clone(), app.session.clone());
                         }
                     }
                     // `#1166`: the flare runs on the same clock, from the ledger rather than from
@@ -929,15 +937,20 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     // wherever it was started; a run that finished is somebody else's history.
                     // `#1971`: the query runs on a blocking thread, not here — a store lock held by
                     // a background task must not stop the frame.
-                    if !flares_inflight {
-                        flares_inflight = true;
+                    if may_dispatch(&mut flares_inflight) {
                         spawn_flares(&l, app.session.clone());
                     }
                     // `#2701` follow-on: the notices count on the same clock. The terminal cannot
                     // be told by a sidebar dot, so the read-out carries it — and a notice raised
                     // by a cron tick while the pane sat idle has to reach the bar the moment it
                     // happened, not when somebody types.
-                    spawn_notices(&l, app.session.clone());
+                    //
+                    // `#3061`: one read at a time, the guard `flares_inflight` above is. Nothing
+                    // checked whether the last one had answered, so a contended store stacked one
+                    // blocking task per tick and each of them held a lock the frame waited on.
+                    if may_dispatch(&mut notices_inflight) {
+                        spawn_notices(&l, app.session.clone());
+                    }
                 }
                 // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
                 // file, and a file read four times a second to answer "is it due" is a poll no
@@ -949,16 +962,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // thread a contended store lock stopped keys and paints while a turn streamed.
                 // `tick_inflight` is the one-at-a-time guard `flares_inflight` is, because the
                 // answer now arrives a tick later than the question.
-                if app.ticks.is_multiple_of(10)
-                    && !app.running
-                    && ticking.is_none()
-                    && !tick_inflight
-                {
+                if app.ticks.is_multiple_of(10) && !app.running && ticking.is_none() {
                     if let (Some(id), Some(root)) = (
                         app.session.clone(),
                         app.place.as_ref().and_then(|p| p.home.clone()),
                     ) {
-                        tick_inflight = true;
+                        if !may_dispatch(&mut tick_inflight) {
+                            continue;
+                        }
                         let now = eclipse_core::session::now_ms() as i64;
                         let agent = Arc::clone(&l.agent);
                         let tx = l.tx.clone();
@@ -1133,8 +1144,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Ok(UiEvent::Store(session, read)) => {
                 // `#1971`: a store answer, read on a blocking thread. The flare clock may ask for
                 // the next one now; an answer for a session the pane has left is dropped inside.
-                if matches!(read, app::StoreRead::Flares(_)) {
-                    flares_inflight = false;
+                // `#3061`: and the notices clock likewise — the guard has to clear on the answer
+                // whatever it says, a failed read included, or the read-out stops asking for good.
+                match &read {
+                    app::StoreRead::Flares(_) => flares_inflight = false,
+                    app::StoreRead::Notices(_) => notices_inflight = false,
+                    app::StoreRead::Tasks(_) => tasks_inflight = false,
+                    _ => {}
                 }
                 if app.apply_store_read(session, read) {
                     redraw = true;
@@ -1531,40 +1547,42 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             // `#2701` follow-on: print the feed. Read-only on purpose — the
                             // acknowledge is `eclipse notices --ack`, so the terminal cannot
                             // silently clear a notice another surface is still showing.
-                            Command::Notices => match l.agent.store().notices() {
-                                Err(e) => app.note(
-                                    NoteKind::Warn,
-                                    format!("the notices could not be read: {e}"),
-                                ),
-                                Ok(feed) if feed.is_empty() => app.note(
-                                    NoteKind::Info,
-                                    "no notices",
-                                ),
-                                Ok(feed) => {
-                                    let lines: Vec<String> = feed
-                                        .iter()
-                                        .map(|n| {
-                                            let place = n
-                                                .link
-                                                .as_ref()
-                                                .map(|l| {
-                                                    format!(" — {} {}", l.kind_str(), l.target())
+                            Command::Notices => {
+                                // `#3061`: the feed is a store query, and this ran it on the
+                                // terminal thread — a contended lock stopped keys and paints while
+                                // a turn streamed. Read on the blocking pool, printed as a note
+                                // when it lands, the shape `/tasks` and `spawn_plan` already use.
+                                let agent = Arc::clone(&l.agent);
+                                let tx = l.tx.clone();
+                                l.handle.spawn_blocking(move || {
+                                    let said = match agent.store().notices() {
+                                        Err(e) => Err(format!("the notices could not be read: {e}")),
+                                        Ok(feed) if feed.is_empty() => Ok("no notices".to_string()),
+                                        Ok(feed) => {
+                                            let lines: Vec<String> = feed
+                                                .iter()
+                                                .map(|n| {
+                                                    let place = n
+                                                        .link
+                                                        .as_ref()
+                                                        .map(|l| {
+                                                            format!(" — {} {}", l.kind_str(), l.target())
+                                                        })
+                                                        .unwrap_or_default();
+                                                    format!("{}{place}", n.headline())
                                                 })
-                                                .unwrap_or_default();
-                                            format!("{}{place}", n.headline())
-                                        })
-                                        .collect();
-                                    let unread = eclipse_core::notice::unread(&feed);
-                                    app.note(
-                                        NoteKind::Warn,
-                                        format!(
-                                            "{}\n· {unread} unread — `eclipse notices --ack all` \
-                                             clears them",
-                                            lines.join("\n· ")
-                                        ),
-                                    );
-                                }
-                            },
+                                                .collect();
+                                            let unread = eclipse_core::notice::unread(&feed);
+                                            Ok(format!(
+                                                "{}\n· {unread} unread — `eclipse notices --ack all` \
+                                                 clears them",
+                                                lines.join("\n· ")
+                                            ))
+                                        }
+                                    };
+                                    let _ = tx.send(UiEvent::Report(said));
+                                });
+                            }
                             // `#1166`: stop the row a person named. The flare ledger first —
                             // `cancel_flare_run` writes the flag a running run polls, which is
                             // exactly what `eclipse flares cancel` and the page's route write —
@@ -1857,6 +1875,20 @@ fn wait_for_flush(rx: &std::sync::mpsc::Receiver<UiEvent>, limit: Duration) -> b
     false
 }
 
+/// Whether a store read may be dispatched now, arming the guard if so (`#1971`, `#3061`).
+///
+/// The rule every off-thread store read follows: one in flight at a time, cleared when its answer
+/// arrives. Written once so a read added later cannot be the one that forgets it — `spawn_notices`
+/// was, and a contended store then stacked a blocking task per tick, each holding the lock the
+/// frame was waiting on.
+fn may_dispatch(inflight: &mut bool) -> bool {
+    if *inflight {
+        return false;
+    }
+    *inflight = true;
+    true
+}
+
 /// The rows a paint owes the scrollback, and the state they are printed in (`#758`, `#2910`).
 ///
 /// Three steps that have to happen in this order, extracted so a test drives the same sequence the
@@ -1974,6 +2006,20 @@ fn spawn_notices(l: &Loop, session: Option<String>) {
             .ok()
             .map(|feed| eclipse_core::notice::unread(&feed));
         let _ = tx.send(UiEvent::Store(session, app::StoreRead::Notices(count)));
+    });
+}
+
+/// `#3061`: the background panel's rows, off the loop thread.
+///
+/// `registry.rows()` is a `read_dir` of the task directory plus a parse per file, called on the
+/// one-second clock. On the terminal thread that sat between a keystroke and its frame; here it
+/// takes the same blocking pool the flare and notice reads do, and the guard is the caller's
+/// (`may_dispatch`), the same one they use.
+fn spawn_tasks(l: &Loop, registry: eclipse_core::tasks::Registry, session: Option<String>) {
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let rows = registry.rows();
+        let _ = tx.send(UiEvent::Store(session, app::StoreRead::Tasks(rows)));
     });
 }
 
@@ -5857,6 +5903,29 @@ mod tests {
         ] {
             assert!(closed, "the {what} receiver has to be closed");
         }
+    }
+
+    /// `#3061`: every off-thread store read is one-at-a-time. `spawn_notices` was the one that
+    /// forgot, so a contended store stacked a blocking task per tick — each holding the lock the
+    /// frame waited on. The rule is one function so a read added later cannot miss it, and this is
+    /// the rule: the first asks, the second is refused until the answer clears the flag.
+    #[test]
+    fn a_store_read_is_not_dispatched_again_until_its_answer_comes_back() {
+        let mut inflight = false;
+        assert!(may_dispatch(&mut inflight), "the first read goes out");
+        assert!(
+            !may_dispatch(&mut inflight),
+            "and no second one until its answer arrives"
+        );
+        assert!(!may_dispatch(&mut inflight), "not a third either");
+
+        // The answer clears it, whatever it said — a failed read included, or the read-out stops
+        // asking for good.
+        inflight = false;
+        assert!(
+            may_dispatch(&mut inflight),
+            "and then the next read goes out"
+        );
     }
 
     /// `#2933`: a PTY that never answers the cursor-position query took the process out with a raw
