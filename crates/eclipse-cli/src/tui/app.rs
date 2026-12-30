@@ -410,6 +410,32 @@ pub enum Overlay {
     Line,
 }
 
+impl Overlay {
+    /// Whether this overlay owns the keystroke a paste is, and so takes the pasted text away from
+    /// the composer (`#3056`).
+    ///
+    /// The routing in `tui::mod`'s paste arm used to be a chain of `Option::is_some()` tests that
+    /// named five of the six modals and had silently left `Help` out — so a paste landing on the
+    /// open `/help` page was inserted into a composer nobody could see, and the refusal note every
+    /// other dialog gets never appeared. This is a `match` over every variant, so a seventh modal
+    /// has to decide here at compile time instead of being forgotten there.
+    ///
+    /// The three composer overlays take the paste: `Menu` and `Running` are the line itself with
+    /// something drawn beside it — a `/` command menu, a turn in flight — and `Line` is the bare
+    /// composer.
+    pub fn blocks_paste(self) -> bool {
+        match self {
+            Overlay::Secret
+            | Overlay::Question
+            | Overlay::Approval
+            | Overlay::NewSession
+            | Overlay::Picker
+            | Overlay::Help => true,
+            Overlay::Menu | Overlay::Running | Overlay::Line => false,
+        }
+    }
+}
+
 impl App {
     pub fn overlay(&self) -> Overlay {
         if self.secret.is_some() {

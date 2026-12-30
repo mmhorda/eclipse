@@ -1131,19 +1131,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // `#2079`: and the note needs a frame. This arm used to `continue` past the
                 // `redraw` every other arm sets, and `Tick` does not paint when nothing is busy, so
                 // the sentence explaining the refusal stayed invisible until an unrelated keystroke.
-                if app.approval.is_some()
-                    || app.asking.is_some()
-                    || app.secret.is_some()
-                    || app.picker.is_some()
-                    || app.confirm_new.is_some()
-                {
-                    app.note(
-                        NoteKind::Info,
-                        "a paste arrived while a dialog was open — nothing was inserted",
-                    );
-                } else {
-                    app.take_paste(&text);
-                }
+                //
+                // `#3056`: and the decision is `take_paste_into` — `Overlay::blocks_paste`, not a
+                // chain of `is_some()` tests written out here. The chain had named five of the six
+                // modals and left `Help` off it, so a paste on the open `/help` page went into the
+                // composer behind it; a `match` over the enum cannot be left short next time.
+                take_paste_into(&mut app, &text);
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -3353,6 +3346,23 @@ fn settle_models_note(app: &mut App, count: usize) {
             n => format!("{n} models served"),
         },
     );
+}
+
+/// Take a paste from the terminal, or say why not (`#870`, `#3056`).
+///
+/// One function so the decision is a value a test can read rather than a chain of `is_some()` tests
+/// buried in the event loop: the chain named five of the six modals and had left `Help` out, so a
+/// paste landing on the open `/help` page went into the composer behind it. The chain now lives in
+/// `Overlay::blocks_paste`, where the `match` makes a new modal a compile error until it decides.
+fn take_paste_into(app: &mut App, text: &str) {
+    if app.overlay().blocks_paste() {
+        app.note(
+            NoteKind::Info,
+            "a paste arrived while a dialog was open — nothing was inserted",
+        );
+    } else {
+        app.take_paste(text);
+    }
 }
 
 /// `/resume`'s in-progress line (`#2916`), armed the same way.
@@ -8267,5 +8277,54 @@ mod request_note_tests {
             "an in-progress row survived: {:?}",
             notes(&app)
         );
+    }
+
+    /// `#3056`: a paste landing on the open `/help` page was inserted into the composer behind it,
+    /// with no note — every other modal refused it and said so. The guard was a chain of
+    /// `Option::is_some()` tests that named five modals and had left `Help` out; it is now
+    /// `Overlay::blocks_paste`, an exhaustive `match`.
+    #[test]
+    fn a_paste_on_the_help_page_is_refused_with_a_note_and_never_reaches_the_composer() {
+        let mut app = app();
+        app.help = Some(app::Help::new("a long page of keys", 60, 10));
+        assert_eq!(
+            app.overlay(),
+            Overlay::Help,
+            "the help page owns the keyboard, so it owns the paste"
+        );
+        app.blocks.clear();
+
+        take_paste_into(&mut app, "/model some/path");
+
+        assert!(
+            app.input.is_empty(),
+            "the paste went into the composer behind the help page: {:?}",
+            app.input
+        );
+        assert_eq!(
+            notes(&app),
+            vec!["a paste arrived while a dialog was open — nothing was inserted"],
+            "the refusal is what every other modal says: {:?}",
+            app.blocks
+        );
+
+        // The guard has to be exhaustive, not just widened to include Help: a paste on the bare
+        // composer, the `/` menu and a run in flight is still text for the line.
+        for (name, open) in [
+            ("the bare line", Overlay::Line),
+            ("the command menu", Overlay::Menu),
+            ("a run in flight", Overlay::Running),
+        ] {
+            assert!(
+                !open.blocks_paste(),
+                "{name} is the composer itself, and a paste is text for it"
+            );
+        }
+        // And with the page closed the same paste is text for the line again.
+        app.help = None;
+        app.blocks.clear();
+        take_paste_into(&mut app, "/model some/path");
+        assert_eq!(app.input, "/model some/path", "{:?}", app.input);
+        assert!(notes(&app).is_empty(), "{:?}", app.blocks);
     }
 }
