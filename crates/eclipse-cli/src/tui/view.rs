@@ -2896,43 +2896,81 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
 }
 
 /// `#2407`: the masked secret prompt — the typed line is dots, never the characters.
+/// The ten-cell label and the one-cell cursor the dot budget has to leave room for (`#3032`).
+const LABEL: &str = "password: ";
+const CURSOR: &str = "\u{258f}";
+/// The secret prompt's key hint, long and short (`#3032`).
+const SECRET_HINT_FULL: &str = "type the secret · enter send · esc decline · it is never saved";
+const SECRET_HINT_SHORT: &str = "enter send · esc decline · never saved";
+
 fn secret_prompt(f: &mut Frame, area: Rect, s: &crate::tui::app::SecretPrompt) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
     let inner = w.saturating_sub(2) as usize;
-    let h = 6u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-    let masked: String = "\u{2022}".repeat(s.text.chars().count().min(inner.saturating_sub(2)));
-    let lines = vec![
+    // `#3032`: the height was a hand-counted `6` for five content rows under two borders, so the
+    // key hint — the line that says the secret is never saved — was clipped off every time. The
+    // rect comes from the lines asked for, plus the two borders (`modal_rect`).
+    let label_room = UnicodeWidthStr::width(LABEL);
+    let cursor_room = UnicodeWidthStr::width(CURSOR);
+    // `#3032`: the dots were capped at `inner - 2` and ignored the ten-cell label and the cursor,
+    // so a long password ran past the box and took the cursor off the end of the row.
+    let dot_room = inner.saturating_sub(label_room).saturating_sub(cursor_room);
+    let masked: String = "\u{2022}".repeat(s.text.chars().count().min(dot_room));
+    let mut lines = vec![
         Line::from(Span::styled(
             truncate(&s.asked.summary(), inner),
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("password: ", Style::default().fg(WARN)),
+            Span::styled(LABEL, Style::default().fg(WARN)),
             Span::styled(masked, Style::default()),
-            Span::styled("\u{258f}", Style::default().fg(ACCENT)),
+            Span::styled(CURSOR, Style::default().fg(ACCENT)),
         ]),
         Line::from(""),
-        Line::from(Span::styled(
-            "type the secret · enter send · esc decline · it is never saved",
-            Style::default().fg(FAINT),
-        )),
     ];
+    // `#3032`: this sentence is 62 cells and the box is 54 wide at eighty columns, so it wrapped
+    // onto a second row and was cut anyway. Short form first, then cut — the same shape the
+    // approval card's hint took.
+    lines.push(Line::from(Span::styled(
+        truncate(hint_for(inner, SECRET_HINT_FULL, SECRET_HINT_SHORT), inner),
+        Style::default().fg(FAINT),
+    )));
+    let rect = modal_rect(area, w, lines.len());
+    f.render_widget(Clear, rect);
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
         .title(Span::styled(" secret ", Style::default().fg(ACCENT)));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
     rect
+}
+
+/// Where a modal sits and how tall it is: the rows it asked for under two borders (`#3032`).
+///
+/// Every modal used to carry its own hand-counted `h = 6` / `h = 8`, and two of them were off by
+/// one — the footer went and nobody saw it, because the tests that covered those boxes only
+/// looked for a word the body happened to contain too. Counting what is drawn cannot drift from
+/// what is drawn.
+fn modal_rect(area: Rect, w: u16, content_rows: usize) -> Rect {
+    let h = (content_rows as u16).saturating_add(2).min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// The longest of these that fits `inner` cells (`#3032`).
+///
+/// A hint that wraps is a hint whose last line is cut; a modal footer has to be one row, so it
+/// says the shorter thing rather than wrapping the longer one.
+fn hint_for<'a>(inner: usize, long: &'a str, short: &'a str) -> &'a str {
+    if UnicodeWidthStr::width(long) <= inner {
+        long
+    } else {
+        short
+    }
 }
 
 /// The rows an approval card gives its summary (`#2917`): the command wrapped to the card's inner
@@ -3060,17 +3098,10 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
 /// that changes nothing. `esc` is that same answer.
 fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) -> Rect {
     let w = (area.width as f32 * 0.7) as u16;
-    // Two borders, header, the sentence, blank, one row per answer, blank, keys.
-    let h = 8.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
+    // `#3033`: the height was a hand-counted `8` for nine rows — the comment above it enumerated
+    // all nine — so the key hint footer was clipped off at every size, and `.wrap()` could push
+    // it off a narrow pane even after the count was right.
+    let inner = w.saturating_sub(2) as usize;
     // One line, cut to the inner width, like the approval's summary: the frame is drawn in a
     // region that cannot grow, and a wrapped sentence pushes the second answer off the bottom.
     let mut lines = vec![
@@ -3105,9 +3136,18 @@ fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) -> Rect {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑↓ move · enter confirm · esc cancel",
+        truncate(
+            hint_for(
+                inner,
+                "↑↓ move · enter confirm · esc cancel",
+                "↑↓ · enter · esc cancel",
+            ),
+            inner,
+        ),
         Style::default().fg(FAINT),
     )));
+    let rect = modal_rect(area, w, lines.len());
+    f.render_widget(Clear, rect);
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
@@ -7726,6 +7766,62 @@ mod empty_list_tests {
         let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
         term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
         crate::tui::view::tests::rows_of(&term)
+    }
+
+    /// `#3033`: the `/new` confirmation asked the frame for eight rows and drew nine, so the
+    /// `↑↓ move · enter confirm · esc cancel` footer was clipped at every size — the one line that
+    /// says how to back out of a prompt about filing your conversation.
+    #[test]
+    fn the_new_session_modal_shows_its_key_hint() {
+        let mut app = app();
+        app.confirm_new = Some(app::NewConfirm::new());
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("esc cancel"),
+            "the way out of the prompt was clipped off:\n{screen}"
+        );
+        assert!(screen.contains("enter confirm"), "{screen}");
+        // The two answers are above it, so the footer did not push them off either.
+        assert!(screen.contains("start a new session"), "{screen}");
+        // A narrow pane shortens the hint rather than wrapping it onto a second row.
+        let narrow = frame(&app, 44, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(narrow.contains("esc cancel"), "{narrow}");
+        assert!(
+            narrow.contains("↑↓ · enter · esc cancel"),
+            "the narrow footer is the short one:\n{narrow}"
+        );
+    }
+
+    /// `#3032`: the masked secret prompt asked for six rows and drew five content lines under two
+    /// borders, so the key hint — the line that says the secret is never saved — was clipped
+    /// every time; and the dot cap ignored the ten-cell label, so a long password ran past the box.
+    #[test]
+    fn the_secret_prompt_shows_its_key_hint_and_keeps_the_cursor_inside_the_box() {
+        let mut app = app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let asked = eclipse_core::question::SecretAsked::new("sudo needs your password", "shell");
+        let mut prompt = app::SecretPrompt::new(asked, tx);
+        // Longer than the box: the dots must stop where the cursor still fits.
+        prompt.text = "x".repeat(400);
+        app.secret = Some(prompt);
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("never saved"),
+            "the line saying the secret is not stored was clipped:\n{screen}"
+        );
+        assert!(screen.contains("esc decline"), "{screen}");
+        // Every box row is inside the frame: no row wider than the pane, and the cursor is on one.
+        let rows = frame(&app, 110, crate::tui::LIVE_HEIGHT);
+        assert!(
+            rows.iter().any(|r| r.contains('\u{258f}')),
+            "the cursor is off the box:\n{screen}"
+        );
+        for row in &rows {
+            assert!(
+                row.chars().count() <= 110,
+                "a row ran past the pane: {row:?}"
+            );
+        }
     }
 
     /// `#2913`: `/model` filtered to nothing drew a box with a title, an empty middle and a footer
