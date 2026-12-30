@@ -514,12 +514,62 @@ impl Unreadable {
     }
 }
 
+/// What one key does to the menu: move the selection, settle on a choice, or nothing at all.
+///
+/// `#3047`: the answer arms matched the character alone, so `Ctrl-Y` (yank), `Alt-Y` (an Esc
+/// prefix) and `Alt-2` answered the card — the hole `#995` closed in the TUI's own approval card
+/// and this menu, the one a plain REPL run uses, was missed. A stray key must not be an answer and
+/// must not move the cursor off `Deny` either, so `j`/`k` are guarded too. `Shift` stays allowed,
+/// which is what makes the uppercase `Y`/`N` work; `Ctrl-C`/`Ctrl-D` keep meaning deny.
+///
+/// Extracted from the event loop so the keys can be asserted without a terminal: the loop itself
+/// cannot be unit-tested, because `event::read` needs a PTY.
+fn menu_key(key: &ratatui::crossterm::event::KeyEvent, selected: &mut usize) -> Option<Choice> {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    let plain_char = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+    match key.code {
+        KeyCode::Up | KeyCode::BackTab => {
+            *selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
+            None
+        }
+        KeyCode::Char('k') if plain_char => {
+            *selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
+            None
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            *selected = (*selected + 1) % Choice::ALL.len();
+            None
+        }
+        KeyCode::Char('j') if plain_char => {
+            *selected = (*selected + 1) % Choice::ALL.len();
+            None
+        }
+        KeyCode::Enter => Some(Choice::ALL[*selected]),
+        KeyCode::Esc => Some(Choice::Deny),
+        KeyCode::Char('y') | KeyCode::Char('Y') if plain_char => Some(Choice::Once),
+        KeyCode::Char('n') | KeyCode::Char('N') if plain_char => Some(Choice::Deny),
+        KeyCode::Char('1') if plain_char => Some(Choice::Once),
+        KeyCode::Char('2') if plain_char => Some(Choice::Session),
+        KeyCode::Char('3') if plain_char => Some(Choice::Deny),
+        KeyCode::Char('c') | KeyCode::Char('d')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            Some(Choice::Deny)
+        }
+        _ => None,
+    }
+}
+
 /// Draw the menu, read keys until one is confirmed. `None` means the terminal would not
 /// co-operate and the caller should fall back to the line prompt.
 fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     use ratatui::crossterm::{
         cursor,
-        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        event::{self, Event, KeyEventKind},
         terminal,
     };
 
@@ -585,26 +635,9 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                selected = selected.checked_sub(1).unwrap_or(Choice::ALL.len() - 1);
-            }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                selected = (selected + 1) % Choice::ALL.len();
-            }
-            KeyCode::Enter => break Choice::ALL[selected],
-            KeyCode::Esc => break Choice::Deny,
-            KeyCode::Char('y') | KeyCode::Char('Y') => break Choice::Once,
-            KeyCode::Char('n') | KeyCode::Char('N') => break Choice::Deny,
-            KeyCode::Char('1') => break Choice::Once,
-            KeyCode::Char('2') => break Choice::Session,
-            KeyCode::Char('3') => break Choice::Deny,
-            KeyCode::Char('c') | KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                break Choice::Deny
-            }
-            _ => {}
+        match menu_key(&key, &mut selected) {
+            Some(choice) => break choice,
+            None => continue,
         }
     };
 
@@ -957,6 +990,98 @@ mod tests {
         assert_eq!(
             read_answer(&multi, "1, 2\n"),
             Answer::Answered(vec!["a".into(), "b".into()])
+        );
+    }
+
+    /// `#3047`: `Ctrl-Y` is yank and `Alt-Y` is an Esc prefix; neither is an answer to a card, and
+    /// neither is `Alt-2`. The TUI's own card was guarded by `#995` — this is the plain REPL's
+    /// menu, which was missed, and where the same stray key settled a dangerous call.
+    #[test]
+    fn a_modified_answer_key_does_not_answer_the_plain_menus_card() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let key = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+
+        // A modified answer key decides nothing, and leaves the selection where it was.
+        for (code, modifiers) in [
+            (KeyCode::Char('y'), ctrl),
+            (KeyCode::Char('y'), alt),
+            (KeyCode::Char('Y'), ctrl),
+            (KeyCode::Char('n'), ctrl),
+            (KeyCode::Char('n'), alt),
+            (KeyCode::Char('1'), ctrl),
+            (KeyCode::Char('1'), alt),
+            (KeyCode::Char('2'), alt),
+            (KeyCode::Char('3'), ctrl),
+            (KeyCode::Char('j'), ctrl),
+            (KeyCode::Char('k'), alt),
+        ] {
+            let mut selected = Choice::default_index();
+            assert_eq!(
+                menu_key(&key(code, modifiers), &mut selected),
+                None,
+                "{code:?} with {modifiers:?} answered the card"
+            );
+            assert_eq!(
+                selected,
+                Choice::default_index(),
+                "{code:?} with {modifiers:?} moved the selection off the default"
+            );
+        }
+
+        // The plain keys still do what the footer promises — and `Shift`, which is a `Y`/`N` and
+        // not a stray key, still answers.
+        let mut selected = Choice::default_index();
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('y'), none), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('Y'), KeyModifiers::SHIFT), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('n'), none), &mut selected),
+            Some(Choice::Deny)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('2'), none), &mut selected),
+            Some(Choice::Session)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('1'), none), &mut selected),
+            Some(Choice::Once)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('3'), none), &mut selected),
+            Some(Choice::Deny)
+        );
+        // `Ctrl-C`/`Ctrl-D` still mean deny; the cursor keys and `j`/`k` still move.
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('c'), ctrl), &mut selected),
+            Some(Choice::Deny)
+        );
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('d'), ctrl), &mut selected),
+            Some(Choice::Deny)
+        );
+        let before = selected;
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('j'), none), &mut selected),
+            None
+        );
+        assert_eq!(selected, (before + 1) % Choice::ALL.len());
+        assert_eq!(
+            menu_key(&key(KeyCode::Char('k'), none), &mut selected),
+            None
+        );
+        assert_eq!(selected, before);
+        assert_eq!(
+            menu_key(&key(KeyCode::Enter, none), &mut selected),
+            Some(Choice::ALL[before])
         );
     }
 }
