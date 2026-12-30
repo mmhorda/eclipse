@@ -22995,33 +22995,95 @@ mod tests {
     /// `#2526`: the flares tab and the background button are dock rows like the rest — the shared
     /// rule names both, the hover/open state covers them, and `hidden` still hides the background
     /// button until a run exists.
+    ///
+    /// `#3068`: `#tools` was left out of every one of these lists, so the Tools button kept the
+    /// browser's own grey fill, border and centred text while its siblings were dock rows. The
+    /// loop below now covers it, and the pane's own rules are asserted further down.
     #[test]
     fn the_flares_and_background_sidebar_buttons_are_styled_like_the_other_views() {
         let rule = INDEX_HTML
-            .split("#cron, #bots, #flares, #tasks, #mcp, #problems, #notices, #settings, #logout button {")
+            .split(
+                "#cron, #bots, #flares, #tasks, #mcp, #tools, #problems, #notices, #settings, \
+                 #logout button {",
+            )
             .nth(1)
-            .expect("the dock row rule names flares and tasks");
+            .expect("the dock row rule names flares, tasks and tools");
         assert!(rule.contains("background:transparent"), "{rule}");
         assert!(rule.contains("color:var(--dim)"), "{rule}");
         assert!(rule.contains("border:0"), "{rule}");
         assert!(rule.contains("border-radius:9px"), "{rule}");
         assert!(
             INDEX_HTML.contains(
-                "#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #problems.on, #notices.on,"
+                "#cron.on, #bots.on, #flares.on, #tasks.on, #mcp.on, #tools.on, #problems.on, \
+                 #notices.on,"
             ),
-            "the flares and background buttons have the open state the rest have"
+            "the flares, tools and background buttons have the open state the rest have"
         );
         for view in [
-            "cron", "bots", "flares", "tasks", "mcp", "problems", "notices",
+            "cron", "bots", "flares", "tasks", "mcp", "tools", "problems", "notices",
         ] {
             assert!(
                 INDEX_HTML.contains(&format!("#{view}:hover")),
                 "the {view} row has the hover state the rest have"
             );
+            assert!(
+                INDEX_HTML.contains(&format!("#{view}::before")),
+                "the {view} row has the glyph the rest have"
+            );
         }
         assert!(
             INDEX_HTML.contains("#tasks[hidden] { display:none; }"),
             "hidden still hides the background button: display:block would otherwise show it"
+        );
+    }
+
+    /// `#3068`: the Tools pane's rows already carried the right classes — what was missing were
+    /// the rules. Every sibling view colours its name column, its actions column, its off rows and
+    /// its state cells; the tools table was in none of those selector lists, so a deferred tool
+    /// drew exactly like an offered one and its name was body text. Each assertion below names a
+    /// rule the pane cannot be themed without, so reverting one line fails here.
+    #[test]
+    fn the_tools_pane_rows_are_themed_like_the_other_views() {
+        // The name column: accent + monospace, as the cron, mcp and bots tables have.
+        assert!(
+            INDEX_HTML.contains("#crontable td.name, #mcptable td.name, #toolstable td.name"),
+            "the tools name column is not in the name rule"
+        );
+        // The action column and the pill buttons in it.
+        assert!(
+            INDEX_HTML.contains("#toolstable td.acts"),
+            "the defer/offer column has no right-aligned rule"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolstable td.acts button"),
+            "the defer/offer buttons have no pill sizing rule"
+        );
+        // A non-offered tool is drawn with `tr.className = 'off'`, so without this rule a deferred
+        // tool looks exactly like an offered one.
+        assert!(
+            INDEX_HTML.contains("#toolstable tr.off td.name, #toolstable tr.off td.when"),
+            "a deferred tool is not dimmed: renderTools sets tr.className = 'off'"
+        );
+        // The state cell carries a word, not a class, so the colour hangs off data-state.
+        for state in ["offered", "deferred", "disabled", "denied"] {
+            assert!(
+                INDEX_HTML.contains(&format!("#toolstable td.state[data-state=\"{state}\"]")),
+                "the tools state cell has no colour for `{state}`"
+            );
+        }
+        // ...and renderTools has to set the attribute those rules match on.
+        assert!(
+            INDEX_HTML.contains("stateTd.dataset.state = t.state;"),
+            "renderTools does not stamp the state on the cell the rules colour"
+        );
+        // The filter input is the one pane search box with no material of its own.
+        assert!(
+            INDEX_HTML.contains("#toolsfind {"),
+            "the filter input has no themed rule"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolsfind:focus-visible {"),
+            "the filter input has no keyboard-focus ring"
         );
     }
 
@@ -26752,6 +26814,12 @@ mod tests {
 
     /// `#2994`: `GET /api/sessions` carries the workspace per row, and the rail filters on it with
     /// no second request — the row carries it and a chip row is built from the same answer.
+    ///
+    /// `#3069`: and a chip whose click hides nothing is not drawn at all. A NULL row is kept by
+    /// every filter (that is the `#2994` rule, unchanged), so a store with one recorded project
+    /// has one chip, and every row — the NULLs and that project — survives the click. The gate is
+    /// two distinct projects, which is the first list a chip can narrow; asserted below against
+    /// both shapes so a revert to `!names.size` fails here.
     #[tokio::test]
     async fn the_rail_carries_the_workspace_and_filters_on_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -26817,6 +26885,40 @@ mod tests {
         assert!(
             sig.contains("s.workspace || ''"),
             "a row that gained a workspace has to redraw: {sig}"
+        );
+
+        // `#3069`: the gate that decides whether the chip row is drawn at all. A chip whose click
+        // cannot hide a row is a dead control: with one recorded project the click filters to that
+        // project, a NULL row matches every filter, and nothing on screen changes.
+        let paint =
+            function_body(INDEX_HTML, "paintWorkspaceFilter").expect("paintWorkspaceFilter");
+        assert!(
+            paint.contains("names.size < 2"),
+            "the chip row is gated on there being nothing to hide, so one project still draws a \
+             dead control: {paint}"
+        );
+        assert!(
+            !paint.contains("!names.size"),
+            "the chip row is still gated on there being *no* recorded workspace — a store with \
+             one project gets one chip that hides nothing: {paint}"
+        );
+        // A filter left over from a list that had two projects is cleared with the row, not left
+        // pointing at a project while the rail draws everything.
+        assert!(
+            paint.contains("workspaceOnly = null;"),
+            "the gate drops the row without dropping the filter: {paint}"
+        );
+        // The tooltip names the number the chip narrows to, so the chip answers "is this worth
+        // clicking" without the click.
+        assert!(
+            paint.contains("' row' : ' rows')") && paint.contains("counts.get(name)"),
+            "the chip's tooltip does not name how many rows it narrows to: {paint}"
+        );
+        // The two-workspace case: this is the list a chip can actually filter, and the gate has to
+        // let it through. Read off the same function, so the shape is proved, not assumed.
+        assert!(
+            paint.contains("counts.set(s.workspace, (counts.get(s.workspace) || 0) + 1)"),
+            "the per-project row counts the chip's tooltip names are never computed: {paint}"
         );
     }
 
@@ -28708,11 +28810,11 @@ adapter = "telegram"
         assert!(!answered.refused, "{}", answered.text);
         assert!(answered.text.contains("compacting"), "{}", answered.text);
         assert!(
-            own.compaction_armed(),
-            "`/compress` in the dashboard did not arm the dashboard's agent"
+            own.compaction_armed(&id),
+            "`/compress` in the dashboard did not arm the dashboard's agent for this session"
         );
         assert!(
-            !bot.compaction_armed(),
+            !bot.compaction_armed(&id),
             "the dashboard's `/compress` armed the bot's agent — the front decides, not the row"
         );
 
@@ -28729,10 +28831,50 @@ adapter = "telegram"
         .await;
         assert!(!answered.refused, "{}", answered.text);
         assert!(
-            bot.compaction_armed(),
+            bot.compaction_armed(&id),
             "the lane's `/compress` did not arm its own bot's agent"
         );
         assert!(bot.system_prompt().contains("you are nox"));
+    }
+
+    /// `#3067`: `/compress` with no session open refuses, and does not arm the next session the
+    /// dashboard opens. The arm is per session, so there is nothing for a session-less press to
+    /// arm — it used to set the shared agent's flag and leave the whole process compacting.
+    #[tokio::test]
+    async fn compress_with_no_session_open_refuses_and_arms_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let own = st.agent().expect("the dashboard's own agent");
+
+        let answered = crate::verb::serve(
+            &st,
+            Front::Web,
+            eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
+            "",
+            None,
+            None,
+        )
+        .await;
+        assert!(answered.refused, "{}", answered.text);
+        assert!(
+            answered.text.contains("nothing to compact"),
+            "the refusal says there is nothing to compact: {}",
+            answered.text
+        );
+        assert!(
+            !answered.text.contains("compacting"),
+            "and never the success text: {}",
+            answered.text
+        );
+
+        // And the session that comes next starts un-armed: the next id the dashboard mints has no
+        // inherited flag to compact on.
+        let id = st.store.bot_session("nox").unwrap();
+        assert!(
+            !own.compaction_armed(&id),
+            "a session-less `/compress` armed a session that did not exist yet: {}",
+            id
+        );
     }
 
     #[tokio::test]

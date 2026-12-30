@@ -5696,6 +5696,13 @@ an upgrade, and no install looks empty), and one with no project of its own: `or
 a `subagent:` or `flare:` child. A session a person or a bot held gets the workspace; a child does
 not inherit one rather than inherit a guess.
 
+**The rail's project chip stays hidden until a second project records sessions (`#3069`).** A
+chip is drawn only when there are at least two distinct recorded workspaces to choose between,
+because a filter that cannot hide a row is a dead control: with one recorded project — or none —
+the chip's click narrows to that project, every `NULL` row survives it by the rule above, and
+nothing on screen changes but the chip's own highlight. A project that goes away clears the
+filter with its chip, so the rail is never left filtered to something the row no longer offers.
+
 **`-s` opens one session or says which one it means — it never creates.** An id the store does not
 hold stops the CLI before it draws anything: a non-zero exit and one line carrying the id in full,
 the sessions directory it searched, and the two commands that find the right one (`eclipse sessions

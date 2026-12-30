@@ -1760,19 +1760,32 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 }
                             }
                             Command::Compress => {
-                                l.agent.compress_now();
-                                app.note(
-                                    NoteKind::Info,
-                                    format!(
-                                        "compacted: the next request keeps the first turn and the \
-                                         newest turn(s) ({}), and replaces the middle with the \
-                                         compiled handoff; the transcript is unchanged",
-                                        match l.agent.tail_budget() {
-                                            0 => "no token budget".to_string(),
-                                            n => format!("at most {n} estimated tokens"),
-                                        }
+                                // `#3067`: the current session's own arm, so `/new` and `/resume`
+                                // start disarmed. The guard above proved there is a turn in this
+                                // screen, so a run below has named a session — and a screen that
+                                // somehow has no id gets the refusal, not a success line.
+                                match app.session.clone() {
+                                    Some(id) => {
+                                        l.agent.compress_now(&id);
+                                        app.note(
+                                            NoteKind::Info,
+                                            format!(
+                                                "compacted: the next request keeps the first turn \
+                                                 and the newest turn(s) ({}), and replaces the \
+                                                 middle with the compiled handoff; the transcript \
+                                                 is unchanged",
+                                                match l.agent.tail_budget() {
+                                                    0 => "no token budget".to_string(),
+                                                    n => format!("at most {n} estimated tokens"),
+                                                }
+                                            ),
+                                        );
+                                    }
+                                    None => app.note(
+                                        NoteKind::Warn,
+                                        "nothing to compact yet: no session is open",
                                     ),
-                                );
+                                }
                             }
                             Command::New => {
                                 // `#1183`: no welcome pane. It is a block, and a block that has
