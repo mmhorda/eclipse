@@ -2821,7 +2821,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         | app::PickerKind::Tasks
                         | app::PickerKind::Children,
                         item,
-                    )) => Action::Resume(item.id),
+                    )) => {
+                        // `#3036`: the list holds the keyboard and draws over the transcript, so
+                        // leaving it open over the refusal (a run in flight) or the load error
+                        // hid the very note that said what went wrong — enter looked ignored.
+                        // Every other kind closes here; this one does too, and the note lands
+                        // where it can be read.
+                        app.picker = None;
+                        Action::Resume(item.id)
+                    }
                     // The list closes here; switching the model is the loop's job, because it
                     // holds the agent.
                     // Step one: the route names the next list, so the menu closes and a request
@@ -4739,7 +4747,12 @@ mod tests {
             row(Overlay::Picker, plain(KeyCode::Char('2')), "none"),
             row(Overlay::Picker, plain(KeyCode::Char('!')), "none"),
             row(Overlay::Picker, plain(KeyCode::Char('/')), "none"),
-            row(Overlay::Picker, plain(KeyCode::Enter), "resume"),
+            // `#3036`: enter closes the list, like every other kind — a refusal (a run in
+            // flight) or a load error is a note in the transcript, and the list was drawn over it.
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Picker, plain(KeyCode::Enter), "resume")
+            },
             Row {
                 after: Overlay::Line,
                 ..row(Overlay::Picker, plain(KeyCode::Esc), "none")
@@ -5640,6 +5653,34 @@ mod tests {
             asking.text.as_deref(),
             Some(""),
             "and opens an empty answer"
+        );
+    }
+
+    /// `#3036`: `enter` on a session/task/child row asked for the resume and left the list open
+    /// over the answer — so the refusal (a run in flight) or the load error was a note drawn
+    /// behind a modal that owns the keyboard. Enter looked ignored.
+    #[test]
+    fn picking_a_session_closes_the_list_so_the_answer_can_be_read() {
+        // The busy refusal: a run is in flight, so the resume cannot happen.
+        let mut a = over(Overlay::Picker);
+        a.running = true;
+        assert_eq!(action_name(&act(&mut a, plain(KeyCode::Enter))), "resume");
+        assert!(
+            a.picker.is_none(),
+            "the list is still up over the refusal it caused"
+        );
+
+        // The load-error path: the same pick, and a note the reader can now see.
+        let mut a = over(Overlay::Picker);
+        assert_eq!(action_name(&act(&mut a, plain(KeyCode::Enter))), "resume");
+        assert!(
+            a.picker.is_none(),
+            "the list is still up over the load error"
+        );
+        a.note(NoteKind::Warn, "could not open that session: boom");
+        assert!(
+            matches!(a.blocks.last(), Some(Block::Note { .. })),
+            "the note lands in the transcript, where the closed list no longer hides it"
         );
     }
 
