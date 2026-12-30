@@ -11484,8 +11484,8 @@ fn a_stopped_secret_prompt_gives_the_tty_its_echo_back_and_takes_it_again_on_res
     // SAFETY: `dup` of a descriptor this test just opened.
     let probe = unsafe { libc::dup(master) };
     assert!(probe >= 0, "could not duplicate the pty master");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
-        .args(["web", "passwd", "max"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["web", "passwd", "max"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
@@ -11493,9 +11493,27 @@ fn a_stopped_secret_prompt_gives_the_tty_its_echo_back_and_takes_it_again_on_res
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
         .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
-        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
-        .spawn()
-        .unwrap();
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) });
+    // The child gets a process group of its own. Without this it inherits the test harness's, and
+    // on a runner whose harness is a session leader that group is **orphaned** — and the kernel
+    // discards a stop signal sent to an orphaned group (POSIX: there is nothing left to `SIGCONT`
+    // it), so `SIGTSTP` never arrives and this test fails with "the prompt did not stop" while
+    // passing in an ordinary shell. Measured both ways: with `setpgid(0, 0)` the child's parent is
+    // still in its session, so the group has a parent and the stop is delivered.
+    //
+    // The pty is deliberately *not* this child's controlling terminal, so the `tcsetattr` the
+    // guard does from a background group raises no `SIGTTOU`: that signal is only for the
+    // controlling terminal of the caller's session.
+    // SAFETY: `setpgid` is async-signal-safe and runs in the forked child before `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
     // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
     unsafe { libc::close(slave) };
 
