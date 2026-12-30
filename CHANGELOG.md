@@ -6,6 +6,59 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.41.21] — 2026-12-30
+
+The 0.41.8 web audit lane: the seventeen fixes in the dashboard page that were merged as #3024
+after 0.41.20 was tagged, and the eighteenth issue of that lane closed as falsified. Every fix
+carries a test that was reverted to watch it fail, and #2896 and #2897 were measured live in a
+headless Chrome against the old binary and the new one.
+
+No config key moves, so the config shape does not move and this build ships **40**.
+
+### The web audit lane, the drawn page (`#2866`, `#2897`, `#2900`)
+
+A stats chip's accessible name is its own measurement again — `aria-label` had been set to the
+tooltip sentence, so `↑95 t/s` was announced as "decode speed, tokens per second — the server's own
+decode timing when it reports one" and the number never reached a screen reader (`#2866`); a patch
+row's summary no longer prints the line delta twice, because the verdict already says `1 hunk · +60
+−60` (`#2897`); and the MCP empty-state cell spans all seven columns of its table (`#2900`).
+
+### The web audit lane, the copy control and a truncated diff (`#2870`, `#2871`, `#2872`, `#2896`)
+
+A `web_search` row with hits copies the hits: the branch that built the `title`/`url`/`snippet`
+blocks sat inside a `typeof v === 'string'` test it could never pass, so the button fell through to
+the raw query (`#2870`); a diff payload is labelled `copy diff` whether or not the page clamped it,
+because `rows` holds the changed lines and not the file (`#2871`); a file preview no longer records
+itself as loaded when the read failed, which had locked the pane to the error note until a reload
+(`#2872`); and the `▾ N more lines` marker on a truncated diff is a button that draws the rest of
+the rows — it was a bare `div` with a disclosure caret and nothing behind it (`#2896`).
+
+### The web audit lane, the replay and the rail (`#2867`, `#2868`, `#2884`, `#2892`, `#2893`, `#2894`)
+
+Replay draws the file cards a turn delivered even when the message also carries pictures or has no
+text of its own, which is what the live turn already did (`#2867`); a repeat-call collapse during
+`loadOlder` compares against the page being prepended instead of the bottom of `log`, where the
+newest page sits (`#2868`); `/new` resets the stats row with the session, the transcript and the
+URL (`#2884`); an empty or blank rename is ignored on the page rather than sent and refused by the
+store with a 400 (`#2892`); archiving the open session with the archived filter off lets go of the
+URL, the transcript and the stats, as `delete` does (`#2893`); and a session opened from a find hit
+is marked active in the rail, whose hit rows are not in the list `markActive` used to walk (`#2894`).
+
+### The web audit lane, the composer and the panels (`#2883`, `#2885`, `#2898`, `#2899`)
+
+Deleting a `[Pasted #N: …]` placeholder by hand drops its chip with it instead of leaving an orphan
+that Send silently skipped (`#2883`); the prefilled `https://` is refused for what it is missing —
+a host — and the status line is cleared when a view changes and when an attach prompt opens
+(`#2885`); opening the gateway panel no longer flips its pill to "every lane is attached" over a
+card reading `Lanes none attached` (`#2898`); and saving a slow MCP server disables the button and
+says `saving…` instead of leaving the previous error showing and the button live (`#2899`).
+
+### Falsified (`#2869`)
+
+Nothing to fix: `mdPin` pins every cell to its own grid row and column, so a short row in a
+`display: contents` table already leaves its columns empty. That landed in `668077e1`, shipped in
+0.41.10, and the issue was filed against the older tree `87e28f0b`.
+
 ## [0.41.20] — 2026-12-30
 
 The 0.41.8 minor pile finishes here: the whole TUI behaviour lane — 27 issues across four PRs —
