@@ -6209,7 +6209,9 @@ Before any of that, and cheaper than any of it, there is the **prune** (`#2683`,
 used to be nothing: the first turn past the rail paid a full handoff and a rewritten request prefix.
 The prune shortens the history first, with no model call and no handoff, in four passes: byte-identical
 tool results are back-referenced to the newest copy; an oversized `tool_calls[].function.arguments`
-is cut; an old tool result past 400 estimated tokens is stubbed to its head and tail; older picture
+is cut; an old tool result past 400 estimated tokens is stubbed — to the **digest** Eclipse stored
+beside the result when it produced it (what ran and how it went, one line) when it has one, and to
+its head and tail when it has none; older picture
 payloads are retired all but the newest three. **Every stub names the spill file it wrote and the
 `[#N]` row**, so nothing omitted is lost, and a spill that cannot be written leaves that result
 whole. The newest `protect_last_n` turns — or the newest step, in a one-turn marathon — are never

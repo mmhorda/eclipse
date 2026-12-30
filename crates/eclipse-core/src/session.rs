@@ -2057,6 +2057,56 @@ impl SessionStore {
         })
     }
 
+    /// The digest one call's result was reduced to (`#3005`).
+    ///
+    /// Kept beside the message and the verdict for the same reason [`set_tool_change`] is: the
+    /// digest is a fact about the call, decided where the result is produced, and the reader (the
+    /// prune) has only the transcript row to go on. The call id is the join key the other two
+    /// tables already use, so a replayed row, an outcome mark and a digest agree on one name.
+    pub fn set_tool_digest(&self, id: &str, call_id: &str, digest: &str) -> Result<()> {
+        validate_id(id)?;
+        let session = id.to_string();
+        let call = call_id.to_string();
+        let digest = digest.to_string();
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO tool_digests (session_id, call_id, digest) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET digest = excluded.digest",
+                    rusqlite::params![session, call, digest],
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded digest for a session, by call id — one query for the whole transcript, like
+    /// [`tool_changes`](Self::tool_changes) and [`tool_outcomes`](Self::tool_outcomes).
+    ///
+    /// Empty for a session recorded before this build, and the prune then shortens a result the
+    /// way it always did: a digest is what makes a stub lossless, not what makes it possible.
+    pub fn tool_digests(&self, id: &str) -> Result<std::collections::HashMap<String, String>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT call_id, digest FROM tool_digests WHERE session_id = ?1")
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (call, text) = row.map_err(|e| Error::Session(e.to_string()))?;
+                out.insert(call, text);
+            }
+            Ok(out)
+        })
+    }
+
     /// Every recorded verdict for a session, by call id. An empty map is a session recorded before
     /// this table existed, and the reader falls back to reading the text.
     pub fn tool_outcomes(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
@@ -5321,6 +5371,19 @@ CREATE TABLE IF NOT EXISTS tool_changes (
   rows       TEXT NOT NULL,
   PRIMARY KEY (session_id, call_id)
 );
+-- `#3005`: a compact digest of a tool result, kept beside the message, the verdict and the change
+-- rows. The prune (`crate::prune`) shortens old results, and a shortened result used to be only a
+-- head-and-tail cut of the text; with a digest stored where the result was produced, the stub can
+-- say what ran and how it went — the facts a later reader needs — rather than merely quoting the
+-- first and last of it. A new table rather than a column, so an older `sessions.db` opens without
+-- a migration step, and a session recorded before this build has no row and prunes exactly as it
+-- did before.
+CREATE TABLE IF NOT EXISTS tool_digests (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  call_id    TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  PRIMARY KEY (session_id, call_id)
+);
 -- `#172`: one standing goal per session, and every judgement made about it. A new table rather
 -- than a column, so an older `sessions.db` opens without a migration step and a session that has
 -- never had a goal keeps no row at all. The foreign key is the whole of `deleting a session
@@ -5911,6 +5974,37 @@ mod tests {
         );
         assert_eq!(marks.get("c1"), Some(&true));
         assert_eq!(marks.get("c2"), Some(&false));
+    }
+
+    /// `#3005`: a digest written beside a call is read back, keyed by the same call id the verdict
+    /// uses, and a second write for one call is that same write. A session with none answers an
+    /// empty map rather than an error, which is what lets a session from before this build prune
+    /// the way it always did.
+    #[test]
+    fn a_tool_digest_is_recorded_beside_the_call_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        store.append(&id, &Message::user("read it")).unwrap();
+        assert!(
+            store.tool_digests(&id).unwrap().is_empty(),
+            "nothing recorded is an empty map, not an error"
+        );
+
+        store
+            .set_tool_digest(&id, "c1", "Read notes.md — 120 lines")
+            .unwrap();
+        store
+            .set_tool_digest(&id, "c1", "Read notes.md — 121 lines")
+            .unwrap();
+
+        let digests = store.tool_digests(&id).unwrap();
+        assert_eq!(digests.len(), 1, "the second write is the same write");
+        assert_eq!(
+            digests.get("c1").map(String::as_str),
+            Some("Read notes.md — 121 lines"),
+            "{digests:?}"
+        );
     }
 
     /// Insert a session directly, so age-based pruning can be tested without waiting.

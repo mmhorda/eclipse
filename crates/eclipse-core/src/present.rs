@@ -447,6 +447,35 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
     }
 }
 
+/// How long a digest may be, in characters.
+///
+/// Enough for a command and an exit status beside it, short enough that replacing a shortened
+/// result with its digest is always the smaller of the two — which is the whole point of it.
+pub const DIGEST_CHARS: usize = 240;
+
+/// The compact digest stored beside a tool result (`#3005`).
+///
+/// One line naming what a later reader needs: **what ran, on what, and how it went**. It exists so
+/// the deterministic prune can replace a shortened result with something that is still the truth
+/// rather than a head-and-tail cut of the text.
+///
+/// Built by the two per-tool classifiers a chat already draws with — [`call`] for the phrase and
+/// [`verdict`] for the outcome — so the digest is decided in the one place that says what a tool's
+/// output means, and never by a regex over the text. Past tense, because it describes a call that
+/// has finished ([`Call::settled`]).
+pub fn digest(name: &str, arguments: &str, output: &str, is_error: bool) -> String {
+    let described = call(name, arguments, None).settled();
+    let what = match described.block.as_deref() {
+        // A shell call is its command: `Ran \`cargo test\`` says more than `Ran`.
+        Some(block) => format!("{} `{}`", described.words, flatten(block)),
+        None => described.words.clone(),
+    };
+    clip(
+        format!("{what} — {}", verdict(name, output, is_error)),
+        DIGEST_CHARS,
+    )
+}
+
 /// What a tool that answered with something readable says, or `done` when it said nothing.
 ///
 /// `#1999`: the tool-specific arms fell back to `clip(flatten(…), 140)` directly, so an empty
@@ -792,6 +821,45 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#3005`: the digest a tool result is reduced to is one line saying **what ran and how it
+    /// went**, built from the two classifiers a chat already draws with — never a regex over the
+    /// text. It is past tense (the call has finished) and it is bounded, so replacing a shortened
+    /// result with it is always the smaller of the two.
+    #[test]
+    fn a_digest_says_what_ran_and_how_it_went_in_one_bounded_line() {
+        let ran = digest(
+            "shell",
+            r#"{"command":"cargo test -p eclipse-core"}"#,
+            "exit code: 0\nstdout:\nok\ntest result: ok\nstderr:\n",
+            false,
+        );
+        assert_eq!(ran, "Ran `cargo test -p eclipse-core` — exit 0 · 2 lines");
+
+        let failed = digest(
+            "read_file",
+            r#"{"path":"notes.md"}"#,
+            "error: no such file or directory: notes.md",
+            true,
+        );
+        assert_eq!(
+            failed, "Read notes.md — error: no such file or directory: notes.md",
+            "a failed call says what went wrong, in the past tense"
+        );
+
+        // Bounded: a huge result cannot make a digest that is bigger than what it replaces.
+        let huge = digest(
+            "shell",
+            r#"{"command":"seq 1 100000"}"#,
+            &format!("exit code: 0\nstdout:\n{}", "1\n".repeat(10_000)),
+            false,
+        );
+        assert!(
+            huge.chars().count() <= DIGEST_CHARS,
+            "the digest is bounded: {} chars",
+            huge.chars().count()
+        );
+    }
 
     /// `#1461`: a recorded call is drawn from the JSON the model wrote, never from the coerced
     /// value, so this line has to read the argument the way the dispatch pass does — otherwise a

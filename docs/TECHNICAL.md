@@ -116,12 +116,12 @@ never learns exists.
 | `compact` | Compaction's compute half: a conversation compiled into a handoff with no model in the loop, so the same transcript twice produces the same bytes and a fact that is not in it cannot appear. `eclipse compact verify` compiles twice and re-reads every `[#N]` from its row. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `memory_bank` | `#802`: the external memory bank behind `[memory] backend = "hindsight"` — an archive on a server that is searched on demand through a tool the model chooses to call, never injected on its own. `MEMORY.md` stays the identity layer. |
-| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result to its head and tail, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill, and a stub that cannot name a file or a row leaves that message whole. |
+| `prune` | `#2683`: the deterministic prune stage between "the history fits" and "compile the whole middle away". Four passes over `&[Message]` — dedup byte-identical tool results, cut oversized `tool_calls[].function.arguments`, stub an over-floor tool result, retire older picture payloads — returning a fresh `Vec<Message>` plus what it did. Pure, no I/O: the caller owns the spill and the digests, and a stub that cannot name a file or a row leaves that message whole. `#3005`: pass 3 replaces a shortened result with the **digest** stored with it (`tool_digests`, built by `present::digest`) rather than a head-and-tail cut of a text nobody can read any more; a result with no digest — a session written before this build — is stubbed exactly as before. |
 | `prompt_blocks` | `#244`: the standing instruction blocks that ride after the configured system prompt — how to behave with tools, which is a property of a model family rather than of the project, so it lives in a small library instead of in the user's own words. |
 | `contextbar` | The context bar: how much of the model's window the last prompt took, in one arithmetic shared by the composer's line, the full-screen read-out and the dashboard's stats row (they had three, and the dashboard's denominator was the compaction rail). |
 | `panel` | `#723`, `#1166`: the region above the composer as one stack of five sections — the plan, the background runs, the flare runs, the words typed while it works, the children it delegated — in the one order every surface draws them. |
 | `paste` | Big pastes: the text is held aside and the line carries a chip (`[Pasted #1: 12 line(s), 4210 chars]`), put back in on submit. The model never sees a chip. |
-| `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. |
+| `present` | `#1174`: how a tool call and its verdict read in a chat — the sentence beside `tools::icon`, one line saying how the call went, shared by the terminal, the dashboard and the chat. `#3005`: `digest` is the same two classifiers condensed into the one bounded line stored beside a tool result (`tool_digests`), so a pruned result can be replaced by what ran and how it went. |
 | `deliver` | `MEDIA:` delivery: `MEDIA:/absolute/path` alone on its line is the marker every surface that can draw a file looks for, and the extension list decides what may be handed over at all. `#2602`: the store records every path a stored reply delivered in `<sessions>/delivered.txt` beside `sessions.db`, and the dashboard's read routes serve those paths in addition to the four read roots — the marker is the permission for that one file, never a fifth root, and the write routes stay on the workspace. |
 | `vision` | `#346`: what a turn does with a picture — `native` (the turn's own model, refused before the turn starts when it cannot see), `text` (a describe route) and `auto` — and the cloud gate the describe route keeps. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `ask` by default (prompting on tainted writes). |
@@ -7409,7 +7409,8 @@ arrive at the same string. The wire shape is built where the wire is built.
   `prune` module walks `&[Message]` in four passes, cheapest first: dedup byte-identical `tool`
   results (lossless, so no floor and no gate — the newest copy stays whole and the older becomes a
   back-reference naming its index); cut an oversized `tool_calls[].function.arguments`; stub an old
-  tool result past `tool_result_floor_tokens` to its head and tail; retire older picture payloads
+  tool result past `tool_result_floor_tokens` — to its **digest** when the call has one, and to its
+  head and tail when it has none (`#3005`); retire older picture payloads
   keeping the newest `pictures_floor`. It is pure — the caller owns the spill — and returns a fresh
   `Vec<Message>` plus a `Pruned` count. Every stub carries `the spill file` **and** `row [#N]`,
   `Message::seq` being the row the store already gave it; a spill that fails leaves that message
@@ -7423,6 +7424,18 @@ arrive at the same string. The wire shape is built where the wire is built.
   the plan is computed: when the rail is crossed (or a compaction forced) the pruned history is
   planned again and every downstream reader — `compiled_note`, `assemble`, the overflow retrim —
   reads that one, so the request and its `Windows` indices cannot drift.
+- **A shortened result is replaced by its digest, not by a cut of its text** (`#3005`). Eclipse
+  builds its own result strings, so the digest is written where the result is produced — beside
+  `tool_outcomes` and `tool_changes`, as a `tool_digests` row keyed by the same call id — and not
+  by a regex over the text afterwards. `present::digest` is the one producer: the phrase
+  `present::call` already draws (past tense, since the call has finished) plus the `present::verdict`
+  line, bounded at `DIGEST_CHARS`. So a stub says `Ran \`cargo test\` — exit 0 · 14 lines` instead
+  of quoting the first and last of a result nobody can read any more, and the spill file and the
+  `[#N]` row are still named beside it. A session recorded before this build has no `tool_digests`
+  row, and its results are stubbed to head and tail exactly as they were: a digest is what makes a
+  stub lossless, not what makes it possible. The prune stays pure — the digest map is a parameter, so
+  the plan site reads it in one query (`SessionStore::tool_digests`) the way it already owns the
+  spill.
 - **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
   `messages_fts` row are one decision (a crash between them left a hit whose content no longer
   matched the message it names), the FTS write sits behind `db.fts` like every other one in this

@@ -5160,6 +5160,19 @@ impl Agent {
             msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            // `#3005`: a replayed call is the same call, so it gets the same digest the live loop
+            // would have written — built from the arguments that actually ran and the result that
+            // was actually stored, after the hooks and the cap.
+            let _ = self.store.set_tool_digest(
+                id,
+                &call.id,
+                &crate::present::digest(
+                    &name,
+                    &arguments,
+                    msg.content.as_deref().unwrap_or(""),
+                    outcome.is_error,
+                ),
+            );
             // `#2709`: a call that ran on resume is a call that changed something — record it the
             // same way the live loop does, so a replayed transcript draws its rows too.
             //
@@ -7371,7 +7384,14 @@ impl Agent {
                         .and_then(|s| s.write(text))
                         .map(|path| path.display().to_string())
                 };
-                let (smaller, done) = crate::prune::prune(&history, &self.prune, &wrote);
+                // `#3005`: what each result was reduced to when it was written, so the stub the
+                // prune commits can be the digest instead of a cut of the text. One query for the
+                // transcript, read here — never inside `prune`, which does no I/O. A read that
+                // fails, or a session recorded before this build, is an empty map and the prune
+                // shortens what it always shortened.
+                let digests = self.store.tool_digests(session_id).unwrap_or_default();
+                let (smaller, done) =
+                    crate::prune::prune_with_digests(&history, &self.prune, &wrote, &digests);
                 if !done.is_empty() {
                     let replanned = if forced_now {
                         crate::context::plan_forced(
@@ -8796,6 +8816,24 @@ impl Agent {
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
                 self.store
                     .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                // `#3005`: the digest, computed here where Eclipse built the result string itself
+                // and **after** the hooks and the cap — it describes what the model is handed, not
+                // what the tool printed before redaction. Beside the outcome row and before
+                // `clear_call`, for the same reason the outcome is: a death in between leaves a row
+                // the resume reads as "it ran", and one that also has its digest.
+                //
+                // Best effort, like the change record: a digest that cannot be written costs a
+                // lossless stub later, never the turn.
+                let _ = self.store.set_tool_digest(
+                    session_id,
+                    &call.id,
+                    &crate::present::digest(
+                        name,
+                        &call.function.arguments,
+                        msg.content.as_deref().unwrap_or(""),
+                        outcome.is_error,
+                    ),
+                );
                 // `#2993`: the intent recorded before the dispatch has been carried out, so its row
                 // goes — the transcript is now the record of this call, and a row left behind would
                 // show up in `eclipse approve <session> --list` as a call nobody answered. The
@@ -22164,6 +22202,99 @@ memory = {memory:?}
             std::path::Path::new(named).is_file(),
             "the stub names a file that exists: {named}"
         );
+    }
+
+    /// `#3005`: a result this build wrote carries a digest beside it, and the prune at the plan
+    /// site replaces the shortened result with that digest rather than with a cut of the text.
+    /// Asserted through what the provider was actually sent, so the whole lane is proved: the
+    /// runtime writes the digest where the result is produced, the plan site reads it, and pass 3
+    /// consumes it.
+    #[tokio::test]
+    async fn a_tool_result_written_by_this_build_is_stubbed_with_its_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(6);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut reg = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        reg.register(Arc::new(DistinctBlob), Policy::Allow);
+        let mut a = Agent::new(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            8,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        a = a.with_context_policy(0.7, 6, 6_200, 6_000);
+        a = a.with_prune(crate::prune::PruneConfig {
+            protect_last_n: 6,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..crate::prune::PruneConfig::default()
+        });
+        a = a.with_memory(
+            None,
+            crate::config::RetainWhen::Off,
+            Some(dir.path().join(".eclipse").join("state")),
+        );
+
+        let run = a
+            .run(None, "keep going", &AllowAll, &|_| {})
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.reply, "answered");
+
+        // The digest landed beside the call, written where the result was produced: one row for
+        // every tool call the run made, keyed by the call id the verdict and the change rows use.
+        let id = a
+            .store()
+            .list()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the run created a session")
+            .id;
+        let stored = a.store().tool_digests(&id).unwrap();
+        assert_eq!(stored.len(), 6, "one digest per tool call: {stored:?}");
+        let digest = stored
+            .values()
+            .next()
+            .expect("a tool result written by this build has a digest beside it")
+            .clone();
+        assert!(
+            digest.contains(" — "),
+            "the digest names what ran and how it went: {digest}"
+        );
+
+        // And the stub the provider was sent is that call's own digest, not a cut of the text.
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the answering request");
+        let stubs: Vec<&Message> = last
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|t| t.contains("cut by the context prune"))
+            })
+            .collect();
+        assert!(!stubs.is_empty(), "the prune stubbed nothing to assert on");
+        for m in &stubs {
+            let text = m.content.as_deref().unwrap();
+            let call = m.tool_call_id.as_deref().unwrap();
+            let own = stored
+                .get(call)
+                .unwrap_or_else(|| panic!("no digest stored for {call}: {stored:?}"));
+            assert!(
+                text.contains(own.as_str()),
+                "the stub carries the digest stored for its own call: {text}"
+            );
+            assert!(
+                !text.contains("kept the first"),
+                "and not a cut of the text: {text}"
+            );
+        }
     }
 
     /// `#2684`: a seeded session parked just over its rail, with the tool specs and system prompt

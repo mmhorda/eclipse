@@ -18,6 +18,13 @@
 //! before the stub is committed, and the stub names the file **and** the row. A write that fails
 //! leaves that result whole; the run does not fail.
 //!
+//! `#3005`: what stands in for the text is not a cut of it any more, when the call has a digest. A
+//! result written by this build carries a one-line digest of what ran and how it went
+//! (`crate::present::digest`, stored in `tool_digests`), and pass 3 replaces a shortened result with
+//! that digest — still naming the spill file and the `[#N]` row, so the whole text is one read
+//! away. A result with no digest, which is every session recorded before this build, is stubbed to
+//! its head and its tail exactly as it was.
+//!
 //! Nothing here touches the store: this is the send-path copy, the same rule trimming and picture
 //! eviction already follow.
 
@@ -101,12 +108,35 @@ impl Pruned {
 /// A named type rather than a bare `&dyn Fn`, so the signature and the call site read as one thing.
 pub type Spill<'a> = dyn Fn(&str, Option<u64>) -> Option<String> + 'a;
 
+/// The digest each call's result was reduced to when it was produced, keyed by call id (`#3005`).
+///
+/// A map rather than a store handle: this file touches no I/O, and the same rule the spill follows
+/// applies to it — the caller owns the read, the prune only consumes the answer. An empty map is a
+/// session written before this build, and every pass then behaves exactly as it did before.
+pub type Digests = std::collections::HashMap<String, String>;
+
 /// Prune `history` for one request.
 ///
 /// Returns the pruned history — a fresh `Vec`, the caller's slice untouched — and what was done.
 /// `spill(text, seq)` writes `text` where a reader can find it and answers the path; `None` leaves
 /// that message whole.
 pub fn prune(history: &[Message], cfg: &PruneConfig, spill: &Spill<'_>) -> (Vec<Message>, Pruned) {
+    prune_with_digests(history, cfg, spill, &Digests::new())
+}
+
+/// [`prune`], with each call's digest in hand (`#3005`).
+///
+/// The ONLY difference is what pass 3 writes in place of the text it shortened: a result that has
+/// a digest is replaced by the digest, which is what ran and how it went, and the spill file and
+/// the row are still named beside it. A result with no digest — a session recorded before this
+/// build, a call whose digest could not be written — is stubbed to its head and tail exactly as it
+/// was. Nothing else moves: the passes, their floors and the commit gate are the same.
+pub fn prune_with_digests(
+    history: &[Message],
+    cfg: &PruneConfig,
+    spill: &Spill<'_>,
+    digests: &Digests,
+) -> (Vec<Message>, Pruned) {
     let mut out: Vec<Message> = history.to_vec();
     if !cfg.enabled || out.is_empty() {
         return (out, Pruned::default());
@@ -134,7 +164,14 @@ pub fn prune(history: &[Message], cfg: &PruneConfig, spill: &Spill<'_>) -> (Vec<
     }
     if cfg.tool_result_floor_tokens > 0 {
         commit_pass(&mut out, &mut lossy, cfg.pass_floor_tokens, |h, d| {
-            stub_results(h, protected, cfg.tool_result_floor_tokens, spill, d)
+            stub_results(
+                h,
+                protected,
+                cfg.tool_result_floor_tokens,
+                spill,
+                digests,
+                d,
+            )
         });
     }
     commit_pass(&mut out, &mut lossy, cfg.pass_floor_tokens, |h, d| {
@@ -362,11 +399,17 @@ fn row_note(seq: Option<u64>) -> String {
 /// [`crate::context::demoted_tool_result`] already writes exactly this kind of marker, but
 /// `assemble` only reaches it inside the protected tail and only when the tail budget is in force —
 /// which is the reach this pass widens.
+///
+/// `#3005`: when the call has a digest, the digest is what stands in for the text. A head-and-tail
+/// cut is a quotation of a result nobody can read any more; the digest says what ran and how it
+/// went, and the spill file and the row are still named beside it so the whole text is one `[#N]`
+/// or one `read_file` away.
 fn stub_results(
     out: &mut [Message],
     protected: usize,
     floor_tokens: usize,
     spill: &Spill<'_>,
+    digests: &Digests,
     done: &mut Pruned,
 ) {
     for i in 0..protected.min(out.len()) {
@@ -383,28 +426,42 @@ fn stub_results(
             // A spill that cannot be written leaves that result whole, and the run does not fail.
             continue;
         };
+        let digest = out[i]
+            .tool_call_id
+            .as_deref()
+            .and_then(|call| digests.get(call));
         let total = text.chars().count();
-        // The marker is paid for out of the same floor it announces.
-        let keep = (floor_tokens * 4).saturating_sub(220);
-        let head_len = keep * 3 / 4;
-        let tail_len = keep - head_len;
-        let head: String = text.chars().take(head_len).collect();
-        let tail: String = text
-            .chars()
-            .rev()
-            .take(tail_len)
-            .collect::<Vec<char>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let marker = format!(
-            "\n…[tool result cut by the context prune: kept the first {head_len} and the last \
-             {tail_len} of {total} characters; the whole text is in {}{} — re-read it with \
-             read_file or a narrower command]…\n",
-            path,
-            row_note(out[i].seq),
-        );
-        let stub = format!("{head}{marker}{tail}");
+        let stub = match digest {
+            Some(digest) => format!(
+                "…[tool result cut by the context prune — the digest stored with it: {digest}; the \
+                 whole text is in {}{} — re-read it with read_file or a narrower command]…",
+                path,
+                row_note(out[i].seq),
+            ),
+            None => {
+                // The marker is paid for out of the same floor it announces.
+                let keep = (floor_tokens * 4).saturating_sub(220);
+                let head_len = keep * 3 / 4;
+                let tail_len = keep - head_len;
+                let head: String = text.chars().take(head_len).collect();
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(tail_len)
+                    .collect::<Vec<char>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let marker = format!(
+                    "\n…[tool result cut by the context prune: kept the first {head_len} and the \
+                     last {tail_len} of {total} characters; the whole text is in {}{} — re-read it \
+                     with read_file or a narrower command]…\n",
+                    path,
+                    row_note(out[i].seq),
+                );
+                format!("{head}{marker}{tail}")
+            }
+        };
         let before = estimate_text_tokens(&text);
         let after = estimate_text_tokens(&stub);
         out[i].content = Some(stub);
@@ -881,5 +938,85 @@ mod tests {
         let (pruned, done) = prune(&h, &cfg, &always("/tmp/s.txt"));
         assert_eq!(done, Pruned::default(), "{done:?}");
         assert_eq!(pruned, h);
+    }
+
+    /// `#3005`: a shortened result is replaced by the digest stored with it — what ran and how it
+    /// went — rather than by a cut of a text the model can no longer read. The spill file and the
+    /// row are still named, so the whole text is still one `[#N]` or one `read_file` away.
+    #[test]
+    fn a_stubbed_result_carries_its_digest_instead_of_a_cut_of_the_text() {
+        let cfg = PruneConfig {
+            protect_last_n: 2,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..PruneConfig::default()
+        };
+        let mut h = history(8, &body());
+        for (n, m) in h.iter_mut().enumerate() {
+            if m.role == Role::Tool {
+                m.seq = Some(n as u64);
+            }
+        }
+        let mut digests = Digests::new();
+        for i in 0..8 {
+            digests.insert(
+                format!("c{i}"),
+                format!("Ran `cargo test` — exit 0 · {} lines", i + 1),
+            );
+        }
+        let (pruned, done) = prune_with_digests(&h, &cfg, &always("/tmp/s.txt"), &digests);
+        assert!(done.results_stubbed > 0, "{done:?}");
+        let stubs: Vec<&Message> = pruned
+            .iter()
+            .filter(|m| {
+                m.role == Role::Tool
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|t| t.contains("cut by the context prune"))
+            })
+            .collect();
+        assert_eq!(stubs.len(), done.results_stubbed);
+        for m in &stubs {
+            let text = m.content.as_deref().unwrap();
+            let call = m.tool_call_id.as_deref().unwrap();
+            assert!(
+                text.contains(digests[call].as_str()),
+                "the stub says what ran and how it went: {text}"
+            );
+            assert!(
+                !text.contains("kept the first"),
+                "no cut of the text survives a digest: {text}"
+            );
+            assert!(text.contains("/tmp/s.txt"), "the file is named: {text}");
+            assert!(
+                text.contains(&format!("row [#{}]", m.seq.unwrap())),
+                "the row is named: {text}"
+            );
+        }
+    }
+
+    /// `#3005`: a session recorded before this build has no digest, and it prunes **exactly** as it
+    /// did before — the head-and-tail stub, byte for byte. A digest is what makes a stub lossless,
+    /// not what makes it possible.
+    #[test]
+    fn a_result_with_no_digest_is_stubbed_the_way_it_always_was() {
+        let cfg = PruneConfig {
+            protect_last_n: 2,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..PruneConfig::default()
+        };
+        let h = history(8, &body());
+        let (before, _) = prune(&h, &cfg, &always("/tmp/s.txt"));
+        let (after, done) = prune_with_digests(&h, &cfg, &always("/tmp/s.txt"), &Digests::new());
+        assert!(done.results_stubbed > 0, "{done:?}");
+        assert_eq!(before, after, "with no digests the prune is unchanged");
+        assert!(
+            after.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|t| t.contains("kept the first"))),
+            "the head-and-tail stub is still what an undigested result gets"
+        );
     }
 }
