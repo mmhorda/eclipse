@@ -678,6 +678,26 @@ enum Chosen<'a> {
     OffChain(&'a crate::config::NamedRoute),
 }
 
+/// `#3067`: where one session's `/compress` stands.
+///
+/// `/compress` used to set a process-wide `AtomicBool`, so one press in a long-lived dashboard or
+/// gateway left *every* session it went on to serve compacting forever, and even inside the
+/// session that asked, re-running `plan_forced` on every later turn moved the drop boundary one
+/// step per turn — which rewrote the system prompt's handoff block every turn, busted the prompt
+/// prefix cache, paid the judge model on every turn, and shrank the live tail to a sliding window
+/// of `protect_last_n` steps.
+///
+/// So the state is per session and it is spent once:
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forced {
+    /// `/compress` was typed and no request has been planned for this session since.
+    Armed,
+    /// A request was planned and dropped `head_end..=covered_to`; that range stays replaced by the
+    /// handoff, and everything *after* `covered_to` is sent verbatim from here on. The frontier is
+    /// a fixed point, so the plan is stable from turn to turn and the cache stays hot.
+    Pinned { head_end: usize, covered_to: u64 },
+}
+
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
     /// The provider configuration this agent was built from, kept only so that a model chosen
@@ -785,9 +805,13 @@ pub struct Agent {
     /// seconds for a fake build is a test nobody runs twice.
     diagnostics_budget: std::time::Duration,
     context_budget_tokens: usize,
-    /// Set by `/compress`: plan every request from here on as if the budget were reached, so the
-    /// middle of the session is replaced by the handoff even when it would have fitted.
-    compact_forced: std::sync::atomic::AtomicBool,
+    /// `#3067`: where one session's `/compress` stands, keyed by the session it was typed in.
+    ///
+    /// It used to be one `AtomicBool` on the `Agent`, and every session the process went on to
+    /// serve inherited it: a dashboard or gateway that compacted once compacted everything until a
+    /// restart. Two stages per session — [`Forced::Armed`] until a request is planned for it, then
+    /// [`Forced::Pinned`] at the frontier that plan produced, so the drop is planned *once*.
+    compact_forced: Mutex<std::collections::HashMap<String, Forced>>,
     /// Ask one model one bounded question about *why* the dropped turns went the way they did,
     /// and keep the answer only if it survives [`crate::compact::clean_judgement`].
     judge: bool,
@@ -1606,7 +1630,7 @@ impl Agent {
             judge_approvals: false,
             approval_timeout: None,
             autotitle: false,
-            compact_forced: std::sync::atomic::AtomicBool::new(false),
+            compact_forced: Mutex::new(std::collections::HashMap::new()),
             judge_timeout: std::time::Duration::from_secs(45),
             lock_wait: crate::session::LOCK_WAIT,
             // `#3015`: no wall-clock bound by default, which is the behaviour before the issue.
@@ -2667,25 +2691,96 @@ impl Agent {
         self.handoff_chars.min(share).max(200)
     }
 
-    /// Compact this session from now on, whatever the budget says: every request keeps the first
-    /// turn and the newest `protect_last_n` turns verbatim and replaces everything between them
-    /// with the compiled handoff. The transcript on disk is untouched, so `/compress` can never
-    /// lose a message — it changes what is *sent*, and the handoff's `[#N]` rows still point at the
+    /// Compact `session_id` from now on, whatever the budget says: the first turn and everything
+    /// after the frontier `/compress` pins stay verbatim and the middle between them is replaced
+    /// by the compiled handoff. The transcript on disk is untouched, so `/compress` can never lose
+    /// a message — it changes what is *sent*, and the handoff's `[#N]` rows still point at the
     /// rows of the transcript they stand in for.
     ///
-    /// It is process-wide by design: the thing a person wants when they type `/compress` is a
-    /// smaller session from here on, not one shrunken request followed by a full one again.
-    pub fn compress_now(&self) {
-        self.compact_forced
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    /// It is per session (`#3067`): a `/compress` in one conversation is no claim about any other,
+    /// and it does not survive the session it was typed in.
+    pub fn compress_now(&self, session_id: &str) {
+        if let Ok(mut armed) = self.compact_forced.lock() {
+            armed.insert(session_id.to_string(), Forced::Armed);
+        }
     }
 
-    /// Whether `/compress` has armed this agent, so the next request compacts first. Read where
-    /// the answer has to be told apart per agent rather than assumed (the `/compress` row in a
+    /// Forget `/compress` for `session_id`: the next request is planned on the budget again.
+    pub fn disarm_compaction(&self, session_id: &str) {
+        if let Ok(mut armed) = self.compact_forced.lock() {
+            armed.remove(session_id);
+        }
+    }
+
+    /// Whether `/compress` has armed `session_id`, so its next request compacts first. Read where
+    /// the answer has to be told apart per session rather than assumed (the `/compress` row in a
     /// `bot:<name>` conversation is the bot's agent, #573).
-    pub fn compaction_armed(&self) -> bool {
+    pub fn compaction_armed(&self, session_id: &str) -> bool {
+        self.forced_state(session_id).is_some()
+    }
+
+    /// `#3067`: what `/compress` has left for this session, if anything.
+    fn forced_state(&self, session_id: &str) -> Option<Forced> {
         self.compact_forced
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .lock()
+            .ok()
+            .and_then(|armed| armed.get(session_id).copied())
+    }
+
+    /// `#3067`: replace the arm with the frontier the plan just produced, so the same drop is
+    /// planned again next turn instead of being re-chosen one step further on.
+    fn pin_compaction(&self, session_id: &str, head_end: usize, covered_to: u64) {
+        if let Ok(mut armed) = self.compact_forced.lock() {
+            armed.insert(
+                session_id.to_string(),
+                Forced::Pinned {
+                    head_end,
+                    covered_to,
+                },
+            );
+        }
+    }
+
+    /// Plan one request: the pinned frontier, a freshly armed `/compress`, an overflow re-plan, or
+    /// the ordinary budget. One function so the two plan sites in `drive` cannot drift apart.
+    fn plan_request(
+        &self,
+        system: &Message,
+        history: &[Message],
+        spec_tokens: usize,
+        forced: Option<Forced>,
+        overflow: bool,
+    ) -> crate::context::Windows {
+        let budget = crate::context::plan_windows(
+            system,
+            history,
+            self.context_budget(),
+            spec_tokens,
+            self.protect_last_n,
+            self.tail_budget(),
+        );
+        if let Some(Forced::Pinned {
+            head_end,
+            covered_to,
+        }) = forced
+        {
+            return crate::context::plan_pinned(
+                history,
+                head_end,
+                covered_to,
+                self.tail_budget(),
+                budget,
+            );
+        }
+        if matches!(forced, Some(Forced::Armed)) || overflow {
+            return crate::context::plan_forced(
+                system,
+                history,
+                self.protect_last_n,
+                self.tail_budget(),
+            );
+        }
+        budget
     }
 
     /// Ask one model one bounded question about the dropped turns, and let its answer into the
@@ -4181,11 +4276,11 @@ impl Agent {
 
     /// `#2425`: the rail that fired, in words a grep can find: an explicit
     /// `provider.context_budget_tokens`, a forced `/compress`, or `compact_at` of the window.
-    fn rail_label(&self) -> String {
-        if self
-            .compact_forced
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+    ///
+    /// `#3067`: per session. `/compress` in one conversation is no claim about the rail another
+    /// one is planned against, and the journal line has to name the session it is about.
+    fn rail_label(&self, session_id: Option<&str>) -> String {
+        if session_id.is_some_and(|id| self.compaction_armed(id)) {
             return "forced".to_string();
         }
         if self.context_budget_tokens > 0 {
@@ -5955,7 +6050,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 session = session_id.unwrap_or("-"),
                 dropped_turns = trimmed.turns,
                 dropped_messages = trimmed.messages,
-                rail = %self.rail_label(),
+                rail = %self.rail_label(session_id),
                 generated_at_ms = h.generated_at_ms,
                 "compaction: a stored handoff covers this drop"
             );
@@ -6069,7 +6164,7 @@ Rules, and an answer that breaks them is thrown away whole:
                             dropped_messages = trimmed.messages,
                             covered_from = ?span.0,
                             covered_to = ?span.1,
-                            rail = %self.rail_label(),
+                            rail = %self.rail_label(Some(id)),
                             judgement = %judged_line,
                             generated_at_ms = at_ms,
                             "compaction: wrote a handoff for the dropped turns"
@@ -7333,10 +7428,12 @@ impl Agent {
                 Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
                 None => system.clone(),
             };
-            let forced_now = recovery.is_some()
-                || self
-                    .compact_forced
-                    .load(std::sync::atomic::Ordering::Relaxed);
+            // `#3067`: `/compress` state is per session now, so what a request is planned against is
+            // read for *this* session_id — a `/compress` typed in another conversation is no claim
+            // about this one, and it no longer survives a restart of anything but itself.
+            let forced = self.forced_state(session_id);
+            let overflow = recovery.is_some();
+            let forced_now = overflow || forced.is_some();
             // `#2686`: what one picture costs on the lane answering right now, scoped for the rest
             // of this turn. `estimate_message_tokens` is a free function called from the planner,
             // the prune and the readouts, and none of them owns the config, so the price rides a
@@ -7347,26 +7444,9 @@ impl Agent {
             // Read here rather than at build time because the planner is a free function and the
             // thread driving the run is not the one that built the agent.
             crate::context::set_count_rail(self.max_messages);
-            let mut windows = if forced_now {
-                // `#2582`: a refused request is re-planned as a forced one for this turn only —
-                // `compact_forced` is `/compress`, process-wide and permanent, and a refusal is
-                // neither.
-                crate::context::plan_forced(
-                    &system,
-                    &history,
-                    self.protect_last_n,
-                    self.tail_budget(),
-                )
-            } else {
-                crate::context::plan_windows(
-                    &system,
-                    &history,
-                    self.context_budget(),
-                    spec_tokens,
-                    self.protect_last_n,
-                    self.tail_budget(),
-                )
-            };
+            // `#2582`: a refused request is re-planned as a forced one for *this turn* only — it
+            // does not arm `/compress`, which is a person asking.
+            let mut windows = self.plan_request(&system, &history, spec_tokens, forced, overflow);
             // `#2683`: the rung between "the history fits" and "compile the whole middle away".
             // When the planner wants to drop something — or a compaction was forced — the
             // deterministic prune runs first and hands the planner a smaller history: no model
@@ -7392,23 +7472,8 @@ impl Agent {
                 let (smaller, done) =
                     crate::prune::prune_with_digests(&history, &self.prune, &wrote, &digests);
                 if !done.is_empty() {
-                    let replanned = if forced_now {
-                        crate::context::plan_forced(
-                            &system,
-                            &smaller,
-                            self.protect_last_n,
-                            self.tail_budget(),
-                        )
-                    } else {
-                        crate::context::plan_windows(
-                            &system,
-                            &smaller,
-                            self.context_budget(),
-                            spec_tokens,
-                            self.protect_last_n,
-                            self.tail_budget(),
-                        )
-                    };
+                    let replanned =
+                        self.plan_request(&system, &smaller, spec_tokens, forced, overflow);
                     tracing::info!(
                         session = %session_id,
                         turn = turn + 1,
@@ -7433,6 +7498,19 @@ impl Agent {
             // indices it slices with were computed against the pruned copy. Read from `history`
             // they named a reclaimable middle the plan had already shortened.
             let planned: &[Message] = pruned_history.as_deref().unwrap_or(&history);
+            // `#3067`: a freshly armed `/compress` is spent here, once, on the drop this request
+            // is about to make. From the next turn on the plan is that same fixed frontier — the
+            // same `head_end`, the same `[#N]` span, the same handoff document — instead of a
+            // `plan_forced` re-run whose tail slides one step on with every new tool step. That
+            // sliding is what rewrote the system prompt every turn, busted the prefix cache, and
+            // paid the judgement pass over and over. When nothing was dropped there is no frontier
+            // to pin and the arm stands: the next turn has something to compact.
+            if forced == Some(Forced::Armed) && windows.drops_anything() {
+                let (_, covered_to) = span_of(planned, &windows.dropped());
+                if let Some(to) = covered_to {
+                    self.pin_compaction(session_id, windows.head_end, to);
+                }
+            }
             // `#2684`: the request's prefix is about to be rewritten, and a warm server prefix cache
             // would be thrown away with it — the whole prefix re-paid on the turn that compacts,
             // and the compiled handoff re-sent on every turn after. The reading is the last turn's
@@ -22610,6 +22688,173 @@ memory = {memory:?}
         );
     }
 
+    /// `#3067`: `/compress` arms one session and no other. It used to be one `AtomicBool` on the
+    /// shared `Agent`, so a single press in a long-lived dashboard or gateway left every session
+    /// the process served afterwards compacting forever. Session `b` has the same history and a
+    /// budget that fits it, and must be planned on the budget, not forced.
+    #[tokio::test]
+    async fn compress_arms_only_the_session_it_was_typed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            Message::assistant("answered a"),
+            Message::assistant("answered b"),
+        ]);
+        let mut seeded: Vec<Message> = Vec::new();
+        for i in 0..20 {
+            seeded.push(Message::user(format!("q{i} {}", "x".repeat(400))));
+            seeded.push(Message::assistant(format!("a{i} {}", "y".repeat(400))));
+        }
+        let turn_cost: usize = seeded[..2]
+            .iter()
+            .map(crate::context::estimate_message_tokens)
+            .sum();
+        let probe = agent_with(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 3)
+            .with_context_budget(1);
+        let used = crate::context::estimate_message_tokens(&Message::system("sys"))
+            + probe.tool_spec_tokens();
+        // Room for the whole seeded history with slack, so an unarmed session drops nothing.
+        let a = probe
+            .with_context_budget(used + 40 * turn_cost)
+            .with_context_policy(0.5, 6, 0, 6_000);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for id in ["a", "b"] {
+            for m in &seeded {
+                store.append(id, m).unwrap();
+            }
+        }
+        // `/compress` typed in `a` only.
+        a.compress_now("a");
+        assert!(a.compaction_armed("a"));
+        assert!(
+            !a.compaction_armed("b"),
+            "arming one session armed another: `/compress` is per session (`#3067`)"
+        );
+
+        // Both runs: `a`'s request carries the handoff, `b`'s is sent whole — same history, same
+        // budget, the only difference is which session was armed.
+        a.run(Some("a"), "go on a", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        a.run(Some("b"), "go on b", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        let seen = p.seen.lock().unwrap();
+        let system_of = |i: usize| -> String {
+            seen[i]
+                .iter()
+                .find(|m| m.role == Role::System)
+                .and_then(|m| m.content.clone())
+                .unwrap_or_default()
+        };
+        // `a`'s run is the first request (it answered in one turn), `b`'s the second.
+        assert!(
+            system_of(0).contains("[compiled"),
+            "the armed session did not compact: {}",
+            system_of(0)
+        );
+        assert!(
+            !system_of(1).contains("[compiled"),
+            "the unarmed session was compacted by another session's `/compress`: {}",
+            system_of(1)
+        );
+        assert!(
+            seen[1].len() > seen[0].len(),
+            "the unarmed session's request is the whole history: {} against {}",
+            seen[1].len(),
+            seen[0].len()
+        );
+    }
+
+    /// `#3067`: a session can be disarmed, and `/compress` in the other session is not disturbed.
+    #[test]
+    fn disarm_compaction_clears_one_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(Vec::new());
+        let a = agent(Arc::clone(&p), dir.path(), 10);
+        a.compress_now("a");
+        a.compress_now("b");
+        assert!(a.compaction_armed("a") && a.compaction_armed("b"));
+        a.disarm_compaction("a");
+        assert!(!a.compaction_armed("a"), "disarm did not take");
+        assert!(
+            a.compaction_armed("b"),
+            "disarm cleared a session it was not given: `/compress` is per session (`#3067`)"
+        );
+    }
+
+    /// `#3067`: `/compress` pins a *frontier* rather than forcing a fresh `plan_forced` on every
+    /// later turn. The forced plan keeps the newest `protect_last_n` steps, so re-running it after
+    /// each new tool step moved the drop one step on: the covered range grew on every request,
+    /// the system prompt's handoff block was rewritten every request (which is what busts a
+    /// server's prefix cache and pays the judgement pass each turn), and the verbatim tail shrank
+    /// to a sliding window. With the frontier pinned the drop is a fixed point and everything
+    /// appended after it is sent verbatim.
+    #[tokio::test]
+    async fn compress_pins_a_frontier_instead_of_re_forcing_every_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(10);
+        script.push(Ok(Message::assistant("answered")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            12,
+        );
+        // `/compress` before the marathon starts: the pin lands on the first request that has
+        // something to drop, and every request after it must plan the same drop.
+        a.compress_now("s");
+        let run = a
+            .run(Some("s"), "one long prompt", &AllowAll, &|_| {})
+            .await
+            .expect("the marathon finishes");
+        assert_eq!(run.reply, "answered");
+
+        let seen = provider.seen.lock().unwrap();
+        assert!(
+            seen.len() >= 6,
+            "the marathon made enough requests: {}",
+            seen.len()
+        );
+        // The `[compiled …]` line, which names the range the handoff stands in for. A pinned
+        // frontier makes it the same line on every request after the pin; a re-forced plan moved
+        // it on one step per turn.
+        let note_of = |i: usize| -> Option<String> {
+            let system = seen[i]
+                .iter()
+                .find(|m| m.role == Role::System)
+                .and_then(|m| m.content.clone())
+                .unwrap_or_default();
+            let start = system.find("[compiled")?;
+            let end = system[start..].find(']')?;
+            Some(system[start..=start + end].to_string())
+        };
+        let notes: Vec<String> = (0..seen.len()).filter_map(note_of).collect();
+        assert!(
+            notes.len() >= 3,
+            "at least three requests carried a handoff: {notes:?}"
+        );
+        assert!(
+            notes.iter().all(|n| *n == notes[0]),
+            "the forced drop moved from turn to turn, so the handoff was re-compiled for a \
+             different range every request and the prefix cache was thrown away with it: {notes:?}"
+        );
+        // And the tail is verbatim state, not a sliding window: each request after the pin is
+        // larger than the one before it, because the new step is kept rather than dropped.
+        let size = |m: &Vec<Message>| -> usize {
+            m.iter().map(crate::context::estimate_message_tokens).sum()
+        };
+        let pinned: Vec<usize> = (0..seen.len())
+            .filter(|i| i + 1 < seen.len() && note_of(*i).is_some())
+            .map(|i| size(&seen[i]))
+            .collect();
+        assert!(
+            pinned.windows(2).all(|w| w[1] > w[0]),
+            "a pinned request is not growing with the new step — the tail is being dropped \
+             again: {pinned:?}"
+        );
+    }
+
     /// `#2684`: the forced path ignores the warm-cache gate entirely. `/compress` is a person
     /// asking, and the overflow re-plan is an endpoint that just refused; neither may be deferred.
     #[tokio::test]
@@ -22617,8 +22862,8 @@ memory = {memory:?}
         let dir = tempfile::tempdir().unwrap();
         let p = Scripted::new(vec![Message::assistant("done")]);
         let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
-        // `/compress` armed before the turn.
-        a.compress_now();
+        // `/compress` armed for this session before the turn (`#3067`).
+        a.compress_now("s");
         let store = SessionStore::new(dir.path().join("sessions"));
         for m in &seeded {
             store.append("s", m).unwrap();
@@ -22961,8 +23206,8 @@ memory = {memory:?}
             "only the request was shortened"
         );
         assert!(
-            !a.compaction_armed(),
-            "a refusal does not arm `/compress`, which is process-wide"
+            !a.compaction_armed(&run.session_id),
+            "a refusal does not arm `/compress`, which is a person asking (`#3067`)"
         );
     }
 

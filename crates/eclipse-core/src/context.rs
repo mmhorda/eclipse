@@ -987,6 +987,86 @@ pub fn plan_windows(
     )
 }
 
+/// `#3067`: the plan for a session whose `/compress` frontier is already fixed.
+///
+/// [`plan_forced`] answers "what would I drop if the budget were reached *now*", so re-running it
+/// on every later turn moved its `tail_start` one step on with every new tool step: the handoff's
+/// covered range grew turn by turn, the system prompt's block was rewritten on every request (which
+/// is what defeats a server's prefix cache and pays the judge model every turn), and the live tail
+/// shrank to a sliding window of `protect_last_n` steps — the amnesia the issue describes.
+///
+/// This answers the other question: keep the range `/compress` already dropped, and let everything
+/// appended after its last covered message stay verbatim. `covered_to` is that message's `seq`, so
+/// the frontier holds while the history grows under it, and the drop is a fixed point — the same
+/// `head_end`/`tail_start` and the same `[#N]` span every turn, which is what lets the stored
+/// handoff be reused with no new compile and no new judgement call.
+///
+/// `budget` is the ordinary plan for the same history. The pinned drop is a floor, never a ceiling:
+/// a session that has since outgrown `tail_budget_tokens` or the token rail is compacted as far as
+/// the rail says as well, so pinning can only ever drop *more* than the budget wanted, not less.
+/// A `covered_to` this history no longer holds — a transcript rewritten underneath the frontier —
+/// is not a plan at all, and the budget's own answer is returned untouched.
+pub fn plan_pinned(
+    history: &[Message],
+    head_end: usize,
+    covered_to: u64,
+    tail_budget_tokens: usize,
+    budget: Windows,
+) -> Windows {
+    let Some(at) = history.iter().position(|m| m.seq == Some(covered_to)) else {
+        return budget;
+    };
+    let pinned_tail = at + 1;
+    if pinned_tail <= head_end || head_end >= history.len() {
+        return budget;
+    }
+    let (head_end, tail_start) = if budget.drops_anything() {
+        // The union of the two drops: the head either of them keeps as its goal, and the newest
+        // tail either of them will pay for.
+        (
+            head_end.max(budget.head_end),
+            pinned_tail.min(budget.tail_start),
+        )
+    } else {
+        (head_end, pinned_tail)
+    };
+    if head_end >= tail_start {
+        return budget;
+    }
+    Windows {
+        head_end,
+        tail_start,
+        tail_tokens: history[tail_start..]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum(),
+        tail_budget_tokens,
+        // The units the drop covers, counted the way [`plan`] counts them: turns where the history
+        // has turn boundaries, the steps that stand in for them where it does not.
+        dropped: Trimmed {
+            turns: dropped_units(history, head_end, tail_start),
+            messages: tail_start - head_end,
+        },
+        rail: budget.rail,
+    }
+}
+
+/// How many cuttable units `history[head_end..tail_start]` holds, so a pinned drop reports the same
+/// `trimmed` counts the forced plan that produced it did and the stored handoff still `covers` it.
+fn dropped_units(history: &[Message], head_end: usize, tail_start: usize) -> usize {
+    let starts = turn_starts(history);
+    if starts.len() >= 2 {
+        return starts
+            .iter()
+            .filter(|&&s| s >= head_end && s < tail_start)
+            .count();
+    }
+    history[head_end..tail_start]
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .count()
+}
+
 /// The message-count ceiling in force for this process (`#2688`), or `0` for none.
 ///
 /// A thread-local set by whoever built the agent from `[context] max_messages`, because the two

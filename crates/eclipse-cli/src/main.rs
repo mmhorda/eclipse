@@ -2508,19 +2508,32 @@ async fn repl(
                 continue;
             }
             Some(ReplStep::Compress) => {
-                agent.compress_now();
-                println!(
-                    "{}",
-                    out.dim(&format!(
-                        "compacted: from the next request on, the first turn and the newest turns \
-                         stay verbatim ({}), and everything between them is the compiled \
-                         handoff. The transcript on disk is unchanged",
-                        match agent.tail_budget() {
-                            0 => "no token budget".to_string(),
-                            n => format!("at most {n} estimated tokens"),
-                        }
-                    ))
-                );
+                // `#3067`: the session open in this REPL, so `/new` starts disarmed. A REPL with
+                // no session yet has nothing to compact and says so.
+                match session.as_deref() {
+                    Some(id) => {
+                        agent.compress_now(id);
+                        println!(
+                            "{}",
+                            out.dim(&format!(
+                                "compacted: from the next request on, the first turn and the \
+                                 newest turns stay verbatim ({}), and everything between them is \
+                                 the compiled handoff. The transcript on disk is unchanged",
+                                match agent.tail_budget() {
+                                    0 => "no token budget".to_string(),
+                                    n => format!("at most {n} estimated tokens"),
+                                }
+                            ))
+                        );
+                    }
+                    None => println!(
+                        "{}",
+                        out.yellow(
+                            "nothing to compact yet: no session is open — send a message \
+                                    first, then /compress compacts that one"
+                        )
+                    ),
+                }
                 continue;
             }
             Some(ReplStep::Retry) => match retry::target(agent.store(), session.as_deref()) {

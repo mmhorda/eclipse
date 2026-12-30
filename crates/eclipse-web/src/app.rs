@@ -28708,11 +28708,11 @@ adapter = "telegram"
         assert!(!answered.refused, "{}", answered.text);
         assert!(answered.text.contains("compacting"), "{}", answered.text);
         assert!(
-            own.compaction_armed(),
-            "`/compress` in the dashboard did not arm the dashboard's agent"
+            own.compaction_armed(&id),
+            "`/compress` in the dashboard did not arm the dashboard's agent for this session"
         );
         assert!(
-            !bot.compaction_armed(),
+            !bot.compaction_armed(&id),
             "the dashboard's `/compress` armed the bot's agent — the front decides, not the row"
         );
 
@@ -28729,10 +28729,50 @@ adapter = "telegram"
         .await;
         assert!(!answered.refused, "{}", answered.text);
         assert!(
-            bot.compaction_armed(),
+            bot.compaction_armed(&id),
             "the lane's `/compress` did not arm its own bot's agent"
         );
         assert!(bot.system_prompt().contains("you are nox"));
+    }
+
+    /// `#3067`: `/compress` with no session open refuses, and does not arm the next session the
+    /// dashboard opens. The arm is per session, so there is nothing for a session-less press to
+    /// arm — it used to set the shared agent's flag and leave the whole process compacting.
+    #[tokio::test]
+    async fn compress_with_no_session_open_refuses_and_arms_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let own = st.agent().expect("the dashboard's own agent");
+
+        let answered = crate::verb::serve(
+            &st,
+            Front::Web,
+            eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
+            "",
+            None,
+            None,
+        )
+        .await;
+        assert!(answered.refused, "{}", answered.text);
+        assert!(
+            answered.text.contains("nothing to compact"),
+            "the refusal says there is nothing to compact: {}",
+            answered.text
+        );
+        assert!(
+            !answered.text.contains("compacting"),
+            "and never the success text: {}",
+            answered.text
+        );
+
+        // And the session that comes next starts un-armed: the next id the dashboard mints has no
+        // inherited flag to compact on.
+        let id = st.store.bot_session("nox").unwrap();
+        assert!(
+            !own.compaction_armed(&id),
+            "a session-less `/compress` armed a session that did not exist yet: {}",
+            id
+        );
     }
 
     #[tokio::test]

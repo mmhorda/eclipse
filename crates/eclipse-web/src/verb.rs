@@ -482,10 +482,22 @@ pub async fn serve(
             let agent = conversation_agent(st, bot);
             match agent {
                 Ok(agent) => {
-                    agent.compress_now();
-                    Answer::said(
-                        "compacting: the older turns are replaced with the handoff on the next request",
-                    )
+                    // `#3067`: per session. A `/compress` with no session open has nothing to
+                    // compact, and refusing is what keeps it from arming the *next* session the
+                    // dashboard opens — which is what the process-wide flag did.
+                    match session.filter(|s| !s.is_empty()) {
+                        Some(id) => {
+                            agent.compress_now(id);
+                            Answer::said(
+                                "compacting: the older turns are replaced with the handoff on the \
+                                 next request",
+                            )
+                        }
+                        None => Answer::refused(
+                            "nothing to compact yet: no session is open — send a message first, \
+                             then /compress compacts that one",
+                        ),
+                    }
                 }
                 Err(why) => Answer::refused(why),
             }
