@@ -6347,6 +6347,20 @@ Rules, and an answer that breaks them is thrown away whole:
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             lock = self.store.lock(&session_id, self.lock_wait) => lock?,
         };
+        // `#3018`: an upgrade holds a swap lock while it replaces the binaries, and this is the
+        // half a run has to ask about — `no_run_in_progress` at the other end is a snapshot, so a
+        // run that started a moment after it was not stopped and the binary it was running from
+        // was replaced underneath it. `upgrade_in_progress` is the same question, asked by the
+        // side that could be the one slipping through.
+        if let Some(dir) = self.store.dir_for_upgrade_check() {
+            if crate::session::upgrade_in_progress(&dir)? {
+                return Err(Error::Session(format!(
+                    "an upgrade is swapping the binaries under {} right now; this run would have \
+                     been running from a binary that no longer exists. Try again when it finishes",
+                    dir.display()
+                )));
+            }
+        }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }

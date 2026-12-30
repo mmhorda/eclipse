@@ -5437,9 +5437,12 @@ needs `workspace` and an `install.sh` in it
 branch the one track names, and the refusal names what it found, what it follows and the command
 that switches — the ref comes
 from `[update] track`, never from `@{u}`, so a checkout parked on a feature branch (which has an
-upstream of its own) cannot become an update channel nobody chose; `--dry-run` prints `fetch`,
-`log --oneline -n 20 HEAD..origin/<branch>`, `merge --ff-only origin/<branch>` and the
-`install.sh` line and stops (it cannot say what is new without fetching, so it does not); `git
+upstream of its own) cannot become an update channel nobody chose; `--dry-run` **fetches** (a
+read — the same GET `--check` makes) and says it did, names the commits it would take
+(`git log --oneline -n 20 HEAD..origin/<branch>`, capped and counted), then prints the
+`merge --ff-only origin/<branch>` and `install.sh` lines it would run and stops — nothing that
+changes anything runs and the checkout does not move (`#3018`: it used to print `fetch` in the
+plan and not make it, so it could not say what was new); `git
 fetch`; the ref has to exist (`rev-parse --verify origin/<branch>^{commit}`, refused by name when
 the remote carries no such branch or is not called `origin`); the list; `merge --ff-only
 origin/<branch>` (only if the checkout is behind, and named explicitly so it does not depend on the
@@ -5448,6 +5451,15 @@ list is capped at 20 and always prefixed with the true count. "Current" means no
 *and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
 manual `git pull`) still counts as behind, and the list then runs from the installed commit.
 Git is the only process it starts besides `install.sh`; there is no `git2`.
+
+**The held-run check is a lock, not a snapshot** (`#3018`). `no_run_in_progress` asked once, so a
+run that started a moment later was not stopped and the binary it was running from was replaced
+underneath it. The upgrade now holds an `UpgradeLock` (`.upgrade.lock`, one per sessions
+directory) for the whole swap, and a run about to pin its session asks
+`session::upgrade_in_progress` — the same question from the other side, so neither can slip
+through the other's check. It is a dot-name, so `validate_id` refuses it and `held_locks` never
+reads it as a run; the guard unlinks its own file on drop and the OS releases the `flock` if the
+upgrade dies, so a crash cannot leave runs permanently refused.
 
 **The release channel** (`release::run`). Same entry point, different question: `update::fetch_release`
 asks `[update] releases` (default `api.github.com/.../releases/latest`) with the same `http::get`

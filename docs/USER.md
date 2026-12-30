@@ -143,7 +143,7 @@ tarball's `VERSION` file.
 
 ```sh
 eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall — then restart the gateway
-eclipse upgrade --dry-run    # print every command it would run; change nothing
+eclipse upgrade --dry-run    # fetch, say what is new, print every command it would run; change nothing
 eclipse upgrade --check      # report only; for scripts and cron
 eclipse upgrade --no-restart # replace the binaries and leave the gateway process alone
 ```

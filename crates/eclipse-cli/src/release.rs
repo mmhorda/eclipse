@@ -295,6 +295,11 @@ fn perform(
     // have its binary replaced out from under it. The same wait-or-refuse dispatch as above, so a
     // run that began during the download is waited for when that is what was asked (`#2050`).
     wait_or_refuse(opts, setup, term)?;
+    // `#3018`: that check is a snapshot, and this channel had the same window the source one did —
+    // a run starting a moment after it was not stopped and its binary was replaced underneath it.
+    // The swap lock is held across the swap and `upgrade_in_progress` is what a run about to start
+    // asks, so neither side can slip through the other's check.
+    let _swap_locks = crate::upgrade::take_swap_locks(setup)?;
     let swapped = swap(bin_dir, &unpacked)?;
     // The marker is the commit point, so a record that cannot be written takes the binaries back
     // with it: new binaries beside a marker naming the old version is the install `upgrade` calls

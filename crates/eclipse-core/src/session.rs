@@ -677,6 +677,77 @@ impl SessionLock {
     }
 }
 
+/// The file an upgrade holds for the length of its swap (`#3018`).
+///
+/// Not a `<id>.lock`, so [`held_locks`] never mistakes it for a run and a run never mistakes it for
+/// another session: it is `.upgrade.lock`, one per sessions directory, and the dot-name is what
+/// `validate_id` already refuses to read.
+pub const UPGRADE_LOCK: &str = ".upgrade.lock";
+
+/// The guard an upgrade holds while it replaces the binaries (`#3018`).
+///
+/// `no_run_in_progress` is a *snapshot*: it asks at one instant and a run that starts a moment
+/// later is not stopped — the binary it is running from is replaced underneath it. Holding this
+/// lock for the whole swap closes that window from both ends: the upgrade holds it, and
+/// [`upgrade_in_progress`] is what a run about to start asks. Dropping it releases the `flock`; the
+/// OS does that too if the upgrade dies, so a crashed upgrade cannot leave runs permanently
+/// refused.
+#[derive(Debug)]
+pub struct UpgradeLock {
+    /// The locked file: closing it drops the `flock`.
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl UpgradeLock {
+    /// Take the swap lock in `dir`, or say which run is in the way (`#3018`).
+    ///
+    /// `Ok(None)` means a run holds it right now — the caller refuses the upgrade with the
+    /// sentence [`no_run_in_progress`](crate) already gives, which is the same decision at a
+    /// different instant.
+    pub fn take(dir: &Path) -> Result<Option<Self>> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
+        let path = dir.join(UPGRADE_LOCK);
+        let file = open_lock_file(&path)?;
+        if !try_lock_exclusive(&file).map_err(|e| Error::io_write(&path, e))? {
+            return Ok(None);
+        }
+        Ok(Some(Self { _file: file, path }))
+    }
+
+    /// The path, for a sentence that names what the upgrade is holding.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UpgradeLock {
+    fn drop(&mut self) {
+        // Unlink while holding the lock, the way a `SessionLock` does (`#2408`): a file left on
+        // disk is litter, and `held_locks` reads the directory it sits in.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A run's half of `#3018`: whether an upgrade is swapping the binaries right now.
+///
+/// A run takes this for the length of its turn — the same window the upgrade holds
+/// [`UpgradeLock`] through — so a swap cannot start under it. `Ok(true)` means the swap is in
+/// progress and the caller must refuse; the sentence is the same one the upgrade gives.
+///
+/// `Ok(false)` is the ordinary answer: no upgrade is running, carry on. The lock is released by
+/// the `UpgradeLock`'s drop (or by the OS when the upgrade process dies), never by the run.
+pub fn upgrade_in_progress(dir: &Path) -> Result<bool> {
+    let path = dir.join(UPGRADE_LOCK);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        // No file, no swap: not an error, and not a reason to create one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io_write(&path, e)),
+    };
+    Ok(is_locked_by_another(&file))
+}
+
 /// `#2408`: the kernel releases the `flock` when the process dies but leaves the file on disk, so
 /// a finished run used to leave `<id>.lock` behind until `doctor --fix`. A clean drop unlinks the
 /// path while the lock is still held, and only when the path still names the inode this guard
@@ -1195,6 +1266,15 @@ impl SessionStore {
     fn lock_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.lock")))
+    }
+
+    /// The sessions directory, for a caller outside this module that has to ask about it (`#3018`).
+    ///
+    /// `upgrade_in_progress` reads `.upgrade.lock` from here, and the upgrade's own `Setup` builds
+    /// the same list from `session_dirs`. `None` when the directory is empty — a store with no
+    /// directory on disk has nothing an upgrade would swap under.
+    pub fn dir_for_upgrade_check(&self) -> Option<PathBuf> {
+        (!self.dir.as_os_str().is_empty()).then(|| self.dir.clone())
     }
 
     /// Run `f` against the database, opening (and migrating, and importing any legacy
