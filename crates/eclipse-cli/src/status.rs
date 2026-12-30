@@ -1260,7 +1260,12 @@ mod tests {
     fn a_fresh_status_admits_it_knows_nothing() {
         let s = Status::new("m", "h/v1", 1000, "/w".into());
         let line = s.line(&plain());
-        assert!(line.contains("ctx --/1.0K"), "{line}");
+        // `#3027`: nothing measured, so no gauge and no denominator — just `ctx --`.
+        assert!(line.contains("ctx --"), "{line}");
+        assert!(
+            !line.contains("--/1.0K"),
+            "no denominator against a count nobody measured: {line}"
+        );
         assert!(!line.contains("t/s"), "no speed before a turn: {line}");
         assert!(!line.contains("↺"), "no cache claim before a turn: {line}");
     }

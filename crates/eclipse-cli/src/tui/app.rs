@@ -3871,9 +3871,9 @@ mod tests {
         s.budget = 1000;
         assert_eq!(
             context_text(&s, 4),
-            "ctx --/1.0K ░░░░",
-            "a configured rail with no window is all there is to be a share of, and it is \
-             still not marked"
+            "ctx --",
+            "`#3027`: a configured rail before the first turn is not a gauge — nothing has been \
+             measured, so there is no bar to draw against it and no denominator to print"
         );
         s.context_tokens = Some(250);
         let text = context_text(&s, 4);
@@ -3887,8 +3887,9 @@ mod tests {
         s.window = 327_680;
         assert_eq!(
             context_text(&s, 10),
-            format!("ctx --/328K {}", status::bar_marked(0.0, 0.85, 10)),
-            "328K, not 279K: the denominator is the model's window"
+            "ctx --",
+            "`#3027`: 328K, not 279K — the denominator is the model's window — but before the \
+             first turn there is no gauge to draw against either of them"
         );
         s.context_tokens = Some(12_300);
         let text = context_text(&s, 10);

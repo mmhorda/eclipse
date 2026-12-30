@@ -8563,6 +8563,52 @@ mod readout_bar_tests {
         assert!(!narrow.contains('…'), "the chip is not cut: {narrow:?}");
     }
 
+    /// `#3027`: the readout row before the first turn carries no gauge — an idle TUI read
+    /// `ctx --/328K ░░░░░░░░│░`, an empty bar plus a red tripwire against a count nobody had
+    /// measured, while the dashboard has always printed `ctx --`. Measured on the drawn row, not
+    /// on `context_text`, because that is what a person sees.
+    #[test]
+    fn the_idle_readout_draws_no_gauge_and_no_tripwire() {
+        let mut app = app();
+        app.status.window = 327_680;
+        assert_eq!(app.status.context_tokens, None, "the fixture is idle");
+        let idle = bar(&app, 110);
+        assert!(
+            idle.contains("ctx --"),
+            "the idle readout says `ctx --`: {idle:?}"
+        );
+        assert!(
+            !idle.contains('░') && !idle.contains('█'),
+            "no gauge against a count nobody measured: {idle:?}"
+        );
+        assert!(
+            !idle.contains(status::MARKER),
+            "no red tripwire either: {idle:?}"
+        );
+        assert!(
+            !idle.contains("328K"),
+            "and no denominator on this one line: {idle:?}"
+        );
+        // A measured turn still draws the gauge, the window and the share.
+        app.status.context_tokens = Some(12_300);
+        let live = bar(&app, 110);
+        assert!(live.contains("ctx 12.3K/328K "), "{live:?}");
+        assert!(
+            live.contains('░') && live.contains(status::MARKER),
+            "the gauge and its tripwire are back once a turn was measured: {live:?}"
+        );
+        assert!(live.contains(" 4%"), "{live:?}");
+        // And a full-ish window fills it — past the tripwire the fill is `PAST_MARKER`, which is
+        // the mark that says the prompt has gone over the rail.
+        app.status.context_tokens = Some(286_294);
+        let full = bar(&app, 110);
+        assert!(
+            full.contains(eclipse_core::contextbar::PAST_MARKER),
+            "the fill is drawn: {full:?}"
+        );
+        assert!(full.contains(" 87%"), "{full:?}");
+    }
+
     /// `#3059`: while the memory bank was taking its copy of the turn the bar said
     /// `retaining` — the compaction module's verb, not a word a person reads on a status line.
     #[test]

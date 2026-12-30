@@ -10818,8 +10818,9 @@ mod tests {
         );
         assert_eq!(
             before.text(12),
-            "ctx --/328K ░░░░░░░░░░│░",
-            "nobody has measured a prompt yet, and that is not zero"
+            "ctx --",
+            "`#3027`: nobody has measured a prompt yet, so there is no gauge to draw — the window \
+             and the threshold are still the process's, and `/status` states them"
         );
 
         let after = agent.context_reading(Some(30_000));

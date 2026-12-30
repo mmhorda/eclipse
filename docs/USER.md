@@ -6143,7 +6143,9 @@ is compiled by this program. The cross-session store is the memory files, `AGENT
 `[context] compact_at` (**0.70**) is the share of the *window* at which compaction starts — the
 default leaves 30% for the estimator's error, because the prompt is the server's count and the
 estimate is not; the status bar marks that point and keeps the window as its denominator, so
-`--/328K` means the model's own limit, not the tripwire. `0` turns compaction off.
+`12.3K/328K` means the model's own limit, not the tripwire. Before the first turn nothing has been
+measured and that one line reads `ctx --` — no gauge, no denominator (`#3027`); the window and the
+threshold are `/status`'s to state. `0` turns compaction off.
 
 Compaction is **automatic** — it happens the moment a request would not fit — and **manual**:
 `/compress` (also `/compact`, the same command) drops the middle of the session now and keeps it
@@ -7780,8 +7782,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   from every `stats` event it sends, so a turn with twelve tool calls shows twelve sets of numbers
   going by; the age at the end appears only once the turn has finished. The bar clears when you start
   or open a chat —
-  stored messages carry no usage — but it clears to `ctx --/328K ░░░░░░░░░░│░`, not to `ctx --`:
-  the window and the threshold are facts about the process, not about a turn.
+  stored messages carry no usage — and it clears to `ctx --`: the window and the threshold are
+  facts about the process, not about a turn, but before a count has been measured there is no
+  gauge to draw against them and nothing here prints a denominator nobody measured.
 - **The effort in force** stands beside the model at the right of that row: `effort high` when the
   file asks for it, `effort medium (this backend's default; config.toml sets nothing)` when the
   route declares the level and the file is silent, `effort not sent` when the backend takes no
