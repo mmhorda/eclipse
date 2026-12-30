@@ -2449,6 +2449,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 if let Some(a) = app.asking.as_mut() {
                     a.text = Some(String::new());
+                    // `#3034`: the printable-character arm below already moves the cursor onto the
+                    // row being typed into, so `e` moved it too — otherwise the typed answer was
+                    // drawn on a row of its own and the box overflowed by that line.
+                    a.at = a.decline_row();
                 }
             }
             KeyCode::Enter => {
@@ -5591,6 +5595,30 @@ mod tests {
         assert!(
             FIELD_HINTS.contains("how long this run has taken"),
             "the run clock is on the row and so in the legend: {FIELD_HINTS}"
+        );
+    }
+
+    /// `#3034`: `e` typed a custom answer but left the cursor where it was, so the answer was
+    /// drawn on a row of its own *above* the decline row and the box overflowed by that line —
+    /// the key hint went off the bottom. The printable-character arm already moves the cursor; so
+    /// does `e`.
+    #[test]
+    fn typing_e_moves_the_cursor_onto_the_row_it_types_into() {
+        let mut a = over(Overlay::Question);
+        let decline = a.asking.as_ref().expect("a question").decline_row();
+        act(&mut a, plain(KeyCode::Char('1')));
+        assert_ne!(
+            a.asking.as_ref().expect("a question").at,
+            decline,
+            "the fixture needs the cursor off the decline row"
+        );
+        act(&mut a, plain(KeyCode::Char('e')));
+        let asking = a.asking.as_ref().expect("a question");
+        assert_eq!(asking.at, decline, "`e` types on the decline row");
+        assert_eq!(
+            asking.text.as_deref(),
+            Some(""),
+            "and opens an empty answer"
         );
     }
 

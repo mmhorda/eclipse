@@ -2772,10 +2772,15 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) -> Rect {
     let rows = a.rows();
     // Two borders, the question, a blank, the rows, a blank and one line of keys. Whatever is left
     // is the window the rows get.
-    let chrome = 6u16;
+    //
+    // `#3034`: a typed answer drawn *above* the decline row costs one row of its own, and the
+    // height never charged for it — so the box overflowed by exactly that line and clipped the key
+    // hint off the bottom. It is charged here, and clamped to the region.
+    let extra = u16::from(a.text.is_some() && a.at != a.decline_row());
+    let chrome = 6u16 + extra;
     let room = area.height.saturating_sub(chrome).max(1); // rows that fit
     let shown = (rows as u16).min(room) as usize;
-    let h = chrome + shown as u16;
+    let h = (chrome + shown as u16).min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect {
@@ -7822,6 +7827,40 @@ mod empty_list_tests {
                 "a row ran past the pane: {row:?}"
             );
         }
+    }
+
+    /// `#3034`: a typed answer drawn above the decline row costs one row, and the height never
+    /// charged for it — so the question box overflowed by exactly that line and the key hint went
+    /// off the bottom. Both the answer and the hint have to be on screen together.
+    #[test]
+    fn a_typed_answer_above_the_decline_row_keeps_the_key_hint_on_screen() {
+        let mut app = app();
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [{ "label": "eclipse-core" }, { "label": "eclipse-web" }],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut asking = app::Asking::new(asked, tx);
+        asking.at = 0;
+        asking.text = Some("custom".into());
+        app.asking = Some(asking);
+        let screen = frame(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            screen.contains("type your answer: custom"),
+            "the typed answer is not on screen:\n{screen}"
+        );
+        // The box's own hint line, not the composer's — the composer row under the card says
+        // `esc declines` too, and matching that is how the first version of this test passed
+        // against the bug.
+        assert!(
+            screen.contains("↑↓ move · 1-9 jump"),
+            "the question's key hint was clipped off the bottom:\n{screen}"
+        );
+        assert!(
+            screen.contains("e type"),
+            "the key that opened the answer is not named on the box:\n{screen}"
+        );
     }
 
     /// `#2913`: `/model` filtered to nothing drew a box with a title, an empty middle and a footer
