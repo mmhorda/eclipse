@@ -6,6 +6,66 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.1] — 2026-12-31
+
+Three of the six issues left open by the 0.41.21 sweep, plus the one gate defect they surfaced. No
+new setting was needed for any of them, so there is nothing to migrate to and no shape step to
+announce. The release carries the sentence the reader looks for:
+
+No config key moves, so the config shape does not move and this build ships **41**.
+
+### `/compress` is per session, and it pins a frontier (`#3067`)
+
+`compact_forced` was one `AtomicBool` on the shared `Agent`, set forever by `compress_now()` and
+read by every session the process went on to serve. In a long-lived `eclipse-web` or gateway one
+`/compress` left *every* session opened afterwards compacting on turn 8 at ~25K tokens of a 110K
+budget — the prompt cache busted every turn, the judgement pass run every turn, and recent tool
+results evicted after `protect_last_n` steps. The state is now a map keyed by session id
+(`compress_now(id)`, `compaction_armed(id)`, `disarm_compaction(id)`); `eclipse-web`'s `/compress`
+refuses when no session is open instead of arming the next one; the TUI and the REPL pass their own
+session so `/new` and `/resume` start disarmed. The second half is the frontier the issue offered:
+`Forced::Armed` is spent once, on the plan that first has something to drop, and from then on
+`context::plan_pinned` keeps that same `head_end` and `[#N]` span while everything appended after it
+is sent verbatim. A fixed drop is what keeps the prefix cache hot and the stored handoff reusable;
+a re-run `plan_forced` moved it one step per turn. The ordinary budget stays a floor under the
+pinned drop, so a session that outgrows its rail afterwards still compacts as far as the rail says.
+
+### The Tools view wears the design theme (`#3068`)
+
+`#2997` added the pane's HTML and its JavaScript and left `#tools` and `#toolspane` out of the CSS
+selector lists that theme every sibling view. `#tools` joins all six dock lists (base, hover, `.on`,
+the `::before` glyph box, its hover, the `.on::before` accent) and gets a masked-SVG wrench where
+the other dock rows have their marks. The tools table joins the per-table rules it was missing: the
+accent monospace name column, the right-aligned action column and its pill buttons, and the
+`tr.off` dimming — which `renderTools()` was already asking for with `tr.className = 'off'`, so
+without the rule a deferred tool drew exactly like an offered one. The state cell carries the
+server's own *word*, not a class, so `renderTools()` now stamps `data-state` beside it and the
+colour rules key on that machine value (`offered` ok, `deferred` warn, `disabled`/`denied` bad)
+rather than on a spelling of the sentence. `#toolsfind` gets the pill material the sibling search
+inputs have, and no colour literal is added anywhere.
+
+### The project chip is drawn only when it can hide a row (`#3069`)
+
+A chip is drawn per recorded workspace and the gate was `if (!names.size)` — draw whenever *any*
+workspace is recorded. That never asks whether the chip can narrow anything, and on the ordinary
+store it cannot: a `NULL` workspace matches every filter by design, so with one recorded project the
+click keeps every NULL row and that project's rows and changes nothing but the chip's highlight. On
+this install, 534 sessions, 465 of them NULL, one chip, zero rows hidden. The gate is now two
+distinct non-NULL workspaces, which is the first list a chip can actually filter; the gate clears
+`workspaceOnly` as it drops the row, so a filter is never left pointing at a project the row no
+longer offers; and the chip's tooltip names the number it narrows to (`— N rows`). The `NULL`
+rule is untouched — that is what keeps an upgraded install's whole history visible.
+
+### The tool-log test pins the root it reads (`#3061`)
+
+`tui::toollog::tests::log_tool_returns_before_the_entry_reaches_the_disk` pinned `$HOME` to a
+tempdir and then read `<tempdir>/.eclipse/state/log/sesstest.log`. `config.rs::home_root` prefers
+`$ECLIPSE_HOME` over `$HOME`, and the documented gate recipe for a host with its own
+`~/.eclipse/config.toml` is `ECLIPSE_HOME=/tmp/gate-scratch ./verify.sh` — so under that recipe the
+writer wrote into the scratch home and the read failed with "No such file or directory". Pre-existing
+at 0.42.0, reproduced there, and fixed by pinning both variables through a `Drop` guard so a
+panicking assertion cannot leave the next test pointed at a deleted directory.
+
 ## [0.42.0] — 2026-12-30
 
 The 0.41.21 issue sweep: 63 open audit issues worked in waves on one branch — 59 fixed here, three
