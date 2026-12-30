@@ -2046,21 +2046,17 @@ fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// privacy-minded config looks like. It must be visible once, and it must not fail a CI doctor —
 /// and nothing here changes the config: appending a hop to a chain is a decision about money and
 /// about where text is allowed to go, and `doctor --fix` must not make it.
+///
+/// `#2998`: when the route is named after a role's own key and that key is empty — `name = "aux"`
+/// with `[provider] aux` unset — the sentence and the fix both come from
+/// [`Config::unreached_route_detail`] and say so: the answer is the setting, not the chain.
 fn check_route_reach(cfg: &Config, found: &mut Vec<Finding>) {
     for name in cfg.routes_outside_chain() {
         found.push(
-            Finding::new(
-                Level::Note,
-                "provider",
-                format!(
-                    "route `{name}` is declared but `[provider] fallback` does not name it — it is \
-                     reachable only with `--route {name}`"
-                ),
-            )
-            .fix(format!(
-                "add `\"{name}\"` to `[provider] fallback` to make it part of the chain, or leave \
-                 it as a route you reach by name"
-            )),
+            Finding::new(Level::Note, "provider", cfg.unreached_route_detail(&name))
+                // No `Repair`: `--fix` writes nothing for either sentence. Pointing a role at a route
+                // is a decision about money and about where text may go, and so is appending a hop.
+                .fix(cfg.unreached_route_fix(&name)),
         );
     }
 }
@@ -3811,6 +3807,149 @@ model = "m"
         assert!(
             note.repair.is_none(),
             "nothing here edits the chain: {note:#?}"
+        );
+    }
+
+    /// `#2998`: a route named after an unset role key. `name = "aux"` with `[provider] aux` empty
+    /// is a route that drives nothing, and doctor's old sentence told the reader to add it to
+    /// `fallback` — which sends housekeeping turns to a chat model — or to leave it by name, which
+    /// leaves it dead. The one answer that works is the setting, and it is the one nothing said.
+    #[test]
+    fn a_route_named_after_an_unset_role_key_is_sent_to_the_setting_not_the_chain() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[[provider.route]]
+name = "default"
+base_url = "https://llama.example/v1"
+model = "m"
+
+[[provider.route]]
+name = "aux"
+base_url = "https://housekeeping.example/v1"
+model = "h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.role_key_named("aux"),
+            Some("provider.aux"),
+            "the collision is the key, not a value"
+        );
+        let findings = check(&cfg, &env);
+        let note = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("route `aux`"))
+            .unwrap_or_else(|| panic!("no note about the route: {findings:#?}"));
+        assert_eq!(note.level, Level::Note, "{}", note.detail);
+        assert!(
+            note.detail.contains("`[provider] aux` is empty"),
+            "the note names the collision: {}",
+            note.detail
+        );
+        assert!(
+            !note.detail.contains("reachable only with"),
+            "it is not reachable only by name — it is one setting away: {}",
+            note.detail
+        );
+        let fix = note.fix.as_deref().unwrap_or_default();
+        assert!(
+            fix.contains("`[provider] aux = \"aux\"`"),
+            "the fix is the setting: {fix}"
+        );
+        assert!(
+            !fix.contains("fallback"),
+            "and never the chain — that sends ordinary turns to the housekeeping route: {fix}"
+        );
+        assert!(
+            note.repair.is_none(),
+            "nothing here is `--fix`'s to write: {note:#?}"
+        );
+    }
+
+    /// `#2998`'s other half: the same route, live. `[provider] aux = "aux"` makes it the role's,
+    /// `routes_outside_chain` already skips it, and doctor says nothing about it at all.
+    #[test]
+    fn a_route_the_role_name_names_is_not_reported_as_unreached() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+aux = "aux"
+
+[[provider.route]]
+name = "default"
+base_url = "https://llama.example/v1"
+model = "m"
+
+[[provider.route]]
+name = "aux"
+base_url = "https://housekeeping.example/v1"
+model = "h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.role_key_named("aux"), None, "the key is set");
+        let findings = check(&cfg, &env);
+        assert!(
+            !findings.iter().any(|f| f.detail.contains("route `aux`")),
+            "a route a role names is reached: {findings:#?}"
+        );
+    }
+
+    /// `#2998`: a route outside the chain with **no** name collision keeps `#730`'s note word for
+    /// word. The collision is an addition, not a replacement.
+    #[test]
+    fn a_route_outside_the_chain_with_no_collision_keeps_the_old_sentence() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[[provider.route]]
+name = "cheap"
+base_url = "https://cheap.example/v1"
+model = "m"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.role_key_named("cheap"),
+            None,
+            "no role is called `cheap`"
+        );
+        assert_eq!(
+            cfg.unreached_route_detail("cheap"),
+            "route `cheap` is declared but `[provider] fallback` does not name it — it is \
+             reachable only with `--route cheap`"
+        );
+        assert_eq!(
+            cfg.unreached_route_fix("cheap"),
+            "add `\"cheap\"` to `[provider] fallback` to make it part of the chain, or leave it \
+             as a route you reach by name"
+        );
+        let findings = check(&cfg, &env);
+        let note = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("route `cheap`"))
+            .unwrap_or_else(|| panic!("no note about the route: {findings:#?}"));
+        assert!(
+            note.fix.as_deref().unwrap_or_default().contains("fallback"),
+            "the ordinary advice is untouched: {note:#?}"
         );
     }
 

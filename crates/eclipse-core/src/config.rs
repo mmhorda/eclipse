@@ -3862,6 +3862,82 @@ impl Config {
         }
     }
 
+    /// `#2998`: the setting a declared route collides with, when the route's name is a role's own
+    /// key name and that key is empty.
+    ///
+    /// [`named_as_role`](Self::named_as_role) matches a route name against the role **values**,
+    /// never against the key a role is called by. So a person who writes
+    /// `[[provider.route]] name = "aux"` and leaves `[provider] aux` empty gets a route that drives
+    /// nothing, and [`routes_outside_chain`](Self::routes_outside_chain) then offers the two wrong
+    /// answers: add it to `fallback` (sends housekeeping turns to a chat model) or leave it by name
+    /// (leaves it dead). `[provider] aux = "aux"` — the one that makes the route live — is the one
+    /// nothing mentions. This returns it.
+    ///
+    /// `None` when the name is no role's key, and `None` when that key is already set: then
+    /// `named_as_role` has skipped the route already and there is nothing to report.
+    pub fn role_key_named(&self, name: &str) -> Option<&'static str> {
+        let p = &self.provider;
+        let provider: [(&'static str, &str); 5] = [
+            ("provider.aux", p.aux.as_deref().unwrap_or("")),
+            ("provider.delegate", p.delegate.as_deref().unwrap_or("")),
+            ("provider.approver", p.approver.as_deref().unwrap_or("")),
+            ("provider.title", p.title.as_deref().unwrap_or("")),
+            ("provider.judge", p.judge.as_deref().unwrap_or("")),
+        ];
+        let others: [(&'static str, &str); 4] = [
+            ("audio.transcribe", self.audio.transcribe.trim()),
+            ("audio.speak", self.audio.speak.trim()),
+            ("vision.route", self.vision.route.trim()),
+            ("generation.comfyui", self.generation.comfyui.trim()),
+        ];
+        provider
+            .iter()
+            .chain(others.iter())
+            .find(|(key, value)| {
+                // A key is called by its own last segment: `provider.aux` is `aux`.
+                key.rsplit('.').next() == Some(name) && value.trim().is_empty()
+            })
+            .map(|(key, _)| *key)
+    }
+
+    /// What to say about a route `[provider] fallback` does not name (`#730`).
+    ///
+    /// One sentence for both readers — `doctor`'s finding and `config check`'s note — because a
+    /// second copy is a second chance for the two to disagree. `#2998` is the case that made that
+    /// matter: a route named after an unset role key is not "reachable only with `--route`", it is
+    /// one setting away from being live, and the sentence has to say which.
+    pub fn unreached_route_detail(&self, name: &str) -> String {
+        match self.role_key_named(name) {
+            Some(key) => format!(
+                "route `{name}` is declared and `[{table}] {leaf}` is empty — the route drives \
+                 nothing: the `{name}` role falls back to the selected route",
+                table = key.rsplit_once('.').map(|(t, _)| t).unwrap_or("provider"),
+                leaf = key.rsplit('.').next().unwrap_or(name),
+            ),
+            None => format!(
+                "route `{name}` is declared but `[provider] fallback` does not name it — it is \
+                 reachable only with `--route {name}`"
+            ),
+        }
+    }
+
+    /// What to do about it (`#730`, `#2998`). For a name collision the fix is the **setting**, not
+    /// the chain: adding a housekeeping route to `fallback` sends ordinary turns to it.
+    pub fn unreached_route_fix(&self, name: &str) -> String {
+        match self.role_key_named(name) {
+            Some(key) => format!(
+                "set `[{table}] {leaf} = \"{name}\"` to make the route that role's, or delete the \
+                 route if you do not use it",
+                table = key.rsplit_once('.').map(|(t, _)| t).unwrap_or("provider"),
+                leaf = key.rsplit('.').next().unwrap_or(name),
+            ),
+            None => format!(
+                "add `\"{name}\"` to `[provider] fallback` to make it part of the chain, or leave \
+                 it as a route you reach by name"
+            ),
+        }
+    }
+
     /// Whether some role in the config sends requests to the route called `name`.
     fn named_as_role(&self, name: &str) -> bool {
         let vision = self.vision.route.trim();

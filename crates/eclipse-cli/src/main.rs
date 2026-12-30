@@ -4352,7 +4352,13 @@ async fn check_config(
                 "kind": "unreachable-route",
                 "route": name,
                 "file": null,
-                "reaches": format!("--route {name}"),
+                "reaches": match cfg.role_key_named(name) {
+                    // `#2998`: a route named after an unset role key is not reachable only by
+                    // `--route` — it is one setting away from being that role's route.
+                    Some(key) => format!("{key} = \"{name}\""),
+                    None => format!("--route {name}"),
+                },
+                "detail": cfg.unreached_route_detail(name),
             }));
         }
         for dropped in &compose_dropped {
@@ -4457,9 +4463,9 @@ async fn check_config(
         }
         for name in &unreachable {
             println!(
-                "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \
-                 reachable only with `--route {name}`",
-                style.dim("note:")
+                "{} {}",
+                style.dim("note:"),
+                cfg.unreached_route_detail(name)
             );
         }
         // `#799`: a key that changes nothing. `aux` is the fallback for the three jobs that can
