@@ -2331,7 +2331,12 @@ terminal calls.
   `a_session_write_names_an_unknown_session_rather_than_creating_one`).
 
 **Deliberately not done.** No export from the web (a binary download is a different job), no
-multi-select or bulk delete, no tags or folders — **all three filed as `#3016`**.
+multi-select or bulk delete, no tags or folders — **all three filed as `#3016`, and all three
+landed in the 0.41.21 sweep**: the dashboard downloads a session through the CLI's own renderer
+(`GET /api/sessions/:id/export`), `POST /api/sessions/bulk` takes a list of ids with the same
+per-id refusal a single press gives, and a tag is a `session_tags` row — many per session, which
+is the choice the issue left open. `sessions tag`, `sessions tags` and `sessions list --tag` are
+the command line's half; the rail draws the same tags as chips and filters on one.
  `rename` and `delete` are not keyboard shortcuts;
 they are buttons on a row that already does one thing on click. There is no undo: delete is the
 whole session, because a soft delete is a query every later reader has to remember to exclude.

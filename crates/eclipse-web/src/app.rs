@@ -1481,6 +1481,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
+        // `#3016`: the three verbs a rail of many sessions needs and one row never did — a
+        // download that is the CLI's own renderer, one route that takes a list of ids, and the
+        // tags a session carries. All three read and write the store the command line does, so
+        // the dashboard cannot come to mean something different by "export" or "delete".
+        .route("/api/sessions/:id/export", get(export_session))
+        .route("/api/sessions/bulk", post(bulk_sessions))
+        .route("/api/sessions/:id/tags", post(write_tag))
         // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
         // in a tab. The live run is handed the same object by the `tool_result` event.
         .route("/api/sessions/:id/plan", get(get_plan))
@@ -3054,6 +3061,10 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                 // `#3008`: how many calls each session is holding for an answer — one query for the
                 // whole sidebar, like the pins beside it.
                 store.waiting_counts().unwrap_or_default(),
+                // `#3016`: the tags each session carries — one query for the whole rail, like the
+                // pins and the waiting counts above it. Empty for a session with none, which is the
+                // ordinary case and the one the row draws nothing for.
+                store.all_session_tags().unwrap_or_default(),
             )
         })
     })
@@ -3066,7 +3077,7 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
         .into_response();
     };
     match listed {
-        Ok((list, pins, served, efforts, waiting)) => Json(
+        Ok((list, pins, served, efforts, waiting, tags)) => Json(
             list.into_iter()
                 .map(|s| {
                     // `#2426`: `None` here means the session answers on the lane default — the
@@ -3134,6 +3145,10 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         // (`0`) for every session with nothing waiting, which is the ordinary case —
                         // the rail draws nothing there, because a count of zero is not news.
                         "waiting": waiting.get(&s.id).copied().unwrap_or(0),
+                        // `#3016`: the tags this session carries, sorted. Absent (no key at all
+                        // would make the page branch) — an empty list for the ordinary session,
+                        // which is what the row draws nothing for.
+                        "tags": tags.get(&s.id).cloned().unwrap_or_default(),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -5556,6 +5571,328 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
             error(StatusCode::CONFLICT, e.to_string()).into_response()
         }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `GET /api/sessions/:id/export` — one session as the file `eclipse sessions export` writes
+/// (`#3016`).
+///
+/// The format is the CLI's, not a second renderer: [`SessionStore::export`] is the one function
+/// behind `sessions export`, so a file saved from the dashboard and a file saved from a terminal
+/// are the same bytes for the same session. `?format=json|markdown` picks which of the two, and
+/// the query parameter is the command line's own `--format`, named the same way.
+///
+/// Served as a download (`Content-Disposition: attachment`) rather than as a page: the body is a
+/// transcript, and a transcript is not something a browser should render inside the dashboard's
+/// own origin. It streams through `http_body_util`-free `Body::from` for the whole text — a
+/// transcript of a long session is hundreds of kilobytes, not hundreds of megabytes, and the
+/// export itself is computed in one pass by the store.
+async fn export_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(ask): Query<ExportQuery>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
+        return refusal.into_response();
+    }
+    let kind = match ask.format.as_deref() {
+        None | Some("json") => eclipse_core::session::ExportFormat::Json,
+        Some("markdown") | Some("md") => eclipse_core::session::ExportFormat::Markdown,
+        Some(other) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown export format `{other}`; this build writes `json` or `markdown`"),
+            )
+            .into_response()
+        }
+    };
+    let store = st.store.clone();
+    let target = id.clone();
+    let Some(rendered) = blocking(move || store.export(&target, kind)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not answer; try again",
+        )
+        .into_response();
+    };
+    let text = match rendered {
+        Ok(text) => text,
+        Err(e) => return error(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    };
+    let (ext, mime) = match kind {
+        eclipse_core::session::ExportFormat::Json => ("json", "application/json"),
+        eclipse_core::session::ExportFormat::Markdown => ("md", "text/markdown; charset=utf-8"),
+    };
+    let name = format!("{id}.{ext}");
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    (headers, text).into_response()
+}
+
+/// What `GET /api/sessions/:id/export` takes (`#3016`): the command line's `--format`, as a query
+/// parameter. Absent is `json`, which is the CLI's default too.
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+/// What `POST /api/sessions/bulk` takes (`#3016`): a list of ids and the one action to take on all
+/// of them.
+#[derive(Deserialize)]
+struct BulkBody {
+    ids: Vec<String>,
+    /// `delete` or `archive` (or `unarchive`, the undo of the second).
+    act: String,
+    /// Required to delete more than `PRUNE_CONFIRM_ABOVE` sessions in one press — the same bar the
+    /// command line's own bulk delete sets, and for the same reason: it is not an accident anyone
+    /// should be able to make with one click.
+    force: Option<bool>,
+}
+
+/// One id's outcome in a bulk answer (`#3016`).
+#[derive(serde::Serialize)]
+struct BulkOutcome {
+    id: String,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `POST /api/sessions/bulk` — one action over a list of ids (`#3016`).
+///
+/// Every id gets the *same* refusal a single-id route would give it: a session a live run holds is
+/// a `409`, a session that does not exist is a `404`, an id that is not an id is a `400`. The
+/// answer is one row per id with what happened, because a rail of ticks that says only "done"
+/// after half the ids were refused is a rail that lies about what it did.
+///
+/// The HTTP status is the best of the outcomes: `200` when nothing was refused, `409` when at
+/// least one session was held by a run, `400` when nothing at all went through. A page that reads
+/// only the status still learns that *something* did not happen.
+async fn bulk_sessions(State(st): State<Shared>, Json(body): Json<BulkBody>) -> Response {
+    if body.ids.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no sessions named").into_response();
+    }
+    // `#3016`: the same ceiling the command line's prune sets. Deleting many sessions at once is a
+    // thing a person can mean; deleting two hundred because a checkbox was left on is not.
+    if body.act == "delete"
+        && body.ids.len() > eclipse_core::session::PRUNE_CONFIRM_ABOVE
+        && !body.force.unwrap_or(false)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "that would delete {} sessions; send `force: true` when that is what you meant \
+                 (the command line asks for `--force` above {})",
+                body.ids.len(),
+                eclipse_core::session::PRUNE_CONFIRM_ABOVE
+            ),
+        )
+        .into_response();
+    }
+    let act = body.act.as_str();
+    if !matches!(act, "delete" | "archive" | "unarchive") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown action `{act}`; this build does `delete`, `archive` or `unarchive`"),
+        )
+        .into_response();
+    }
+    let mut outcomes: Vec<BulkOutcome> = Vec::with_capacity(body.ids.len());
+    let mut refused_conflict = false;
+    for id in body.ids {
+        if eclipse_core::session::validate_id(&id).is_err() {
+            outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("invalid session id".to_string()),
+            });
+            continue;
+        }
+        let exists = {
+            let store = st.store.clone();
+            let ask = id.clone();
+            blocking(move || store.exists(&ask)).await
+        };
+        if exists != Some(true) {
+            outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("no such session".to_string()),
+            });
+            continue;
+        }
+        if act == "delete" {
+            // The same guard `delete_session` keeps (#751): a session a live run is writing into
+            // is not this page's to remove, and the refusal names the run rather than the id.
+            let live = st
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|run| run.session == id);
+            if live || st.store.is_busy(&id) {
+                refused_conflict = true;
+                outcomes.push(BulkOutcome {
+                    id: id.clone(),
+                    ok: false,
+                    error: Some(format!(
+                        "{id} has a run in progress; stop it before deleting the session"
+                    )),
+                });
+                continue;
+            }
+        }
+        let store = st.store.clone();
+        let target = id.clone();
+        let action = act.to_string();
+        let done = blocking(move || match action.as_str() {
+            "delete" => store.delete(&target),
+            "archive" => store.set_archived(&target, true),
+            _ => store.set_archived(&target, false),
+        })
+        .await;
+        match done {
+            Some(Ok(())) => {
+                if act == "delete" {
+                    // `#1349`, `#2032`: the session's attachments go with it, on the blocking pool
+                    // — the same sweeper the single-id route runs, not a second rule about what
+                    // deleting a session means.
+                    let sweeper = {
+                        let st = st.clone();
+                        let id = id.clone();
+                        move || {
+                            if let Ok(cfg) = st.reload_config() {
+                                if let Some(dir) =
+                                    cfg.attachments_dir(&eclipse_core::config::process_env)
+                                {
+                                    let store = eclipse_core::attachments::Store::new(
+                                        dir,
+                                        cfg.attachments.max_total_bytes,
+                                    );
+                                    if let Err(e) = store.forget(&id) {
+                                        eprintln!(
+                                            "warning: session {id} was deleted but its attachments \
+                                             were not: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let _ = blocking(sweeper).await;
+                }
+                outcomes.push(BulkOutcome {
+                    id,
+                    ok: true,
+                    error: None,
+                });
+            }
+            Some(Err(e)) if e.to_string().contains("is in use") => {
+                refused_conflict = true;
+                outcomes.push(BulkOutcome {
+                    id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                });
+            }
+            Some(Err(e)) => outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some(e.to_string()),
+            }),
+            None => outcomes.push(BulkOutcome {
+                id,
+                ok: false,
+                error: Some("the store did not take the write; try again".to_string()),
+            }),
+        }
+    }
+    let removed = outcomes.iter().filter(|o| o.ok).count();
+    let refused = outcomes.len() - removed;
+    let status = if refused == 0 {
+        StatusCode::OK
+    } else if removed == 0 {
+        if refused_conflict {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    } else if refused_conflict {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    let body = json!({
+        "act": act,
+        "done": removed,
+        "refused": refused,
+        "results": outcomes,
+    });
+    (status, Json(body)).into_response()
+}
+
+/// What `POST /api/sessions/:id/tags` takes (`#3016`): a tag and whether it is being put on or
+/// taken off.
+#[derive(Deserialize)]
+struct TagBody {
+    tag: String,
+    /// `false` removes the tag. Absent means "add", which is the common half and the one a page
+    /// that only knows one verb can send.
+    add: Option<bool>,
+}
+
+/// `POST /api/sessions/:id/tags` — put a tag on a session or take one off (`#3016`).
+///
+/// One route for the two directions the way `pin` and `archive` are one route each: the id and the
+/// tag name the row, and `add` says which way. The store's own `validate_tag` refuses the shape,
+/// so `two words` and an empty string are answered in one sentence wherever they are typed.
+async fn write_tag(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<TagBody>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st).await {
+        return refusal.into_response();
+    }
+    let adding = body.add.unwrap_or(true);
+    let store = st.store.clone();
+    let target = id.clone();
+    let tag = body.tag.clone();
+    let written = blocking(move || {
+        if adding {
+            store.add_tag(&target, &tag).map(|()| true)
+        } else {
+            store.remove_tag(&target, &tag)
+        }
+    })
+    .await;
+    let Some(outcome) = written else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the write; try again",
+        )
+        .into_response();
+    };
+    match outcome {
+        Ok(changed) => Json(json!({
+            "id": id,
+            "tag": eclipse_core::session::validate_tag(&body.tag).unwrap_or_default(),
+            "added": adding && changed,
+            "removed": !adding && changed,
+        }))
+        .into_response(),
+        // An empty tag, a tag with whitespace or one too long is the store's rule, so it is
+        // reported in the store's words rather than restated here.
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -12873,13 +13210,14 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            25,
+            27,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
              the three route writes (add, edit, test), the pane's upload and remove, the resume \
-             of a paused turn (`#3008`), and the \
-             one write that acts on a confirmation (`#1612`, `#1613`)"
+             of a paused turn (`#3008`), the \
+             one write that acts on a confirmation (`#1612`, `#1613`), and `#3016`'s two — the \
+             bulk delete/archive and the tag write"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -15701,9 +16039,9 @@ mod tests {
             function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
         assert!(
             INDEX_HTML.contains(
-                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
+                "[s.id, s.updated_ms || 0, s.title || '', s.messages || 0,\n        (s.pin && s.pin.route) || '', (s.pin && s.pin.model) || '',\n        (s.target && s.target.route) || '', (s.target && s.target.model) || '',\n        (s.served && s.served.route) || '', (s.served && s.served.model) || '',\n        (s.served && s.served.effort) || '',\n        // `#3008`: the waiting count is part of what a row draws, so a press that answers a call\n        // changes the signature and the list repaints — otherwise the row would keep saying\n        // `2 waiting` until something unrelated moved.\n        s.waiting || 0,\n        // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the\n        // filter's own chips come from the same answer.\n        (s.tags || []).join(' '),\n        s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : '']"
             ),
-            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), and `#3008`'s waiting count"
+            "the signature is the facts a row draws: title, pin, target, the model+effort the last turn used, any hop (#2513, #2425, #2697), `#3008`'s waiting count and `#3016`'s tags"
         );
         let compare = body
             .lines()
@@ -22258,8 +22596,14 @@ mod tests {
         assert!(row_fn.contains("s.served.effort"), "{row_fn}");
         assert!(row_fn.contains("'next: ' + pinnedText"), "{row_fn}");
         assert!(row_fn.contains("'no runs'"), "{row_fn}");
+        // `#3016`: the row appends the tick that feeds the bulk bar and the tag chips beside the
+        // three it always had, and keeps the model/effort line it drew before.
         assert!(
-            row_fn.contains("li.append(name, pinTag, dots, menu)"),
+            row_fn.contains("li.append(pick, name, pinTag, tagRow, dots, menu)"),
+            "{row_fn}"
+        );
+        assert!(
+            row_fn.contains("li.dataset.tags = (s.tags || []).join(' ')"),
             "{row_fn}"
         );
         assert!(INDEX_HTML.contains("#sessions .pinmodel { grid-column:1; grid-row:2;"));
@@ -25855,6 +26199,418 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
         assert!(!store.exists(&id), "a free session still deletes");
+    }
+
+    /// `#3016`: the download the dashboard offers is the file `eclipse sessions export` writes,
+    /// byte for byte — one renderer, so a transcript saved from a browser and one saved from a
+    /// terminal cannot disagree. The body is served as a download, not as a page.
+    #[tokio::test]
+    async fn a_session_downloaded_from_the_dashboard_is_the_file_sessions_export_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("what did we try?"))
+            .unwrap();
+        store
+            .append(&id, &Message::assistant("this, and then that"))
+            .unwrap();
+        store.rename(&id, "a downloadable session").unwrap();
+
+        // The contract is the CLI's own renderer: the same call `sessions export` makes.
+        let expected = store
+            .export(&id, eclipse_core::session::ExportFormat::Json)
+            .unwrap();
+        let (status, headers, body) =
+            get_raw(Arc::clone(&st), &format!("/api/sessions/{id}/export")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            expected,
+            "the downloaded file is the file the command line writes"
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("attachment; filename=\"{id}.json\"").as_str()),
+            "a transcript is downloaded, not rendered in the dashboard's own origin"
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // `--format markdown` is the second of the CLI's two, named the same way.
+        let expected_md = store
+            .export(&id, eclipse_core::session::ExportFormat::Markdown)
+            .unwrap();
+        let (status, headers, body) = get_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{id}/export?format=markdown"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(String::from_utf8_lossy(&body), expected_md);
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/markdown")),
+            "{:?}",
+            headers.get(header::CONTENT_TYPE)
+        );
+
+        // A format this build does not write is refused and names the two it does.
+        let (status, _, body) = get_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{id}/export?format=pdf"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let said = String::from_utf8_lossy(&body);
+        assert!(said.contains("json") && said.contains("markdown"), "{said}");
+
+        // And a session that is not there is a 404, not an empty file.
+        let (status, _, _) = get_raw(Arc::clone(&st), "/api/sessions/no-such-session/export").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// `#3016`: deleting two sessions from the dashboard removes both and says what it removed —
+    /// and an id that was refused is reported as refused rather than counted as done.
+    #[tokio::test]
+    async fn a_bulk_delete_removes_every_named_session_and_reports_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let first = store.new_id();
+        store
+            .append(&first, &Message::user("first doomed"))
+            .unwrap();
+        let second = store.new_id();
+        store
+            .append(&second, &Message::user("second doomed"))
+            .unwrap();
+        let kept = store.new_id();
+        store.append(&kept, &Message::user("not named")).unwrap();
+
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [first, second], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(2), "{said}");
+        assert_eq!(said["refused"], json!(0), "{said}");
+        let results = said["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r["ok"] == json!(true)), "{said}");
+        assert!(!store.exists(&first), "the first named session is gone");
+        assert!(!store.exists(&second), "and the second");
+        assert!(store.exists(&kept), "a session nobody named is untouched");
+
+        // One id that is not there is refused, named, and does not stop the other.
+        let third = store.new_id();
+        store
+            .append(&third, &Message::user("third doomed"))
+            .unwrap();
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [third, "no-such-session"], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(1), "{said}");
+        assert_eq!(said["refused"], json!(1), "{said}");
+        let refused = said["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ok"] == json!(false))
+            .expect("the unknown id is reported as refused");
+        assert_eq!(refused["id"], json!("no-such-session"), "{said}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("no such session"),
+            "{said}"
+        );
+
+        // `#3016`: the same write the single-id route is — refused without the CSRF token, and
+        // nothing deleted by the attempt.
+        let fourth = store.new_id();
+        store
+            .append(&fourth, &Message::user("csrf guarded"))
+            .unwrap();
+        let (status, _, _) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [fourth], "act": "delete"}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            store.exists(&fourth),
+            "a write with no token deleted nothing"
+        );
+    }
+
+    /// `#3016`: a session a live run holds is refused in a bulk delete, and the refusal names it —
+    /// the same per-id refusal the single-id route gives, not a silent skip.
+    #[tokio::test]
+    async fn a_bulk_delete_refuses_a_session_a_live_run_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let busy_id = store.new_id();
+        store.append(&busy_id, &Message::user("mid-turn")).unwrap();
+        let held = store
+            .try_lock(&busy_id)
+            .unwrap()
+            .expect("a fresh session is free");
+        let free_id = store.new_id();
+        store.append(&free_id, &Message::user("free")).unwrap();
+
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [busy_id, free_id], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        // The status is the best of the outcomes and says that something did not happen.
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["done"], json!(1), "{said}");
+        assert_eq!(said["refused"], json!(1), "{said}");
+        assert!(
+            store.exists(&busy_id),
+            "the session a run holds is still there"
+        );
+        assert!(!store.exists(&free_id), "and the free one still went");
+
+        drop(held);
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            "/api/sessions/bulk",
+            json!({"ids": [busy_id], "act": "delete"}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(!store.exists(&busy_id));
+    }
+
+    /// `#3016`: a tag survives a reload — it is a row in the store, not this page's memory — the
+    /// list carries it, and the filter the rail draws from it narrows to the sessions that have it.
+    #[tokio::test]
+    async fn a_tag_written_from_the_dashboard_survives_a_reload_and_filters_the_rail() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent().unwrap().store().clone();
+        let tagged = store.new_id();
+        store
+            .append(&tagged, &Message::user("this one is tagged"))
+            .unwrap();
+        let plain = store.new_id();
+        store
+            .append(&plain, &Message::user("this one is not"))
+            .unwrap();
+
+        // The write, through the route the page posts to.
+        let (status, _, body) = post_raw(
+            Arc::clone(&st),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["tag"], json!("release"), "{said}");
+        assert_eq!(said["added"], json!(true), "{said}");
+
+        // "Survives a reload" is the store's answer, not this request's: a fresh state reading the
+        // same directory is what a reload is.
+        let reloaded = state(dir.path(), true);
+        let (status, _, body) = get_raw(Arc::clone(&reloaded), "/api/sessions").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rows = rows.as_array().unwrap();
+        let mine = rows
+            .iter()
+            .find(|r| r["id"] == json!(tagged))
+            .expect("the tagged session is in the list");
+        assert_eq!(mine["tags"], json!(["release"]), "{rows:?}");
+        let other = rows
+            .iter()
+            .find(|r| r["id"] == json!(plain))
+            .expect("the untagged session is in the list");
+        assert_eq!(
+            other["tags"],
+            json!([]),
+            "an untagged row carries an empty list, which is what the rail draws nothing for"
+        );
+
+        // A second tag on the same session: many per session, which is the shape the issue chose.
+        let (status, _, _) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "audit", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            store.session_tags(&tagged).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "both tags, sorted so the row draws in one order"
+        );
+
+        // Tagging twice is one row, not two.
+        let before = store.session_tags(&tagged).unwrap().len();
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(store.session_tags(&tagged).unwrap().len(), before);
+
+        // Taking it off restores the untagged row.
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "release", "add": false}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(said["removed"], json!(true), "{said}");
+        assert_eq!(
+            store.session_tags(&tagged).unwrap(),
+            vec!["audit".to_string()]
+        );
+
+        // The tag's own shape is the store's rule, answered in its words.
+        let (status, _, body) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{tagged}/tags"),
+            json!({"tag": "two words", "add": true}),
+            Some(TEST_CSRF),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("whitespace"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // And the write is behind the CSRF guard like every other session write.
+        let (status, _, _) = post_raw(
+            Arc::clone(&reloaded),
+            &format!("/api/sessions/{plain}/tags"),
+            json!({"tag": "sneaky", "add": true}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(store.session_tags(&plain).unwrap().is_empty());
+    }
+
+    /// `#3016`: the rail filters on the tag without asking the server again — the row carries the
+    /// tag list the page compares against, and the chip row is drawn from the same answer.
+    #[test]
+    fn the_rail_filters_on_a_tag_without_a_second_request() {
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(
+            row_fn.contains("li.dataset.tags = (s.tags || []).join(' ')"),
+            "the row keeps the tags the server sent: {row_fn}"
+        );
+        let group = function_body(INDEX_HTML, "groupList").expect("groupList");
+        assert!(
+            group.contains("(li.dataset.tags || '').split(' ').includes(tagOnly)"),
+            "the filter is a comparison on the row, not a second read: {group}"
+        );
+        assert!(
+            INDEX_HTML.contains("function paintTagFilter(rows)"),
+            "the chip row is drawn from the list the server answered with"
+        );
+        assert!(
+            INDEX_HTML.contains("chip.dataset.tag = name;"),
+            "a chip names the tag it filters to"
+        );
+        // A tag is a label: it sits on the row in its own element, not appended to `.pinmodel`,
+        // whose text is the sentence about which model answered.
+        assert!(
+            INDEX_HTML.contains("chip.textContent = '#' + t;"),
+            "{row_fn}"
+        );
+    }
+
+    /// `#3016`: the two new writes go through the page's one `post()` helper, so they carry the
+    /// CSRF token — and the bulk bar is the only new control, hidden until a row is ticked.
+    #[test]
+    fn the_bulk_bar_and_the_tag_write_are_both_behind_the_token() {
+        assert!(
+            INDEX_HTML.contains("await post('/api/sessions/bulk', { ids: ids, act: act })"),
+            "the bulk write goes through the helper that adds the header"
+        );
+        assert!(
+            INDEX_HTML.contains(
+                "await post('/api/sessions/' + encodeURIComponent(id) + '/tags', { tag: name, add: !off })"
+            ),
+            "and so does the tag write"
+        );
+        // The export entry is a link, not a fetch: the browser saves the file.
+        assert!(
+            INDEX_HTML
+                .contains("exp.href = '/api/sessions/' + encodeURIComponent(s.id) + '/export';"),
+            "the export is a download link the browser handles"
+        );
+        assert!(
+            INDEX_HTML.contains("exp.setAttribute('download', s.id + '.json');"),
+            "and it is a download, not a page"
+        );
+        // The bar is hidden until something is ticked.
+        assert!(
+            INDEX_HTML.contains("<div id=\"bulkbar\" hidden>"),
+            "an ordinary visit to the rail never sees the bulk bar"
+        );
+        assert!(
+            INDEX_HTML.contains("bulkbar.hidden = n === 0;"),
+            "the bar appears exactly when a row is ticked"
+        );
     }
 
     /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it

@@ -971,6 +971,9 @@ enum SessionsCmd {
         /// Include the archived ones, marked; out of the list otherwise
         #[arg(long)]
         archived: bool,
+        /// Show only sessions carrying this tag (`#3016`)
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Print a session transcript
     Show {
@@ -1000,6 +1003,17 @@ enum SessionsCmd {
     Archive { id: String },
     /// Undo `archive`: back in the list, and a prune may take it again
     Unarchive { id: String },
+    /// Put a tag on a session, or take one off with `--remove` (`#3016`)
+    Tag {
+        id: String,
+        /// The tag: one word, no whitespace
+        tag: String,
+        /// Take the tag off instead of putting it on
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Every tag any session carries, and how many sessions have it
+    Tags,
     /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
@@ -6552,7 +6566,7 @@ async fn real_main() -> Result<()> {
                 // store has to be told where those live.
                 .with_attachments_root(cfg.attachments_dir(&process_env));
             match action {
-                SessionsCmd::List { archived } => {
+                SessionsCmd::List { archived, tag } => {
                     // `--archived` is the same listing with the filed-away rows back in it, marked:
                     // a second method would be a second ordering rule (`#240`). `#1494`: a lane's
                     // conversation is one of these rows, badged rather than filtered out.
@@ -6561,8 +6575,26 @@ async fn real_main() -> Result<()> {
                     } else {
                         store.list_all()?
                     };
+                    // `#3016`: `--tag` filters the same listing rather than asking the store for a
+                    // second one — the order stays the one ordering rule, and a tag nobody carries
+                    // names itself as empty rather than printing a listing nobody asked for.
+                    let tags = store.all_session_tags().unwrap_or_default();
+                    let list: Vec<_> = match tag.as_deref() {
+                        Some(want) => list
+                            .into_iter()
+                            .filter(|s| {
+                                tags.get(&s.id).is_some_and(|t| t.iter().any(|t| t == want))
+                            })
+                            .collect(),
+                        None => list,
+                    };
                     if list.is_empty() {
-                        println!("no sessions in {}", store.dir().display());
+                        match tag.as_deref() {
+                            Some(want) => {
+                                println!("no sessions tagged `{want}` in {}", store.dir().display())
+                            }
+                            None => println!("no sessions in {}", store.dir().display()),
+                        }
                     }
                     for s in list {
                         // A child is listed, and says whose it is: it is not a conversation. Neither
@@ -6606,12 +6638,63 @@ async fn real_main() -> Result<()> {
                             }
                             _ => String::new(),
                         };
+                        // `#3016`: the tags come last, where a row already carries badges, and only
+                        // when there are some — a listing of untagged sessions is the listing it
+                        // always was.
+                        let tagged = match tags.get(&s.id) {
+                            Some(names) if !names.is_empty() => format!(
+                                "  {}",
+                                style.dim(
+                                    &names
+                                        .iter()
+                                        .map(|t| format!("#{t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                )
+                            ),
+                            _ => String::new(),
+                        };
                         println!(
-                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {archive}{verdict}{origin}{}{tagged}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
                             sanitize(s.label(), false)
+                        );
+                    }
+                }
+                SessionsCmd::Tag { id, tag, remove } => {
+                    if *remove {
+                        // `#3016`: taking off a tag the session does not carry is not an error —
+                        // "not there" after "take it off" is what was asked for — but the message
+                        // says which of the two happened, because a silent success reads as a
+                        // failed write.
+                        let gone = store.remove_tag(id, tag)?;
+                        if gone {
+                            println!("{} `{}` from {id}", style.green("removed"), tag);
+                        } else {
+                            println!("{id} does not carry `{tag}`");
+                        }
+                    } else {
+                        store.add_tag(id, tag)?;
+                        println!("{} `{}` on {id}", style.green("tagged"), tag.trim());
+                    }
+                }
+                SessionsCmd::Tags => {
+                    let names = store.all_tag_names()?;
+                    if names.is_empty() {
+                        println!("no session is tagged");
+                    }
+                    let counts = store.all_session_tags().unwrap_or_default();
+                    for name in names {
+                        let n = counts
+                            .values()
+                            .filter(|tags| tags.iter().any(|t| t == &name))
+                            .count();
+                        println!(
+                            "{}  {}",
+                            style.cyan(&name),
+                            style.dim(&format!("{n} session{}", if n == 1 { "" } else { "s" }))
                         );
                     }
                 }

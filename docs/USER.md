@@ -5588,11 +5588,29 @@ eclipse sessions unpin <id>
 eclipse sessions archive <id>               # out of every listing, still in search, out of a prune
 eclipse sessions unarchive <id>
 eclipse sessions list --archived            # the same list, with the filed-away rows back in it
+eclipse sessions tag <id> release           # a label on the session; many per session
+eclipse sessions tag <id> release --remove  # take it off again
+eclipse sessions tags                       # every tag, and how many sessions carry it
+eclipse sessions list --tag release         # the same list, narrowed to one tag
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
 eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 ```
+
+**Tags (`#3016`).** A tag is a label on a session — many per session, not a folder, because one
+label is a thing a session outgrows. It is a row in the store (`session_tags`), so it survives a
+restart and the dashboard draws the same ones the command line writes: the rail shows them as
+chips under the model line, filters on one when a chip is clicked, and a tag added from the row's
+menu is the same `sessions tag` write. A tag is one word — no whitespace, no control characters,
+32 characters at most — and the store is where that is enforced, so every surface refuses it in
+one sentence.
+
+**The dashboard's download and its bulk delete (`#3016`).** The row's menu has an `export` entry
+that downloads the file `eclipse sessions export` writes — the same renderer, so the bytes are
+the same ones a terminal would save. Ticking a row's box brings up a bar over the list with
+`archive` and `delete` for everything ticked: one route takes the list, every id gets the refusal
+a single-id press would get, and the bar says how many went and how many were refused.
 
 **Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
 used session for this profile — no id to remember. `-s <id>` is still the precise form, and

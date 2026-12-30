@@ -354,6 +354,9 @@ pub enum ExportFormat {
 
 const MAX_TITLE_CHARS: usize = 200;
 
+/// A tag is a label on a rail row, not a title: short enough to sit beside one (`#3016`).
+pub const MAX_TAG_CHARS: usize = 32;
+
 /// Pruning more sessions than this at once needs an explicit `--force` (manual prune) and
 /// is refused outright by [`SessionStore::auto_prune`].
 pub const PRUNE_CONFIRM_ABOVE: usize = 10;
@@ -1010,6 +1013,32 @@ pub fn validate_id(id: &str) -> Result<()> {
     } else {
         Err(Error::Session(format!("invalid session id {id:?}")))
     }
+}
+
+/// A tag's own shape (`#3016`): one word, no whitespace, no control characters, and short enough
+/// to draw on a rail row.
+///
+/// The store's rule, the way [`validate_id`] and `rename`'s title are — so the command line, the
+/// dashboard and the test all refuse the same strings with the same sentence. Whitespace is
+/// refused rather than trimmed away: `two words` is either a typo or two tags, and guessing which
+/// is worse than saying so.
+pub fn validate_tag(tag: &str) -> Result<String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err(Error::Session("tag is empty".into()));
+    }
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(Error::Session(format!(
+            "tag is longer than {MAX_TAG_CHARS} characters"
+        )));
+    }
+    if tag.chars().any(char::is_control) {
+        return Err(Error::Session("tag contains control characters".into()));
+    }
+    if tag.chars().any(char::is_whitespace) {
+        return Err(Error::Session("tag contains whitespace".into()));
+    }
+    Ok(tag.to_string())
 }
 
 /// One row of the `sessions` table, read the way every listing reads it: the column order is the
@@ -3608,6 +3637,95 @@ impl SessionStore {
         })
     }
 
+    /// Every tag on every session (`#3016`), one query for the whole rail.
+    ///
+    /// The same shape as [`waiting_counts`](Self::waiting_counts) and [`all_session_pins`](Self::all_session_pins)
+    /// beside it: the tags are a property of the *list* the reader is looking at, so asking once
+    /// per row would be a read of `session_tags` for every session on screen. Sorted, so a row's
+    /// tags draw in one order on every load.
+    pub fn all_session_tags(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT session_id, tag FROM session_tags ORDER BY session_id, tag")?;
+            let mut out: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, String>(0)?)
+                    .or_default()
+                    .push(r.get::<_, String>(1)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The tags one session carries, sorted (`#3016`).
+    pub fn session_tags(&self, id: &str) -> Result<Vec<String>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT tag FROM session_tags WHERE session_id = ?1 ORDER BY tag")?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Put a tag on a session (`#3016`). Idempotent: the primary key is the pair, so tagging
+    /// twice is one row and a second call is not an error.
+    ///
+    /// The tag's own shape is the store's rule, the way `rename`'s title is — the same words on
+    /// the command line, in the dashboard and in any test, rather than a rule each surface keeps.
+    pub fn add_tag(&self, id: &str, tag: &str) -> Result<()> {
+        validate_id(id)?;
+        let tag = validate_tag(tag)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO session_tags (session_id, tag, at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, tag) DO NOTHING",
+                params![id, &tag, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Take a tag off a session (`#3016`). A tag the session does not carry is not an error —
+    /// removing a thing that is not there leaves it not there — but an unknown *session* is.
+    pub fn remove_tag(&self, id: &str, tag: &str) -> Result<bool> {
+        validate_id(id)?;
+        let tag = validate_tag(tag)?;
+        if !self.try_exists(id)? {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "DELETE FROM session_tags WHERE session_id = ?1 AND tag = ?2",
+                params![id, &tag],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Every distinct tag any session carries (`#3016`), sorted — the list the rail's filter and
+    /// `sessions list --tag` can name.
+    pub fn all_tag_names(&self) -> Result<Vec<String>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT DISTINCT tag FROM session_tags ORDER BY tag")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Every session that has a pin, and what it pinned (`#2426`).    ///
     /// The read-out side of the same row: "which sessions are pinned and to what" is a question a
     /// list of sessions can answer in one query, rather than one `session_pin` per row. A session
@@ -5200,6 +5318,18 @@ CREATE TABLE IF NOT EXISTS route_health (
   last_error    TEXT,
   last_at_ms    INTEGER NOT NULL DEFAULT 0
 );
+
+-- `#3016`: the tags a session carries. Many per session, so its own table rather than a column
+-- beside `session_pins`: a folder would have been one, and one label is a thing a session
+-- outgrows. The primary key is the pair, so a tag added twice is one row and nothing has to
+-- deduplicate on the way in. Rows are per session, so the cascade on `sessions` takes them.
+CREATE TABLE IF NOT EXISTS session_tags (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tag        TEXT NOT NULL,
+  at_ms      INTEGER NOT NULL,
+  PRIMARY KEY (session_id, tag)
+);
+CREATE INDEX IF NOT EXISTS session_tags_by_tag ON session_tags(tag);
 
 -- Notices: the one feed where this install says something went wrong, or finished, without
 -- being asked. A row is a fact made visible — a cron job that failed, a turn that died mid-tool —
@@ -9608,5 +9738,60 @@ mod tests {
         assert_eq!(row_a.effort, None);
         assert!(row_a.effort_at_ms.is_some());
         assert!(row_a.model_cleared_at_ms.is_some());
+    }
+
+    /// `#3016`: a tag is a row per session, many per session, and it outlives the process that
+    /// wrote it — the three facts the rail's filter is built on. Adding one twice is one row; the
+    /// tag's shape is the store's rule, not each surface's.
+    #[test]
+    fn a_session_carries_many_tags_that_outlive_the_store_that_wrote_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let a = "1796939987426-1677740-6";
+        let b = "1796939987427-1677740-7";
+        transcript(&s, a);
+        transcript(&s, b);
+
+        assert!(s.session_tags(a).unwrap().is_empty());
+        s.add_tag(a, "release").unwrap();
+        s.add_tag(a, "audit").unwrap();
+        assert_eq!(
+            s.session_tags(a).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "both tags, sorted so a row draws in one order"
+        );
+        // Adding one twice is one row, not an error and not a duplicate.
+        s.add_tag(a, "release").unwrap();
+        assert_eq!(s.session_tags(a).unwrap().len(), 2);
+        // Another session is untouched.
+        assert!(s.session_tags(b).unwrap().is_empty());
+
+        // The list read the rail draws from: one query, and a session with no tags is absent
+        // rather than present with an empty list.
+        let all = s.all_session_tags().unwrap();
+        assert_eq!(all.get(a).map(Vec::len), Some(2));
+        assert!(!all.contains_key(b));
+        assert_eq!(s.all_tag_names().unwrap(), vec!["audit", "release"]);
+
+        // A fresh store on the same directory is what a reload is.
+        let reloaded = store(dir.path());
+        assert_eq!(
+            reloaded.session_tags(a).unwrap(),
+            vec!["audit".to_string(), "release".to_string()],
+            "the tag is a row in the store, not memory in a process"
+        );
+
+        // Taking one off leaves the other, and says whether it was there.
+        assert!(s.remove_tag(a, "release").unwrap());
+        assert!(!s.remove_tag(a, "release").unwrap(), "already gone");
+        assert_eq!(s.session_tags(a).unwrap(), vec!["audit".to_string()]);
+
+        // The shape is the store's rule.
+        assert!(s.add_tag(a, "").is_err());
+        assert!(s.add_tag(a, "two words").is_err());
+        assert!(s.add_tag(a, &"x".repeat(MAX_TAG_CHARS + 1)).is_err());
+        assert!(s.add_tag("no-such-session", "release").is_err());
+        // And a tag that was fine is unchanged by the refusals above.
+        assert_eq!(s.session_tags(a).unwrap(), vec!["audit".to_string()]);
     }
 }

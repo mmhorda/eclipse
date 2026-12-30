@@ -606,6 +606,49 @@
      went wrong reads at a glance without opening it and without a second line in the rail. */
   #sessions li.session .pinmodel.verdict,
   #sessions li.session.active .pinmodel.verdict { color:var(--warn); opacity:.9; }
+  /* `#3016`: the tags a row carries, on their own line under the model line. A chip each, dim
+     and small enough that a tagged row is still one scannable row — the rail's whole argument
+     (#1323) is that a row does not grow a second paragraph. */
+  #sessions .tags { grid-column:1; grid-row:3; display:flex; flex-wrap:wrap; gap:4px;
+    min-width:0; }
+  #sessions .tags[hidden] { display:none; }
+  #sessions .tag { font:10px/1.4 ui-monospace, monospace; padding:1px 5px; border-radius:5px;
+    color:var(--dim); background:color-mix(in srgb, var(--fg) 7%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 11%, transparent); cursor:pointer;
+    transition:color .13s ease, background .13s ease; }
+  #sessions .tag:hover { color:var(--fg); background:color-mix(in srgb, var(--accent) 20%, transparent); }
+  /* `#3016`: the bulk pick. A tick in the gutter the row already reserves 24 px for, so a rail of
+     sessions looks the same until one is ticked — and the bar above the list is then the only new
+     thing on screen. */
+  #sessions .pick { position:absolute; left:4px; top:50%; margin-top:-7px; width:14px; height:14px;
+    margin:0; padding:0; cursor:pointer; accent-color:var(--accent);
+    opacity:0; transition:opacity .13s ease; }
+  #sessions li.session:hover .pick, #sessions li.session:focus-within .pick,
+  #sessions li.session.picked .pick, body.bulking #sessions .pick { opacity:1; }
+  #sessions li.session.picked { background:color-mix(in srgb, var(--accent) 13%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 32%, transparent); }
+  /* `#3016`: the bar that appears when something is ticked, above the list. Hidden until then, so
+     an ordinary visit to the rail never sees it. */
+  #bulkbar { display:flex; align-items:center; gap:8px; padding:0 16px 8px; flex:none;
+    font:11.5px/1 inherit; color:var(--dim); }
+  #bulkbar[hidden] { display:none; }
+  #bulkbar .count { flex:1; min-width:0; }
+  #bulkbar button { font:11.5px/1 inherit; padding:4px 8px; border-radius:7px; cursor:pointer;
+    color:var(--fg); background:color-mix(in srgb, var(--fg) 8%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 14%, transparent); }
+  #bulkbar button:hover { background:color-mix(in srgb, var(--accent) 22%, transparent); }
+  #bulkbar button.danger { color:var(--warn); }
+  /* `#3016`: the tag filter, one chip per tag the list carries. Hidden when no session is tagged,
+     so an install that never tags anything draws no row at all. */
+  #tagfilter { display:flex; flex-wrap:wrap; gap:5px; padding:0 16px 8px; flex:none; }
+  #tagfilter[hidden] { display:none; }
+  #tagfilter .tag { font:10.5px/1.5 ui-monospace, monospace; padding:2px 7px; border-radius:6px;
+    color:var(--dim); background:color-mix(in srgb, var(--fg) 6%, transparent);
+    border:1px solid color-mix(in srgb, var(--fg) 12%, transparent); cursor:pointer;
+    transition:color .13s ease, background .13s ease, border-color .13s ease; }
+  #tagfilter .tag:hover { color:var(--fg); }
+  #tagfilter .tag.on { color:var(--fg); background:color-mix(in srgb, var(--accent) 26%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 45%, transparent); }
   /* One control per row. The menu exists in the DOM whether or not it is open — a node built on
      hover cannot be reached by Tab — and the ⋮ stays invisible until the row is hovered, focused,
      or the menu is open. */
@@ -624,6 +667,13 @@
   #sessions .menu button { display:block; width:100%; text-align:left; background:transparent;
     border:0; border-radius:7px; color:var(--fg); font:12.5px/1.5 inherit; padding:6px 9px;
     cursor:pointer; }
+  /* `#3016`: the export entry is an `<a>` — a real download link the browser handles — so it needs
+     the menu's button shape to read as one of them. */
+  #sessions .menu a { display:block; width:100%; text-align:left; background:transparent;
+    border:0; border-radius:7px; color:var(--fg); font:12.5px/1.5 inherit; padding:6px 9px;
+    cursor:pointer; text-decoration:none; }
+  #sessions .menu a:hover, #sessions .menu a:focus-visible { background:color-mix(in srgb, var(--fg) 7%, transparent); }
+  #sessions .menu a:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #sessions .menu button:hover, #sessions .menu button:focus-visible { background:color-mix(in srgb, var(--fg) 7%, transparent); }
   #sessions .menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #sessions .menu button.danger { color:var(--bad); }
@@ -1594,6 +1644,17 @@
   <label id="archtoggle" title="sessions filed away: out of the list, still in the find box">
     <input id="showarchived" type="checkbox"><span class="track" aria-hidden="true"></span>Archived
   </label>
+  <!-- `#3016`: the tag filter and the bulk bar. The filter is one row of chips — one per tag a
+       session on this install carries, which the server sends with the list — and picking one
+       narrows the rail to the sessions that carry it. The bar below appears only once a row is
+       ticked, so a rail nobody is tidying looks exactly as it did. -->
+  <div id="tagfilter" hidden></div>
+  <div id="bulkbar" hidden>
+    <span class="count">none ticked</span>
+    <button type="button" data-bulk="archive">archive</button>
+    <button type="button" data-bulk="delete" class="danger">delete</button>
+    <button type="button" data-bulk="clear">clear</button>
+  </div>
   <ul id="sessions">{{SESSIONS}}</ul>
   <!-- The dock: the views that take the column, then the things that change the install. Each is
        a compact row with a glyph and its count as a chip; the server writes the Bots, Flares and
@@ -2057,6 +2118,13 @@
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
   const showarchived = document.getElementById('showarchived');
+  // `#3016`: the tag filter's row and the bulk bar. Both are `hidden` until the list says there is
+  // something to show — a tag on a row, a session ticked — so an ordinary visit never sees either.
+  const tagfilter = document.getElementById('tagfilter');
+  const bulkbar = document.getElementById('bulkbar');
+  // Which tag the rail is filtered to, or `null`. One value, because one filter at a time is what
+  // the filter means: picking a second tag replaces the first rather than narrowing further.
+  let tagOnly = null;
   const openbar = document.getElementById('open');
   const openname = document.getElementById('openname');
   const openlive = document.getElementById('openlive');
@@ -4133,6 +4201,10 @@
     // target_route, target_model, turn, at_ms }` or `null`. Kept on the row like `cost`, so the
     // header pill can say "this ran on another route" without a request of its own.
     li.dataset.served = s.served ? JSON.stringify(s.served) : '';
+    // `#3016`: the tags this row carries, as one string the filter compares against. Kept on the
+    // row like `cost` and `served`, so the filter is a comparison on the row and not a second
+    // request: the list is already the store's list.
+    li.dataset.tags = (s.tags || []).join(' ');
     const name = document.createElement('div');
     name.className = 'name';
     // `#1323`: the row is one line and the tail is cut, so the whole title lives here — the same
@@ -4204,6 +4276,22 @@
     // recorded turn, else the lane's pick, else the chain head.
     if (s.target) li.dataset.targetJson = JSON.stringify(s.target);
 
+    // `#3016`: the tags, after the model line. A tag is a label and not a status: it sits on
+    // the row in its own element rather than appended to `.pinmodel`, whose text is the sentence
+    // about which model answered. Drawn only when there are some, so an untagged rail is the
+    // rail it always was.
+    const tagRow = document.createElement('div');
+    tagRow.className = 'tags';
+    for (const t of (s.tags || [])) {
+      const chip = document.createElement('span');
+      chip.className = 'tag';
+      chip.textContent = '#' + t;
+      chip.title = 'tagged ' + t + ' \u2014 click to filter the rail';
+      chip.dataset.tag = t;
+      tagRow.appendChild(chip);
+    }
+    if (!tagRow.childElementCount) tagRow.hidden = true;
+
     // One control per row. The menu is in the DOM whether it is open or not, because a control
     // built on hover is a control the keyboard cannot reach; `data-act` is what the click handler
     // dispatches on, so this changes the surface and not the behaviour.
@@ -4237,11 +4325,33 @@
       s.archived ? 'put this session back in the list'
                  : 'file this session away — out of the list, still in the find box');
     item('rename', 'rename', 'give this session a title');
+    item('tag', 'tag', 'put a tag on this session, or take one off');
     item('copy', 'copy id', 'copy the id to the clipboard');
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
+    // `#3016`: the file `eclipse sessions export` writes, from here. A link and not a fetch — the
+    // route answers `Content-Disposition: attachment`, so the browser does the saving and the
+    // page never has the transcript in its own memory.
+    const exp = document.createElement('a');
+    exp.className = 'export';
+    exp.href = '/api/sessions/' + encodeURIComponent(s.id) + '/export';
+    exp.setAttribute('download', s.id + '.json');
+    exp.setAttribute('role', 'menuitem');
+    exp.textContent = 'export';
+    exp.title = 'download this transcript — the file `eclipse sessions export` writes';
+    menu.appendChild(exp);
     // `#2488`: the pin tag is the row's, not the name's — `.name.textContent` is quoted back by
     // `showOpen` and prefilled by `rename`, so the model must not be read as part of the title.
-    li.append(name, pinTag, dots, menu);
+    // `#3016`: the tick that feeds the bulk bar, in the gutter the row already reserves.
+    const pick = document.createElement('input');
+    pick.type = 'checkbox';
+    pick.className = 'pick';
+    pick.title = 'tick to pick this session for a bulk action';
+    pick.setAttribute('aria-label', 'pick ' + (s.title || s.id) + ' for a bulk action');
+    pick.addEventListener('change', () => {
+      li.classList.toggle('picked', pick.checked);
+      paintBulk();
+    });
+    li.append(pick, name, pinTag, tagRow, dots, menu);
     return li;
   }
 
@@ -4356,11 +4466,23 @@
       list.replaceChildren();
       return;
     }
+    // `#3016`: the tag filter narrows what the rail draws, and it is a filter over the rows that
+    // are already here rather than a second request: `dataset.tags` is the space-joined list the
+    // server sent with the row, so a tag with a space in it cannot exist and the match is exact.
+    const rows = tagOnly
+      ? master.filter(li => (li.dataset.tags || '').split(' ').includes(tagOnly))
+      : master;
+    if (!rows.length) {
+      // A filter that matches nothing is a rail with nothing in it — not the previous draw, for
+      // the same reason as above — and the chip row still says which filter is on.
+      list.replaceChildren();
+      return;
+    }
     const now = Date.now();
     const pinned = [];
     const archived = [];
     const buckets = new Map();
-    for (const li of master) {
+    for (const li of rows) {
       const name = sectionOf(li, now);
       if (name === 'Archived') { archived.push(li); continue; }
       if (name === 'Pinned') { pinned.push(li); continue; }
@@ -4409,6 +4531,9 @@
         // changes the signature and the list repaints — otherwise the row would keep saying
         // `2 waiting` until something unrelated moved.
         s.waiting || 0,
+        // `#3016`: and so are the tags — a row that gained or lost one has to redraw, and the
+        // filter's own chips come from the same answer.
+        (s.tags || []).join(' '),
         s.served && s.served.hopped ? (s.served.route || '') + '/' + (s.served.model || '') : ''].join('\u001f'))
       .join('\u001e');
   }
@@ -4433,10 +4558,16 @@
     // clock only rebuilds for a list that is not the one on screen.
     if (force === false && sig === listSig) return false;
     listSig = sig;
+    // `#3016`: the rows behind the rail, so the tag filter can narrow the list without a second
+    // request — and the filter's own chips follow the same answer, so a tag that was removed
+    // everywhere stops being offered.
+    rawRows = rows;
+    paintTagFilter(rows);
     master = rows.map(sessionRow);
     groupList();
     markActive();
     paintRunning();
+    paintBulk();
     // `#2504`: the open session's pin lands on the pill the moment the list that carries it does
     // — the boot's own order asks for the session and the list together.
     paintModel();
@@ -4515,6 +4646,111 @@
   // a query up is showing hits, and its saved copy of the list is from before this change: it is
   // emptied first, so the filter cannot be undone by a stale restore.
   showarchived.addEventListener('change', () => { dropFind({ rebuild: false }); refreshSessions(); });
+
+  // `#3016`: the tags the rail is filtered to. One chip per tag any session on the list carries,
+  // rebuilt from the list the server just answered with — so a tag that was removed everywhere
+  // stops being offered without the page keeping its own list of tags.
+  function paintTagFilter(rows) {
+    const names = new Set();
+    for (const s of (rows || [])) for (const t of (s.tags || [])) names.add(t);
+    // A filter that stops matching anything is a filter that hides the whole rail with no way back
+    // except finding the chip — so a tag nobody carries any more clears itself.
+    if (tagOnly && !names.has(tagOnly)) tagOnly = null;
+    if (!names.size) { tagfilter.hidden = true; tagfilter.replaceChildren(); return; }
+    const out = [];
+    for (const name of [...names].sort()) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag' + (tagOnly === name ? ' on' : '');
+      chip.dataset.tag = name;
+      chip.textContent = '#' + name;
+      chip.title = tagOnly === name ? 'clear the tag filter' : 'show only sessions tagged ' + name;
+      chip.setAttribute('aria-pressed', tagOnly === name ? 'true' : 'false');
+      out.push(chip);
+    }
+    tagfilter.replaceChildren(...out);
+    tagfilter.hidden = false;
+  }
+  // One listener for every chip, present and future: the row is rebuilt on every refresh, so a
+  // listener per chip would be re-attached forever — the same rule the section headings follow.
+  tagfilter.addEventListener('click', ev => {
+    const chip = ev.target.closest('.tag');
+    if (!chip) return;
+    const name = chip.dataset.tag;
+    tagOnly = tagOnly === name ? null : name;
+    paintTagFilter(rawRows);
+    groupList();
+    markActive();
+  });
+
+  // `#3016`: the rows the rail may draw. The tag filter is applied here rather than on the server
+  // — the list is already the store's list, and a filter that needed its own request would be a
+  // second ordering rule the way `#240` argued against for archiving.
+  let rawRows = [];
+
+  // The bulk bar's state: how many rows are ticked, and whether any is. Read from the DOM rather
+  // than a second `Set` of ids, because the tick lives on the row and a list refresh rebuilds the
+  // rows — a `Set` would then name ids whose ticks are gone.
+  function pickedIds() {
+    return [...list.querySelectorAll('li.session')]
+      .filter(li => li.querySelector('.pick') && li.querySelector('.pick').checked)
+      .map(li => li.dataset.id);
+  }
+  function paintBulk() {
+    const n = pickedIds().length;
+    bulkbar.hidden = n === 0;
+    document.body.classList.toggle('bulking', n > 0);
+    const count = bulkbar.querySelector('.count');
+    if (count) count.textContent = n === 1 ? '1 session ticked' : n + ' sessions ticked';
+  }
+  bulkbar.addEventListener('click', async ev => {
+    const btn = ev.target.closest('button[data-bulk]');
+    if (!btn) return;
+    const act = btn.dataset.bulk;
+    if (act === 'clear') {
+      for (const li of list.querySelectorAll('li.session')) {
+        const p = li.querySelector('.pick');
+        if (p) { p.checked = false; li.classList.remove('picked'); }
+      }
+      paintBulk();
+      return;
+    }
+    const ids = pickedIds();
+    if (!ids.length) return;
+    if (act === 'delete' && !window.confirm(
+      ids.length === 1 ? 'Delete this session? Its transcript, title and memory go with it.'
+                       : 'Delete ' + ids.length + ' sessions? Their transcripts, titles and memory go with them.')) {
+      return;
+    }
+    let r;
+    try { r = await post('/api/sessions/bulk', { ids: ids, act: act }); }
+    catch (e) { status.textContent = String(e); return; }
+    if (r.status === 401) { location.reload(); return; }
+    const data = await r.json().catch(() => ({}));
+    // `#3016`: the bar says what actually happened, per id, because a press that reports "done"
+    // after half the ids were refused is a press that lies about what it did. A session a live run
+    // holds is the common refusal, and the route's own sentence names it.
+    if (data.done) {
+      status.textContent = act + 'ed ' + data.done +
+        (data.refused ? ' \u00b7 ' + data.refused + ' refused' : '');
+    } else if (data.error) {
+      status.textContent = data.error;
+    } else {
+      const bad = (data.results || []).find(o => !o.ok);
+      status.textContent = bad && bad.error ? bad.error : ('HTTP ' + r.status);
+    }
+    if (data.done) {
+      // What is gone is gone: the open session is let go of the same way a single delete lets it
+      // go, and a read in flight must not paint the pane afterwards.
+      const gone = (data.results || []).filter(o => o.ok).map(o => o.id);
+      if (gone.includes(sessionId)) {
+        disownRead();
+        sessionId = null; enterDraft(null); clearLog(); clearStats(); writeUrl(null);
+      }
+      for (const id of gone) forgetTurnQueue(id);
+      await afterWrite();
+    }
+  });
 
   // One write on one session. The five actions go through four routes on the server, each of
   // which calls the store function the terminal calls — so a rename here is the rename
@@ -4945,8 +5181,7 @@
         status.textContent = 'renamed ' + id;
         await afterWrite();
       }
-      return;
-    }
+      return;    }
     if (act === 'pin' || act === 'unpin') {
       if (await sessionWrite(id, 'pin', { pinned: act === 'pin' })) {
         status.textContent = (act === 'pin' ? 'pinned ' : 'unpinned ') + id;
@@ -4975,6 +5210,29 @@
       }
       return;
     }
+    // `#3016`: tagging from the rail. One prompt for the tag, and `+` puts it on and `-` takes it
+    // off — the two directions the route has, with the store's own sentence for a shape it
+    // refuses (`two words`), rather than a rule this page would have to keep itself.
+    if (act === 'tag') {
+      const answer = window.prompt(
+        'Tag for this session (put `-` in front to take one off)',
+        (li.dataset.tags || '').split(' ').filter(Boolean).map(t => '#' + t).join(' ') || '#');
+      if (answer === null) return;
+      const raw = answer.trim();
+      if (!raw) return;
+      const off = raw.startsWith('-');
+      const name = (off ? raw.slice(1) : raw).replace(/^#/, '').trim();
+      if (!name) return;
+      let r;
+      try { r = await post('/api/sessions/' + encodeURIComponent(id) + '/tags', { tag: name, add: !off }); }
+      catch (e) { status.textContent = String(e); return; }
+      if (r.status === 401) { location.reload(); return; }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { status.textContent = data.error || ('HTTP ' + r.status); return; }
+      status.textContent = (off ? 'untagged ' : 'tagged ') + id + ' \u00b7 ' + (off ? '-' : '#') + data.tag;
+      await afterWrite();
+      return;
+    }
     if (act === 'delete') {
       // `#1106`: the session a live turn is writing into is not this page's to delete. The store
       // takes the write either way, so the run would go on writing into an id that no longer
@@ -4983,8 +5241,7 @@
       if (busy && id === sessionId) {
         status.textContent = 'a run is writing into this session — stop it before deleting';
         return;
-      }
-      if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
+      }      if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
         // `#1156`: the list is rebuilt from the store below, and a read that started before this
         // delete must not paint the pane afterwards.

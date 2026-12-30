@@ -872,6 +872,87 @@ fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
 }
 
+/// `#3016`: a tag written on the command line survives into the listing, `--tag` filters the
+/// listing to the sessions that carry it, and taking it off puts the rail back.
+#[test]
+fn sessions_tag_marks_a_session_and_list_filters_on_it() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session_at(home.path(), "old", 1_700_000_000_000);
+    seed_session_at(home.path(), "new", 1_700_000_100_000);
+
+    // The write, twice over two tags on one session.
+    let out = run(home.path(), &["sessions", "tag", "old", "release"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("tagged"), "{}", stdout(&out));
+    assert!(run(home.path(), &["sessions", "tag", "old", "audit"])
+        .status
+        .success());
+
+    // The listing draws both tags beside the row, and an untagged row draws none.
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(
+        list.lines()
+            .any(|l| l.contains("old") && l.contains("#audit #release")),
+        "both tags on the row, sorted: {list}"
+    );
+    assert!(
+        list.lines().any(|l| l.contains("new") && !l.contains('#')),
+        "an untagged row is the row it always was: {list}"
+    );
+
+    // `--tag` filters the same listing to the sessions that carry it.
+    let only = stdout(&run(home.path(), &["sessions", "list", "--tag", "release"]));
+    assert!(only.contains("old"), "{only}");
+    assert!(
+        !only.contains("new"),
+        "a session without the tag is not in it: {only}"
+    );
+    // A tag nobody carries says so rather than printing a listing nobody asked for.
+    let none = stdout(&run(home.path(), &["sessions", "list", "--tag", "nobody"]));
+    assert!(none.contains("no sessions tagged `nobody`"), "{none}");
+
+    // Every tag and its count.
+    let all = stdout(&run(home.path(), &["sessions", "tags"]));
+    assert!(all.contains("audit") && all.contains("release"), "{all}");
+    assert!(all.contains("1 session"), "{all}");
+
+    // Taking one off leaves the other, and the filter follows.
+    let out = run(
+        home.path(),
+        &["sessions", "tag", "old", "release", "--remove"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("removed"), "{}", stdout(&out));
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(list.contains("#audit"), "{list}");
+    assert!(!list.contains("#release"), "{list}");
+    assert!(
+        stdout(&run(home.path(), &["sessions", "list", "--tag", "release"]))
+            .contains("no sessions tagged"),
+        "the filter no longer matches anything"
+    );
+
+    // Taking off a tag the session does not carry is not an error, and says which happened.
+    let out = run(
+        home.path(),
+        &["sessions", "tag", "old", "release", "--remove"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("does not carry"), "{}", stdout(&out));
+
+    // The tag's shape is the store's rule, so it is refused in the store's words.
+    let bad = run(home.path(), &["sessions", "tag", "old", "two words"]);
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("whitespace"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let bad = run(home.path(), &["sessions", "tag", "nope", "release"]);
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
+}
+
 #[test]
 fn sessions_export_writes_full_json_and_markdown_transcripts() {
     let home = tempfile::tempdir().unwrap();
