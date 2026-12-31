@@ -2372,6 +2372,21 @@ impl Agent {
         crate::context::estimate_text_tokens(&specs)
     }
 
+    /// [`tool_spec_tokens`](Self::tool_spec_tokens) plus the definitions a **caller** put on this
+    /// run (`#2999`), which the request carries beside Eclipse's own and are not in the registry.
+    ///
+    /// `#3120`: a run with caller tools was planned and measured against a schema block that left
+    /// them out, so the request it sent was bigger than the one it budgeted for.
+    fn spec_tokens_with(&self, caller_tools: &[crate::tools::ToolSpec]) -> usize {
+        if caller_tools.is_empty() {
+            return self.tool_spec_tokens();
+        }
+        let mut specs = self.tools.specs();
+        specs.extend(caller_tools.iter().cloned());
+        let json = serde_json::to_string(&specs).unwrap_or_default();
+        crate::context::estimate_text_tokens(&json)
+    }
+
     /// Record what the endpoint says it can hold. Called by whoever probes it — startup, and
     /// again after a model switch — so a rail derived from a window follows the model.
     ///
@@ -3154,6 +3169,13 @@ impl Agent {
             Some(name) => {
                 name == crate::config::DEFAULT_ROUTE
                     && !self.off_chain.iter().any(|r| r.name == name)
+                    // `#3119`: a name is not a route. A pin naming `default` outlives the config
+                    // edit that moved the lane onto a chain which does not hold it, and `true`
+                    // here made `advertised_context_window_for` answer `[context] window_tokens`
+                    // for a route that is no longer `[provider]` — while `pin_probe_target`
+                    // resolved the same pin to the chain head. Same test as `is_known_route`.
+                    && (self.routes.iter().any(|r| r.name == name)
+                        || (self.routes.is_empty() && self.provider_cfg.is_some()))
             }
         }
     }
@@ -5097,6 +5119,12 @@ impl Agent {
             // carry on. Without an outcome row it either never dispatched or was killed
             // mid-flight, and both readings are answered by asking the person.
             if ran_outcomes.contains_key(&call.id) {
+                // `#3117`: the row that made this a question is spent now — the transcript carries
+                // a `tool_result` for the call, so no later resume reaches this point and the row
+                // would sit in `approvals` for good, showing up in `eclipse approve <session>
+                // --list` as a call nobody answered after it already ran. The outcome row is
+                // already there (`ran_outcomes`), so the order the live loop keeps is kept here.
+                self.store.clear_call(id, &call.id)?;
                 let mut msg = Message::tool_result(
                     call.id,
                     "the call ran, but its result was not stored: the run ended before it could \
@@ -5219,13 +5247,26 @@ impl Agent {
             let action = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    // `#3116`: a call a person stopped with its own `×` never produced a result,
+                    // so it is not "the call ran" — the row keeps the `#3087` `cancelled` column
+                    // and the model reads the sentence saying what stopped it. `is_error` is a
+                    // bool and cannot say "neither", which is what a cancelled call is.
                     let msg = Message::tool_result(
                         &call.id,
-                        "the call ran, but the run was cancelled before its result was read",
+                        if outcome.cancelled {
+                            outcome.output.clone()
+                        } else {
+                            "the call ran, but the run was cancelled before its result was read"
+                                .to_string()
+                        },
                     );
                     self.store.append(id, &msg)?;
-                    self.store
-                        .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    if outcome.cancelled {
+                        self.store.set_tool_outcome_cancelled(id, &call.id)?;
+                    } else {
+                        self.store
+                            .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    }
                     self.store.clear_call(id, &call.id)?;
                     return Err(Error::Cancelled);
                 }
@@ -5244,13 +5285,27 @@ impl Agent {
                     // The call has already run. Returning with its row and decision intact makes
                     // the next resume run it again, so it is answered and spent first. The hook
                     // never produced a safe version of the output, so the model reads the reason.
+                    //
+                    // `#3116`: a call a person stopped with its own `×` did *not* run to a result,
+                    // so the reason is not put in front of its own sentence — the cancelled
+                    // sentence is what the model reads, and the stop reason rides the error.
                     let msg = Message::tool_result(
                         &call.id,
-                        format!("the call ran, but a hook stopped the run: {reason}"),
+                        if outcome.cancelled {
+                            outcome.output.clone()
+                        } else {
+                            format!("the call ran, but a hook stopped the run: {reason}")
+                        },
                     );
                     self.store.append(id, &msg)?;
-                    self.store
-                        .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    // `#3116`: same rule as the live loop — a call a person cancelled keeps its
+                    // own column, so the replayed row draws `cancelled` and not `ok` (`#3087`).
+                    if outcome.cancelled {
+                        self.store.set_tool_outcome_cancelled(id, &call.id)?;
+                    } else {
+                        self.store
+                            .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    }
                     self.store.clear_call(id, &call.id)?;
                     return Err(Error::Stopped(reason));
                 }
@@ -7222,7 +7277,10 @@ impl Agent {
         let mut spec_tokens = if self.context_budget() == 0 {
             0
         } else {
-            self.tool_spec_tokens()
+            // `#3120`: the caller's own tool definitions ride this request too (`#2999`), so they
+            // cost the budget like any other schema. Counted only here, the request was planned
+            // and measured with a schema block that left those tools out.
+            self.spec_tokens_with(&opts.caller_tools)
         };
         // An uncapped run needs no sentence about its budget. A capped one is told when the end is
         // in sight, because a model that discovers the cap only by dying mid-plan spends its last
@@ -7407,7 +7465,7 @@ impl Agent {
             // retry measured the request with zero tool-schema tokens. Refresh it once a budget
             // exists.
             if spec_tokens == 0 && self.context_budget() > 0 {
-                spec_tokens = self.tool_spec_tokens();
+                spec_tokens = self.spec_tokens_with(&opts.caller_tools);
             }
             // `#2170`: the counter is how many model turns this run attempted, so it is written
             // here — before any `?` in the iteration can return with a multi-turn run still
@@ -7868,19 +7926,25 @@ impl Agent {
             // answer — so it ends the turn with the sentence instead.
             if let Some(refusal) = recovery.take() {
                 let after = request_tokens(&messages, spec_tokens);
+                // `#3120`: the saving is measured on one scale — the refused request's
+                // message-only count and the re-planned one's, both carrying the *same*
+                // `spec_tokens` (`overflow_shrank` says why that matters: `#2618` can raise
+                // `spec_tokens` from 0 to the schema cost in between, and the two sides were
+                // counting different requests).
+                let after_messages = request_tokens(&messages, 0);
                 let measurably_smaller = windows.drops_anything()
-                    && after < refusal.before
-                    && refusal.before - after >= refusal.before / OVERFLOW_MIN_SAVING_DIVISOR;
+                    && overflow_shrank(refusal.before_messages, after_messages, spec_tokens);
                 if !measurably_smaller {
                     *turns = turn + 1;
                     return Err(refusal.into_error(after));
                 }
+                let before = refusal.before_messages + spec_tokens;
                 // One journal line per recovery, in the 413 line's shape: where, how far the
                 // request came down, against which rail, and what set it off.
                 tracing::info!(
                     session = %session_id,
                     turn = turn + 1,
-                    estimate_before = refusal.before,
+                    estimate_before = before,
                     estimate_after = after,
                     rail = self.context_budget(),
                     quoted_limit = ?refusal.quoted,
@@ -8063,7 +8127,8 @@ impl Agent {
                     }
                 });
                 if let Some(refused) = overflow {
-                    let before = request_tokens(&messages, spec_tokens);
+                    let before_messages = request_tokens(&messages, 0);
+                    let before = before_messages + spec_tokens;
                     let quoted = crate::context::quoted_context_limit(&refused.body);
                     // The second refusal in a turn is the end: a loop over a refusal is a way to
                     // spend money failing slowly, and what is left is for a person to decide.
@@ -8082,6 +8147,7 @@ impl Agent {
                     }
                     recovery = Some(OverflowRecovery {
                         before,
+                        before_messages,
                         quoted,
                         refused,
                     });
@@ -8178,23 +8244,7 @@ impl Agent {
                             .lock()
                             .map(|seen| seen.clone())
                             .unwrap_or_default();
-                        if !partial.trim().is_empty() {
-                            if let Err(why) = self
-                                .store
-                                .append(session_id, &Message::assistant(partial.clone()))
-                            {
-                                tracing::debug!(
-                                    session = %session_id,
-                                    error = %why,
-                                    "the partial reply a cancel cut off was not stored"
-                                );
-                            } else {
-                                // The same text the screen already holds, as the settled message: a
-                                // front that drew the deltas now draws the block it stored, and the two
-                                // cannot disagree about what was said.
-                                on_event(AgentEvent::Message(partial));
-                            }
-                        }
+                        self.store_partial_reply(session_id, &partial, on_event);
                     }
                     return Err(e);
                 }
@@ -8260,6 +8310,23 @@ impl Agent {
                 // a stop has to reach it. Awaited inline, a hook that never returned kept the
                 // session locked until it did.
                 _ = cancel.cancelled() => {
+                    // `#3122`: the prose reached the screen and the turn's own stats were already
+                    // emitted, so a stop that lands while the hook is awaiting must not take the
+                    // answer with it. `#2931` stored the deltas for a cancel *during* the stream;
+                    // this is the same sentence written one step later, so the reopened session
+                    // says what the screen said either way. The reply's own content is preferred
+                    // over the deltas because the request has finished and it is now the exact
+                    // answer the model gave — a reply with tool calls carries no prose to keep,
+                    // and a text-only one is the answer the person was reading.
+                    let partial = reply.content.clone().unwrap_or_else(|| {
+                        streamed_text
+                            .lock()
+                            .map(|seen| seen.clone())
+                            .unwrap_or_default()
+                    });
+                    if reply.tool_calls.is_empty() {
+                        self.store_partial_reply(session_id, &partial, on_event);
+                    }
                     *turns = turn + 1;
                     return Err(Error::Cancelled);
                 }
@@ -8691,6 +8758,25 @@ impl Agent {
                 let withheld = &withheld;
                 let trace_content = self.trace_content;
                 async move {
+                    let name = call.function.name.clone();
+                    let args = call.function.arguments.clone();
+                    let id = call.id.clone();
+                    // `#3087`, `#3114`: this call's own cancel flag. Registered *here* — before
+                    // the semaphore — so a `×` that arrives while the call is still queued behind
+                    // the gate finds an entry and lands, and the `NotStarted` check below is
+                    // reachable for a queued call. Registered after `acquire` it was neither: the
+                    // `×` answered 404, the call ran as soon as a permit freed, and the flag could
+                    // never have been set while it waited. The guard holds the entry until this
+                    // dispatch ends, however it ends.
+                    let guard = scope.calls.register(&id);
+                    let flag = guard.flag();
+                    if flag.is_cancelled() {
+                        // Stopped before it was ever polled: nothing ran, and the sentence says so.
+                        return crate::tools::ToolOutcome::cancelled(
+                            scope.calls.who(&id),
+                            crate::cancel::Phase::NotStarted,
+                        );
+                    }
                     // The semaphore is never closed, so this cannot fail; if it somehow did,
                     // the call has to come back unusable rather than run unthrottled.
                     let Ok(_permit) = gate.acquire().await else {
@@ -8698,16 +8784,9 @@ impl Agent {
                             "the tool gate closed before this call could run",
                         );
                     };
-                    let name = call.function.name.clone();
-                    let args = call.function.arguments.clone();
-                    let id = call.id.clone();
-                    // `#3087`: this call's own cancel flag. Registered before the dispatch, so a
-                    // `×` that arrives while the call is queued behind the semaphore still lands —
-                    // the guard holds the entry until this dispatch ends, however it ends.
-                    let guard = scope.calls.register(&id);
-                    let flag = guard.flag();
+                    // `#3114`: a `×` that arrived while this call waited for its permit is
+                    // answered before the dispatch, not after the first poll of it.
                     if flag.is_cancelled() {
-                        // Stopped before it was ever polled: nothing ran, and the sentence says so.
                         return crate::tools::ToolOutcome::cancelled(
                             scope.calls.who(&id),
                             crate::cancel::Phase::NotStarted,
@@ -8961,7 +9040,12 @@ impl Agent {
                     stalled_steps = 0;
                     stall_mix.clear();
                     stall_said = false;
-                } else if may_stall {
+                } else if may_stall && !outcome.cancelled {
+                    // `#3115`: a call a person stopped with its `×` is not the model stalling.
+                    // Counted, two cancelled calls at `max_identical_tool_calls = 1` ended the run
+                    // blaming "the model is looping rather than working" for calls the user
+                    // stopped — the stalls guard has to be about what the model did, not about
+                    // what the person would not let it finish.
                     stalled_steps += 1;
                     *stall_mix.entry(name.to_string()).or_insert(0) += 1;
                     if stalled_steps >= STALL_STOP_STEPS {
@@ -9084,6 +9168,15 @@ impl Agent {
                 let mut msg = msg;
                 msg.seq = Some(seq as u64);
                 history.push(msg);
+                // `#3115`: a call a person stopped with its `×` never reached a result of its own,
+                // so it is not evidence of a model looping, polling or stalling. Counted by the
+                // streak, cycle, poll and stall guards below, two cancellations at
+                // `max_identical_tool_calls = 1` ended the run blaming "the model is looping
+                // rather than working" for calls the user had stopped. The guards ask what the
+                // *model* did, and this call is the one thing it did not get to do.
+                if outcome.cancelled {
+                    continue;
+                }
                 // `#1632`: the same call with the same arguments cannot have a different answer, so
                 // a streak of them is either a model that lost track or one that is degenerating.
                 // The first case is worth a sentence — it is cheaper than ending a run the model
@@ -9426,15 +9519,52 @@ impl Agent {
             .collect();
         for call in missing {
             let mut msg = Message::tool_result(
-                call.id,
+                call.id.clone(),
                 "the turn ran out of time before this call finished; it was stopped, not completed",
             );
             // `#2762`: the row's seq, so a later compaction finds it in the store and a stored
             // handoff can cover the drop.
             msg.seq = Some(self.store.append_seq(session_id, &msg)? as u64);
             history.push(msg);
+            // `#3118`: and the `#2993` intent row is spent with it. Left behind, it contradicts
+            // this function's own claim that "nothing is pending": a call the deadline stopped
+            // kept an `approvals` row forever, and `eclipse approve <session> --list` kept
+            // offering a call the transcript already answered. The `tool_result` is the record of
+            // this call now — the row was only ever the intent to run one.
+            self.store.clear_call(session_id, &call.id)?;
         }
         Ok(())
+    }
+
+    /// `#2931`, `#3122`: store the prose a stop cut off, so a reopened session says what the
+    /// screen said. The deltas are the only record of text that never finished arriving, and the
+    /// finished reply is the better record when it did arrive; both arrive here as one string.
+    ///
+    /// Nothing is stored for an empty or whitespace-only string: a cancelled turn with no prose
+    /// has nothing to say, and an empty `assistant` row would be a message the model never wrote.
+    /// The message the front already drew is then announced as the settled one, so what the block
+    /// says and what was read cannot disagree.
+    fn store_partial_reply(
+        &self,
+        session_id: &str,
+        partial: &str,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+    ) {
+        if partial.trim().is_empty() {
+            return;
+        }
+        if let Err(why) = self
+            .store
+            .append(session_id, &Message::assistant(partial.to_string()))
+        {
+            tracing::debug!(
+                session = %session_id,
+                error = %why,
+                "the partial reply a cancel cut off was not stored"
+            );
+        } else {
+            on_event(AgentEvent::Message(partial.to_string()));
+        }
     }
 
     /// `#2431`: one final tool-less call after a wall stops the turn, so it ends on the work done
@@ -9478,9 +9608,12 @@ impl Agent {
         nudge.seq = Some(seq as u64);
         history.push(nudge);
         let mut last_failure: Option<String> = None;
-        for attempt in 0..2 {
+        // `#3121`: labelled, because an overrun the second plan cannot fix is a failed summary
+        // call and not a request to send anyway — the sight failure inside the refit below has to
+        // leave this loop, exactly as the one the first pass raises does.
+        'attempts: for attempt in 0..2 {
             let system = Message::system(&self.system_prompt);
-            let windows = crate::context::plan_windows(
+            let mut windows = crate::context::plan_windows(
                 &system,
                 history,
                 self.context_budget(),
@@ -9492,7 +9625,7 @@ impl Agent {
             // `#2763`: the summary is planned like any other request, so a drop it makes has to
             // say so — assembling it with no note cut the middle turns out of the account the
             // model was asked to write, silently.
-            let note = if windows.drops_anything() {
+            let mut note = if windows.drops_anything() {
                 let (n, _judgement, _memory) = self
                     .compiled_note(
                         Some(session_id),
@@ -9529,6 +9662,59 @@ impl Agent {
                 }
                 last_failure = Some(e.to_string());
                 break;
+            }
+            // `#3121`: the note the plan compiled and the descriptions `sight` attached both land
+            // *after* `plan_windows` measured the history, and either can put this request back
+            // over the rail — the same overrun `drive` re-trims for (`#2004`, `#2167`), and a
+            // summary request that goes out over the rail is refused, so the turn fell back to
+            // `Cap::fallback` instead of delivering the summary it had asked for.
+            //
+            // Bounded to two refits, as `drive` is: a note that keeps growing cannot be made to
+            // fit by dropping more turns. No tool specs ride in a summary request (`#2107`), so
+            // the schema cost is 0 on both sides of the measurement.
+            let mut refits = 0;
+            let mut sent = request_tokens(&messages, 0);
+            while refits < 2 {
+                let Some(tighter) = self.retrim_for_overflow(&system, history, windows, sent)
+                else {
+                    break;
+                };
+                let (n, _judgement, _memory) = self
+                    .compiled_note(
+                        Some(session_id),
+                        history,
+                        tighter.dropped(),
+                        tighter.dropped,
+                        tighter.rail,
+                        cancel,
+                    )
+                    .await?;
+                windows = tighter;
+                note = Some(n);
+                let mut rebuilt =
+                    crate::context::assemble(&system, history, windows, note.as_deref());
+                // A picture the first pass described is answered from the run's cache, so the
+                // second pass costs nothing the first one did not already pay for.
+                if let Err(e) = self
+                    .sight(
+                        Some(session_id),
+                        &mut rebuilt,
+                        described,
+                        self.turn_sees(provider),
+                        false,
+                        cancel,
+                    )
+                    .await
+                {
+                    if cancel.is_cancelled() || matches!(e, Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
+                    last_failure = Some(e.to_string());
+                    break 'attempts;
+                }
+                messages = rebuilt;
+                refits += 1;
+                sent = request_tokens(&messages, 0);
             }
             // `#2763`: the second ceiling — bytes. A long screenshot history fits the token rail
             // and still reaches an endpoint's body cap, so the send path's own order applies
@@ -9719,11 +9905,31 @@ fn context_overflow(e: &Error) -> Option<&crate::error::ProviderFailure> {
 /// with a few lines gone, and it would be refused for the same reason (`#2582`).
 const OVERFLOW_MIN_SAVING_DIVISOR: usize = 20;
 
+/// `#2582`, `#3120`: whether a re-planned request is measurably smaller than the one the endpoint
+/// refused — measured on **one** scale.
+///
+/// `before_messages` and `after_messages` are both message-only counts; `spec_tokens` is the
+/// schema block the re-planned request will carry, added to both sides. It has to be: the refused
+/// request was measured with whatever `spec_tokens` was at the refusal, which is `0` on a run that
+/// started with no window at all, and `#2618` refreshes it to the real cost once recovery lowers a
+/// window — so adding it to `after` alone compared two different requests and understated the
+/// saving by exactly the schema block.
+fn overflow_shrank(before_messages: usize, after_messages: usize, spec_tokens: usize) -> bool {
+    let before = before_messages.saturating_add(spec_tokens);
+    let after = after_messages.saturating_add(spec_tokens);
+    after < before && before - after >= before / OVERFLOW_MIN_SAVING_DIVISOR
+}
+
 /// A refusal for being over the model's window that the turn is answering (`#2582`): what was
 /// refused, so the re-planned request can be measured against it before it is sent.
 struct OverflowRecovery {
     /// The estimate of the request the endpoint refused, tool specs included.
     before: usize,
+    /// `#3120`: the same request measured **without** the tool specs, so the re-planned request
+    /// can be compared against the refused one on one scale. `spec_tokens` is refreshed from 0 to
+    /// the schema cost once recovery sets a window (`#2618`), so `before` alone counted a request
+    /// that did not carry the schemas the `after` did.
+    before_messages: usize,
     /// The limit the body quoted, when it quoted one.
     quoted: Option<usize>,
     /// The refusal itself, which the error keeps if the re-plan cannot do better.
@@ -12301,6 +12507,15 @@ mod tests {
             crate::verdict::Kind::TimedOut,
             "the stored verdict names the clock"
         );
+        // `#3118`: the deadline's `close_dangling_calls` answered the call and spent its `#2993`
+        // intent row with it. Left behind, the row made `eclipse approve <session> --list` keep
+        // offering a call the transcript had already answered — and contradicted the function's
+        // own "nothing is pending".
+        assert!(
+            a.store().pending_calls(&run.session_id).unwrap().is_empty(),
+            "the timeout closed the call and its approvals row went with it: {:?}",
+            a.store().pending_calls(&run.session_id).unwrap()
+        );
     }
 
     /// `#3015`: a limit of zero is no bound at all — the config's shipped state — so a run with no
@@ -12479,6 +12694,66 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "the stop waited out the settling hook: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// `#3122`: a stop pressed while `hooks.model_turn_finished` is awaiting dropped the answer the
+    /// model had already given — the turn had finished, its stats were emitted, and the prose was
+    /// on the screen. `#2931` stored the deltas for a stop *during* the stream; this is the same
+    /// sentence written one step later, and it was missing: the reply is the turn's answer and a
+    /// cancel after it arrived is no reason to lose it.
+    #[tokio::test]
+    async fn a_cancel_while_the_turn_hook_awaits_keeps_the_answer() {
+        /// Never returns: the person's stop lands inside it.
+        struct HangsOnTurnFinished;
+        #[async_trait]
+        impl crate::hooks::LoopHook for HangsOnTurnFinished {
+            async fn on_model_turn_finished(
+                &self,
+                _ev: crate::hooks::Turn<'_>,
+            ) -> crate::hooks::TurnAction {
+                std::future::pending::<()>().await;
+                crate::hooks::TurnAction::Proceed
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("THE ANSWER THE PERSON READ")]);
+        let a = agent(p, dir.path(), 4).with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(
+            HangsOnTurnFinished,
+        )]));
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let outcome = a
+            .run_cancellable(
+                Some("v-turn-hook"),
+                "the question",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(Error::Cancelled)),
+            "the stop is the answer: {:?}",
+            outcome.err()
+        );
+
+        let stored = a.store.load("v-turn-hook").unwrap();
+        let prose: Vec<&str> = stored
+            .iter()
+            .filter(|m| m.role == crate::message::Role::Assistant)
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert!(
+            prose
+                .iter()
+                .any(|t| t.contains("THE ANSWER THE PERSON READ")),
+            "the answer that was already on screen is in the session: {prose:?}"
         );
     }
 
@@ -15015,6 +15290,76 @@ mod tests {
         assert!(
             system.contains("compiled") || system.contains("trimmed"),
             "the summary request says what it left out: {system}"
+        );
+    }
+
+    /// `#3121`: the summary request is re-trimmed against the rail after the compiled note and
+    /// the describe pass have landed — the same re-check `drive` makes (`#2004`, `#2167`). Before
+    /// it, a history the planner had already trimmed, whose handoff note then put the assembled
+    /// request back over the rail, went to `provider.chat` as it stood, was refused, and the turn
+    /// answered with `Cap::fallback` instead of the summary it had asked for.
+    ///
+    /// The numbers: 30 filler turns at a 1500-token rail, `protect_last_n = 20`, and a tail budget
+    /// that does not bind — so the plan keeps 20 turns plus the note, and the assembled request
+    /// measures 1650 against a 1500 rail. The refit drops more turns until it fits.
+    ///
+    /// What this proves: the request the summary call is handed fits the rail it was planned
+    /// against. It does not prove the endpoint would have refused the taller one — that needs a
+    /// live server, and the overrun is the code fact this test measures.
+    #[tokio::test]
+    async fn a_summary_request_is_retrimmed_when_the_note_puts_it_over_the_rail() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = "Read the log; wrote nothing yet. Next: patch `src/lib.rs`.";
+        let p = Scripted::new(vec![
+            tool_call("c1", "nope", "{}"),
+            Message::assistant(summary),
+        ]);
+        let a = agent(Arc::clone(&p), dir.path(), 1)
+            .with_context_budget(1_500)
+            .with_context_policy(0.7, 20, 0, 12_000)
+            .with_tail_budget(Some(1_000_000));
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("what was decided"))
+            .unwrap();
+        for i in 0..30 {
+            store
+                .append(
+                    "s",
+                    &Message::user(format!("filler {i} {}", "x".repeat(200))),
+                )
+                .unwrap();
+            store
+                .append("s", &Message::assistant(format!("ok {i}")))
+                .unwrap();
+        }
+        let run = a
+            .run(Some("s"), "next", &DenyAll, &|_| {})
+            .await
+            .expect("a summary, not a refusal");
+        assert_eq!(
+            run.ended,
+            RunEnd::BudgetReached,
+            "the turn ended on its budget, not on a refusal"
+        );
+        assert_eq!(run.reply, summary, "the summary is what came back");
+
+        let seen = p.seen.lock().unwrap();
+        let summary_request = seen
+            .iter()
+            .find(|request| {
+                request
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|c| c == BUDGET_SUMMARY_NUDGE)
+            })
+            .expect("the summary call was made");
+        // No tool specs ride a summary request (`#2107`), so the message count is the whole request.
+        let sent = request_tokens(summary_request, 0);
+        assert!(
+            sent <= a.context_budget(),
+            "the request the endpoint was handed fits the rail it was planned against: {sent} > {}",
+            a.context_budget()
         );
     }
 
@@ -18099,6 +18444,13 @@ mod tests {
                 .contains("the call ran"),
             "and the answer says it ran and its result was not stored: {answer:?}"
         );
+        // `#3117`: and the spent row goes with it. The transcript now carries a `tool_result` for
+        // this call, so no later resume reaches it — `eclipse approve <session> --list` would keep
+        // showing a call that already ran, forever.
+        assert!(
+            a.store().pending_calls("s1").unwrap().is_empty(),
+            "the `#2993` intent row is cleared once the call is answered"
+        );
     }
 
     #[tokio::test]
@@ -18717,6 +19069,134 @@ mod tests {
         assert!(
             store.cancelled_calls("s1").unwrap().contains("c1"),
             "and the store's own column says so too"
+        );
+    }
+
+    /// `#3116`: the two early exits out of the outcome hooks — the run cancelled, and a hook's
+    /// `Stop` — stored the row with `set_tool_outcome(is_error)`, dropping the `#3087` `cancelled`
+    /// column. A replayed call a person stopped with its own `×` then read back as `ok` on the
+    /// reload, and the model was told "the call ran" about a call that never finished.
+    #[tokio::test]
+    async fn a_cancelled_replayed_call_keeps_its_column_when_a_hook_stops_the_run() {
+        struct Slow;
+        #[async_trait]
+        impl crate::tools::Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "takes its time"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("late".into())
+            }
+        }
+        struct StopAlways;
+        #[async_trait]
+        impl crate::hooks::LoopHook for StopAlways {
+            async fn on_outcome(
+                &self,
+                _ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                crate::hooks::OutcomeAction::Stop("the hook says stop".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let cfg = ToolsConfig::default();
+        let build = |provider: Arc<dyn ChatProvider>| {
+            let mut reg = ToolRegistry::from_config(&cfg, dir.path().join("ws"));
+            reg.register(Arc::new(Slow), Policy::Ask);
+            Agent::new(
+                provider,
+                Arc::new(reg),
+                SessionStore::new(dir.path().join("sessions")),
+                "sys".into(),
+                4,
+            )
+            .with_judgement(false, JUDGE_TEST_TIMEOUT)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(StopAlways)]))
+        };
+
+        {
+            // First process: the call is deferred, then the process is gone.
+            let p = Scripted::new(vec![tool_call("c1", "slow", "{}")]);
+            let a = build(Arc::clone(&p) as Arc<dyn ChatProvider>);
+            assert!(a
+                .run(Some("s1"), "wait for it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        // Second process: the approved call replays, its own flag is flipped while it runs, and
+        // the outcome hook then ends the run — the `Stop` arm, which is one of the two early exits.
+        let p = Scripted::new(vec![Message::assistant("never reached")]);
+        let a = build(p as Arc<dyn ChatProvider>);
+        let cancel = crate::cancel::Cancel::new();
+        let calls = crate::cancel::CallCancels::new();
+        let flipper = {
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    if calls.cancel("c1") {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        let err = a
+            .run_cancellable_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+                &RunOptions {
+                    resume: true,
+                    calls: calls.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the hook stops the run");
+        assert!(
+            matches!(err, Error::Stopped(_)),
+            "the hook's `Stop` arm ended the run: {err:?}"
+        );
+        assert!(
+            flipper.await.unwrap(),
+            "the replay registered the call before dispatching it"
+        );
+        assert!(
+            store.cancelled_calls("s1").unwrap().contains("c1"),
+            "the row keeps the `cancelled` column the live loop would have written"
+        );
+        let said = store
+            .load("s1")
+            .unwrap()
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !said.contains("the call ran"),
+            "a call a person stopped did not run to its result: {said:?}"
         );
     }
 
@@ -21987,6 +22467,59 @@ memory = {memory:?}
         let _ = ws;
     }
 
+    /// `#3119`: `route_is_default(Some("default"))` answered `true` purely on the name, without
+    /// asking whether the agent still *has* a route by that name. A session pinned to `default`
+    /// outlives the config edit that moved the lane onto a chain `[alpha, beta]` holding no
+    /// `default`, and then `pin_probe_target` resolved the pin to the chain head while
+    /// `pin_is_default_route` said `[provider]` — so `advertised_context_window_for` returned
+    /// `[context] window_tokens` for `alpha` and never probed it.
+    #[tokio::test]
+    async fn a_stale_default_pin_on_a_chain_without_it_is_not_the_default_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("ok")]);
+        let second = Scripted::new(vec![Message::assistant("ok")]);
+        let mut a = two_route_agent(Arc::clone(&provider), Arc::clone(&second), dir.path());
+        a.window_tokens = 131_072;
+        let session = seeded(&a, "earlier turns");
+        // The pin a `/route default` wrote before the config moved the lane onto `[main, second]`:
+        // the store still holds the name, the agent no longer holds the route.
+        a.store()
+            .save_session_pin(
+                &session,
+                &crate::session::SessionPin {
+                    route: Some(crate::config::DEFAULT_ROUTE.into()),
+                    model: None,
+                    at_ms: crate::session::now_ms(),
+                },
+            )
+            .unwrap();
+
+        assert!(
+            !a.pin_is_default_route(&session),
+            "`default` is not a route this agent has, so the pin is on its chain head instead"
+        );
+        assert_ne!(
+            a.context_window_for_session(Some(&session)),
+            131_072,
+            "`[context] window_tokens` answers for `[provider]`, which is not in this chain"
+        );
+
+        // The other side: an agent with no chain at all still has `[provider]` itself, so the
+        // same stale name *is* the default route there. Built the way `from_config_with_env`
+        // builds one — with a provider configuration and no `[[provider.route]]` tables.
+        let plain = agent(Arc::clone(&provider), dir.path(), 10).with_provider_config(
+            crate::config::ProviderConfig {
+                model: "main-model".into(),
+                base_url: "http://127.0.0.1:1/default".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            plain.route_is_default(Some(crate::config::DEFAULT_ROUTE)),
+            "with no `[[provider.route]]` tables `default` is `[provider]` itself"
+        );
+    }
+
     /// `#2757`: `pin_is_default_route` answered `true` for any route-less pin. A model-only pin
     /// names no route, so the route in force is the lane's — which may be a fallback chain head or
     /// an off-chain pick, not `[provider]` itself. `true` there made `advertised_context_window_for`
@@ -23881,6 +24414,194 @@ memory = {memory:?}
         crate::context::set_count_rail(0);
     }
 
+    /// `#3120`: the caller's own tool definitions ride the request (`#2999`) and cost the budget
+    /// like any other schema. Charged only to the registry's own specs, the request was planned
+    /// and measured with a schema block that left those tools out.
+    #[tokio::test]
+    async fn a_caller_tool_definition_is_charged_to_the_budget_like_any_other_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("ok")]);
+        let a = agent(Arc::clone(&p), dir.path(), 4);
+        // A definition the size of a real one, so the charge is visible in tokens and not a
+        // rounding error beside the registry's own block.
+        let caller = crate::tools::ToolSpec {
+            kind: "function",
+            function: crate::tools::ToolSpecFunction {
+                name: "the_callers_own_tool".into(),
+                description: "d".repeat(4_000),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        };
+        let with_caller = {
+            // What the caller's definitions cost when serialised beside the registry's own block —
+            // the same measurement `tool_spec_tokens` makes of the registry (`#3120`).
+            let json = serde_json::to_string(std::slice::from_ref(&caller)).unwrap();
+            crate::context::estimate_text_tokens(&json)
+        };
+        assert!(
+            with_caller > 100,
+            "a definition this size is worth real tokens: {with_caller}"
+        );
+
+        // And the run plans against that number. The same history and the same rail, one run with
+        // the caller's definitions and one without: the registry's own specs alone fit under the
+        // rail, and adding the caller's block is what puts the request over it.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("what was decided"))
+            .unwrap();
+        for i in 0..40 {
+            store
+                .append(
+                    "s",
+                    &Message::user(format!("filler {i} {}", "x".repeat(200))),
+                )
+                .unwrap();
+            store
+                .append("s", &Message::assistant(format!("ok {i}")))
+                .unwrap();
+        }
+        let history = store.load("s").unwrap();
+        let system = Message::system(&a.system_prompt);
+        let messages = crate::context::assemble(
+            &system,
+            &history,
+            crate::context::plan_windows(
+                &system,
+                &history,
+                0,
+                0,
+                a.protect_last_n,
+                a.tail_budget(),
+            ),
+            None,
+        );
+        // A rail the messages and the registry's own specs fit under, with room for the ask — and
+        // that the caller's own definition, and nothing else, pushes the request past.
+        let rail = request_tokens(&messages, a.tool_spec_tokens()) + 50;
+        let with_the_caller = request_tokens(&messages, a.tool_spec_tokens() + with_caller);
+        assert!(
+            with_the_caller > rail,
+            "the caller's definition is what breaks a rail the registry fits under: \
+             {with_the_caller} vs {rail}"
+        );
+        let a = a.with_context_budget(rail);
+        assert!(
+            a.context_budget() == rail,
+            "the rail this test plans against is the one it measured: {}",
+            a.context_budget()
+        );
+
+        // Control: the same rail, no caller tools — nothing is dropped.
+        let plain = Scripted::new(vec![Message::assistant("ok")]);
+        let without = agent(Arc::clone(&plain), dir.path(), 4).with_context_budget(rail);
+        without
+            .run(Some("s"), "go", &DenyAll, &|_| {})
+            .await
+            .expect("the run answers");
+        let plain_system = {
+            let plain_seen = plain.seen.lock().unwrap();
+            plain_seen
+                .last()
+                .and_then(|r| r.first())
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            !plain_system.contains("[compiled"),
+            "the control fits, so nothing was dropped: {plain_system:.300}"
+        );
+
+        let p = Scripted::new(vec![Message::assistant("ok")]);
+        let a = agent(Arc::clone(&p), dir.path(), 4).with_context_budget(rail);
+        let opts = RunOptions {
+            caller_tools: vec![caller],
+            ..RunOptions::default()
+        };
+        let run = a
+            .run_with(Some("s"), "go", &DenyAll, &|_| {}, &opts)
+            .await
+            .expect("the run answers");
+        assert_eq!(run.reply, "ok");
+        let seen = p.seen.lock().unwrap();
+        let sent = seen.last().expect("the one request");
+        let system = sent[0].content.as_deref().unwrap_or_default();
+        assert!(
+            system.contains("[compiled"),
+            "the request was planned against the caller's schema block: {system:.300}"
+        );
+    }
+
+    /// `#3120`: the saving of a re-planned request was measured across two different scales.
+    ///
+    /// A run that starts with `context_budget() == 0` measured the refused request with
+    /// `spec_tokens = 0` — the tool schemas were in the body but not charged to the budget — and
+    /// then `#2618` refreshed `spec_tokens` to the real schema cost once the refusal lowered a
+    /// window. So the re-plan's `after` carried the schemas and the refused `before` did not, the
+    /// saving read as smaller by exactly that block, and a recovery that really did shrink the
+    /// history was aborted for `a forced compaction could not make it measurably smaller`.
+    ///
+    /// The numbers here are the ones the bug needs: four blob steps at a 6000-token quote. The
+    /// refused request cost 3096 message tokens with no schema charge; the re-plan sent 1045
+    /// message tokens carrying a 2395-token schema block. On one scale that is 5491 down to 3440,
+    /// which is a recovery — and on the old two-scale reading it was `3459` against `3096`, a
+    /// growth, so the recovery was refused.
+    #[tokio::test]
+    async fn an_overflow_recovery_survives_the_schema_cost_being_counted_only_after_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = blob_steps(4);
+        script.push(refusal(
+            400,
+            "This model's maximum context length is 6000 tokens. However, your messages \
+             resulted in 9000 tokens.",
+        ));
+        script.push(Ok(Message::assistant("recovered")));
+        let provider = Refusing::new(script);
+        let a = blob_agent(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            5,
+        )
+        .with_context_policy(0.7, 2, 0, 6_000);
+        assert_eq!(
+            a.context_budget(),
+            0,
+            "no window is known before the refusal, so the first request is planned with no \
+             schema charge at all (`#2618`)"
+        );
+
+        let run = a
+            .run(None, "go", &AllowAll, &|_| {})
+            .await
+            .expect("the recovery is not aborted for a saving it did make");
+        assert_eq!(run.reply, "recovered");
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            4 + 2,
+            "four steps, the refused request and the one re-plan that was sent"
+        );
+        let size = |m: &Vec<Message>| -> usize {
+            m.iter().map(crate::context::estimate_message_tokens).sum()
+        };
+        let refused = size(&seen[4]);
+        let retry = size(&seen[5]);
+        assert!(
+            retry < refused,
+            "the re-plan really did drop history: {retry} message tokens against {refused}"
+        );
+        // The schema block the re-plan carries is bigger than the saving in message tokens — which
+        // is exactly why charging it to one side of the comparison hid the recovery.
+        let specs = a.tool_spec_tokens();
+        assert!(
+            specs > refused - retry,
+            "the schema block is larger than the saving it buried: {specs} vs {}",
+            refused - retry
+        );
+    }
+
     /// `#2582`: the request is refused as over the endpoint's window, the same turn is planned
     /// again as a forced compaction and sent once more, and the answer lands. The retry is smaller,
     /// the transcript is untouched, and the refusal did not spend an iteration: the budget is nine
@@ -24466,6 +25187,231 @@ memory = {memory:?}
             a.store().tool_outcomes(&session).unwrap().get("call_a"),
             Some(&false),
             "a cancelled call is not an error: `is_error` stays false"
+        );
+    }
+
+    /// `#3115`: the loop guards — the identical-call streak, the cycle, the poll rate and the
+    /// stall count — counted a call the user stopped with its own `×`. Two cancellations at
+    /// `max_identical_tool_calls = 1` then ended the run blaming "the model is looping rather than
+    /// working" for the calls the person had just stopped. The guards are about what the model
+    /// did; a cancelled call is the one thing it did not get to do.
+    #[tokio::test]
+    async fn a_call_the_user_cancelled_is_not_counted_as_the_model_looping() {
+        struct Held;
+        #[async_trait]
+        impl crate::tools::Tool for Held {
+            fn name(&self) -> &str {
+                "held"
+            }
+            fn description(&self) -> &str {
+                "waits to be cancelled"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("late".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        tools.register(Arc::new(Held), crate::config::Policy::Allow);
+        // Three identical calls of the same tool in one turn, each one cancelled by the person
+        // before it can answer: with `max_identical_tool_calls = 1` that is twice the stop
+        // threshold, so a guard that counts them ends the run and one that does not carries on.
+        let same = |id: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "held".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let mut replies = Vec::new();
+        for lap in 0..3 {
+            let mut reply = Message::assistant("asking again");
+            reply.tool_calls = vec![same(&format!("c{lap}"))];
+            replies.push(reply);
+        }
+        replies.push(Message::assistant("answered in the end"));
+        let p = Scripted::new(replies);
+        let a = Agent::new(
+            p,
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            10,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_max_identical_calls(1);
+
+        let calls = crate::cancel::CallCancels::new();
+        let opts = RunOptions {
+            calls: calls.clone(),
+            ..RunOptions::default()
+        };
+        // Each call is stopped as soon as it registers itself.
+        let canceller = {
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                for lap in 0..3 {
+                    let id = format!("c{lap}");
+                    for _ in 0..200 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        if calls.cancel(&id) {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+            })
+        };
+        let run = a
+            .run_cancellable_with(
+                None,
+                "try it",
+                &DenyAll,
+                &|_| {},
+                &crate::cancel::Cancel::new(),
+                &opts,
+            )
+            .await;
+        canceller.await.unwrap();
+        let run = run.expect(
+            "three calls the user stopped are not a loop: the run reaches its own answer \
+             instead of stopping for `the model is looping`",
+        );
+        assert_eq!(run.reply, "answered in the end");
+        assert_eq!(run.ended, RunEnd::Completed);
+    }
+
+    /// `#3114`: the per-call flag was registered *after* `gate.acquire().await`, so a call queued
+    /// behind a busy semaphore had no entry in the registry at all — the `×` answered 404, the
+    /// `NotStarted` check could not be reached for a queued call, and the call ran as soon as a
+    /// permit freed. The registry is the only thing a front's `×` can name, so the call must be
+    /// registered before it waits, not after.
+    #[tokio::test]
+    async fn a_queued_call_can_be_cancelled_before_it_takes_a_permit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Held(Arc<AtomicBool>);
+        #[async_trait]
+        impl crate::tools::Tool for Held {
+            fn name(&self) -> &str {
+                "held"
+            }
+            fn description(&self) -> &str {
+                "holds the gate for a while"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                self.0.store(true, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                Ok("held finished".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        tools.register(
+            Arc::new(Held(Arc::clone(&ran))),
+            crate::config::Policy::Allow,
+        );
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "held".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let mut both = Message::assistant("running one after the other");
+        both.tool_calls = vec![call("first"), call("queued")];
+        let p = Scripted::new(vec![both, Message::assistant("both were answered")]);
+        // One permit: `queued` cannot start until `first` returns.
+        let a = Agent::new(
+            p.clone(),
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_concurrency(1);
+
+        let calls = crate::cancel::CallCancels::new();
+        let opts = RunOptions {
+            calls: calls.clone(),
+            ..RunOptions::default()
+        };
+        // Cancel the *queued* call while it is waiting — long before a permit is free.
+        let canceller = {
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    if calls.cancel("queued") {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        let run = a
+            .run_cancellable_with(
+                None,
+                "run both",
+                &DenyAll,
+                &|_| {},
+                &crate::cancel::Cancel::new(),
+                &opts,
+            )
+            .await
+            .expect("a cancelled call does not end the run");
+        assert!(
+            canceller.await.unwrap(),
+            "the queued call was in the registry while it waited for its permit"
+        );
+
+        let session = run.session_id.clone();
+        let stored = a.store().load(&session).unwrap();
+        let results: std::collections::HashMap<&str, &str> = stored
+            .iter()
+            .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.content.as_deref()?)))
+            .collect();
+        let queued = results.get("queued").copied().unwrap_or_default();
+        assert!(
+            crate::cancel::is_cancelled_sentence(queued),
+            "the queued call was stopped, so its answer is the cancel sentence: {queued:?}"
+        );
+        assert!(
+            queued.contains("before it started"),
+            "and it never started, which is what the phase says: {queued:?}"
+        );
+        assert_eq!(
+            results.get("first").copied().unwrap_or_default(),
+            "held finished",
+            "its sibling ran normally"
+        );
+        assert!(
+            a.store()
+                .cancelled_calls(&session)
+                .unwrap()
+                .contains("queued"),
+            "and the store's own column says cancelled"
         );
     }
 }
