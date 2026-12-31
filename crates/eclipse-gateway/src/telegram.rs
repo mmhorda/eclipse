@@ -9564,9 +9564,12 @@ mod tests {
             .rev()
             .find(|m| m.role == eclipse_core::message::Role::User)
             .and_then(|m| m.content.as_deref());
-        assert_eq!(
-            last_user,
-            Some("check the tests first"),
+        // `#3245`: the steer is the request's last `user` row, and the budget note is appended to
+        // it rather than sent as a second consecutive `user` turn — so the row *starts* with the
+        // steered words and may carry the note after them. The words reaching the run is the fact
+        // this asserts.
+        assert!(
+            last_user.is_some_and(|t| t.starts_with("check the tests first")),
             "the steered words never reached the run's next request: {:?}",
             seen[1]
         );

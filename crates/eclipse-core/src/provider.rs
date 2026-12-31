@@ -94,6 +94,21 @@ pub trait ChatProvider: Send + Sync {
         false
     }
 
+    /// Whether this provider honours `tool_choice: "none"` beside a non-empty tool list (`#3245`).
+    ///
+    /// A summary call at the iteration cap is tool-less by intent — the cap is on tool-calling
+    /// iterations, so the way out is to say what happened. It used to send `&[]`, which strips the
+    /// ~12.5K tokens of tool schemas off the *front* of an OpenAI-compatible prompt and throws the
+    /// KV prefix cache away a third time in a row. A backend that understands `tool_choice: "none"`
+    /// can keep the schemas on the wire — identical prefix, cache intact — and still be told to
+    /// answer in prose; `cap_summary` asks this before choosing the shape.
+    ///
+    /// `false` by default, which is the honest answer for a test double or an embedder: the caller
+    /// then sends the tool-less request it always did.
+    fn supports_tool_choice_none(&self) -> bool {
+        false
+    }
+
     /// What this provider would send apart from the conversation: the model, the temperature, the
     /// reply cap, the profile's body (`#2334`).
     ///
@@ -1439,6 +1454,21 @@ impl OpenAiProvider {
 impl ChatProvider for OpenAiProvider {
     fn can_see(&self) -> bool {
         self.can_see
+    }
+
+    /// `#3245`: `request_body` sends `tools` + `tool_choice: "none"` when the profile declares
+    /// tools and `tool_choice` and the model's capability row does not refuse the feature — so
+    /// that is exactly the condition under which a summary call can keep the schemas on the wire
+    /// and leave the KV prefix cache intact.
+    fn supports_tool_choice_none(&self) -> bool {
+        self.profile.supports_tools
+            && self.profile.tool_choice
+            && self
+                .profile
+                .capabilities
+                .get(&self.model)
+                .and_then(|caps| caps.refusal(&self.model, Feature::ToolChoice))
+                .is_none()
     }
 
     /// `#2334`: the body this provider would send with an empty conversation — `model`,
