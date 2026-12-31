@@ -800,6 +800,10 @@ impl NamedRoute {
         config.approver = None;
         config.title = None;
         config.judge = None;
+        // `#3137`: and the table `#3007` added beside those three — a route carrying the whole
+        // `[provider.roles]` map read as if every entry belonged to it, which is the same
+        // violation of "exactly one provider's settings" the three keys above were.
+        config.roles.clear();
         Self {
             name: name.to_string(),
             label,
@@ -8276,6 +8280,57 @@ model = "qwen-3.6-35b-a3b"
             cfg.routes_outside_chain().is_empty(),
             "the roles still reach `ovms`: {:?}",
             cfg.routes_outside_chain()
+        );
+    }
+
+    /// `#3137`: the same rule for the table `#3007` added beside those three keys. `NamedRoute::new`
+    /// cleared `approver`, `title` and `judge` (`#2785`) but not `[provider.roles]`, so every route
+    /// — `default` included — carried the whole role table, and the doc comment's "what is left is
+    /// exactly one provider's settings" was still not true.
+    #[test]
+    fn a_named_route_carries_no_roles_table_of_its_own() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[provider.roles]
+approver = "ovms"
+title = "cheap"
+judgement = "ovms"
+delegate = "ovms"
+
+[[provider.route]]
+name = "ovms"
+base_url = "http://192.168.1.120:18000/v3"
+model = "qwen-3.6-35b-a3b"
+
+[[provider.route]]
+name = "cheap"
+base_url = "http://192.168.1.120:18001/v1"
+model = "small"
+"#,
+        )
+        .unwrap();
+        // Role resolution reads `self.provider.roles` directly, so no route ever needed the table
+        // — and a route carrying it is a route table that belongs to no route.
+        for route in cfg.declared_routes() {
+            assert!(
+                route.config.roles.is_empty(),
+                "the [provider.roles] table leaked onto `{}`: {:?}",
+                route.name,
+                route.config.roles
+            );
+        }
+        // Read where it belongs, off `[provider]`, and still resolving:
+        assert_eq!(cfg.provider.roles.len(), 4, "the table is still read");
+        let chain = cfg.chain().unwrap();
+        assert_eq!(
+            chain.approver.as_ref().map(|r| r.name.as_str()),
+            Some("ovms"),
+            "the table still drives the role"
         );
     }
 
