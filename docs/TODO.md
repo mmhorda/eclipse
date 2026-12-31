@@ -17,6 +17,14 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.9**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A cancel control on every tool call,
+  flare and delegate (`#3087`): a per-call `CallCancels` registry keyed by the model's `call_id`,
+  raced per dispatch so a `×` on one card drops that call and the batch carries on; a cancelled
+  call is its own state (`Outcome::Cancelled`, `■` warn) in a `tool_outcomes.cancelled` column; a
+  delegate's `×` stops the child and not the parent; `POST /api/runs/:id/calls/:call_id/cancel`
+  and the terminal's `Ctrl-X` are the two doors. And the rail remembers its selection (`#3107`),
+  with a select-all on every date heading. Config shape unchanged: **41**.
 - **0.42.8**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A repair to 0.42.7, which shipped `#3099`
   and `#3103` wired but not drawn: `drawCallLabel` appended the muted verb, the coloured target and
@@ -379,6 +387,17 @@ treatments, with the tick keeping its column and the live ember moving aside for
 
 No config key moves, so the config shape does not move and this build ships **41**.
 
+What is open is one issue, and it is filed: **yield-not-kill** (`#3109`). The `×` that 0.42.9 put
+on every card and on `Ctrl-X` **kills** the call — a stopped 20-minute build is gone, not parked —
+and `#3087` §10 deliberately left the other operation out so `×` would not mean two things. The
+background registry it would hand a running command to already exists (`background: true` and the
+`process` tool, `tools_process.rs`), so the work is a transfer, not a subsystem. Two asks wait
+without an issue because no reason has arrived: a config-driven `[[provider.policy]]` table
+(out of scope for `#3000`'s hook by decision — a policy that needs configuration belongs in a
+plugin hook) and retiring Telegram's native adapter in favour of its `[[channel]]` manifest, which
+waits for a channel plugin proven against the adapter's own suite. `[provider.roles]` no longer
+belongs in this list: it shipped in 0.42.0 (`#3007`), a route per role with the own-key precedence.
+
 **0.42.8 is released**: a repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn
 — `drawCallLabel` appended the muted verb, the coloured target and the tail and then rewrote
 `host.textContent = phrase` whenever `phrase !== verb + target + tail`, which is the normal case for
@@ -395,36 +414,12 @@ with `thinking` and `thought` as the verb (`#3101`); and `process`, `web_search`
 `generate_*` tools have a phrase instead of their bare id (`#3100`). No config key moves, so the
 config shape does not move and this build ships **41**.
 
-What is open is one design question. The cancel control on every tool call, flare and delegate
-(`#3087`) shipped the whole seam in 0.42.9: a `call_id`-keyed registry, the per-call route, a card
-that draws × only while the call runs, and the terminal's own key. What it deliberately did not do
-is yield-not-kill — a `×` still kills a long command rather than handing it to the background
-registry, which is a separate issue and must not be folded into the same press.
-
-The roadmap is otherwise empty: the three enhancements that were open all closed in 0.42.3, and a
-second role wanting its own route (`[provider.roles]`), a config-driven `[[provider.policy]]`
-table, and a native adapter retired in favour of its channel manifest all still wait for a reason —
-the second role to ask, a policy that needs configuration, a channel plugin proven against the
-adapter's own suite. Nothing in that list is started.
-
 **0.42.5 is released**: the dashboard's tool card is the phone's card — a phrase line over the tool
 name, the verdict beside it, the copy glyph on the header row — and the glyph copies the raw
 arguments the row was built from rather than the summary the header drew (`#3085`, `#3088`); the
 risk classifier reads `-delete`/`--delete` as their own token, so `gh pr merge … --delete-branch`
 no longer parks a turn on the approval card (`#3089`). No config key moves, so the config shape
 does not move and this build ships **41**.
-
-What is open is one design question. The cancel control on every tool call, flare and delegate
-(`#3087`) shipped the whole seam in 0.42.9: a `call_id`-keyed registry, the per-call route, a card
-that draws × only while the call runs, and the terminal's own key. What it deliberately did not do
-is yield-not-kill — a `×` still kills a long command rather than handing it to the background
-registry, which is a separate issue and must not be folded into the same press.
-
-The roadmap is otherwise empty: the three enhancements that were open all closed in 0.42.3, and a
-second role wanting its own route (`[provider.roles]`), a config-driven `[[provider.policy]]`
-table, and a native adapter retired in favour of its channel manifest all still wait for a reason —
-the second role to ask, a policy that needs configuration, a channel plugin proven against the
-adapter's own suite. Nothing in that list is started.
 
 **0.42.4 is released**: three dashboard defects on the pane that opens when the browser reattaches
 to a turn in flight, and no config key moves, so the config shape does not move and this build ships
@@ -435,14 +430,6 @@ than on idleness (`#3081`); and a turn parked on an approval stops its spinner, 
 surface's words naming the `n waiting` press, and refuses a steer instead of queueing it for a step
 that is not coming (`#3082`).
 
-What is open is the enhancements the roadmap still lists, and none of them is going into a release
-until it is designed — and the roadmap is empty of them now: the three that were open all closed
-in 0.42.3. A second role wanting its own route (`[provider.roles]` is the shape, and it waits for
-a second role to ask), a config-driven `[[provider.policy]]` table (deliberately out of scope for
-`#3000` — a policy that needs configuration belongs in a plugin hook), and a native adapter
-retired in favour of its channel manifest, which waits for a channel plugin proven against the
-adapter's own suite. Nothing in that list is started.
-
 **0.42.3 is released**: the last three enhancements the roadmap had open, and none of them needed
 a setting, so the config shape does not move and this build ships **41**. A policy can pick a
 turn's route (`#3000`) — a seventh `LoopHook` event, `on_model_select`, asked once per turn before
@@ -452,14 +439,6 @@ saying `policy` rather than `fallback`. A chat lane is a plugin manifest (`#3066
 conversation, and `eclipse-gateway` is untouched with its 203 tests passing. `#3017`'s last two
 halves are proved rather than built: a `memory add` fact reaches the next turn's prompt end to
 end, and compaction never forks a session, so there is no lineage to dedup.
-
-What is open is the enhancements the roadmap still lists, and none of them is going into a release
-until it is designed — and the roadmap is empty of them now: the three that were open all closed
-in 0.42.3. A second role wanting its own route (`[provider.roles]` is the shape, and it waits for
-a second role to ask), a config-driven `[[provider.policy]]` table (deliberately out of scope for
-`#3000` — a policy that needs configuration belongs in a plugin hook), and a native adapter
-retired in favour of its channel manifest, which waits for a channel plugin proven against the
-adapter's own suite. Nothing in that list is started.
 
 **0.42.2 is released**: the last two dashboard defects the 0.42.1 sweep left open, and neither
 needed a setting, so the config shape does not move and this build ships **41**. The tools pane's
@@ -607,15 +586,15 @@ already shipped.
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
 The browser was the last entry here and is no longer: `#1725` landed on `develop` for 0.35.0 as five
-`browser_*` tools over a container's DevTools port (decision 23), so the roadmap list this file kept
-is empty and what is left is the open issues on GitHub.
+`browser_*` tools over a container's DevTools port (decision 23). What is left is the open issues on
+GitHub — `#3109` (yield-not-kill) is the only one.
 
 ### The tails
 
 Each milestone's `state` section in [HISTORY.md](HISTORY.md) lists what it deliberately did not
-deliver. Those lists are the real backlog: a milestone that left something
-open still left it open when nothing later claimed it. Read the section that matches the subsystem
-before deciding a tail is done.
+deliver, and every gap it named has since closed — the 0.42.0 sweep took sixteen and 0.42.3 the last
+three. Read the section that matches the subsystem before deciding a tail is done; the table at the
+top of that file says, row by row, which issue closed it and in which release.
 
 Three roadmap asks were filed and never scheduled at the time — write-capable flares,
 `shell_isolate` cgroups and a chat-bot adapter — and all three have since shipped; what each left

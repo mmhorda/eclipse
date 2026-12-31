@@ -25,30 +25,32 @@ the live list is the open issues on GitHub, and `docs/TODO.md` says where the tr
 
 ## Is it done? Read this table, not the sections
 
-Every milestone **shipped**; three of them still carry work, and the tails hold a handful of
-deliberate omissions. Checked against the tree on 2026-12-29. Anything here that is a gap has an
-issue; nothing in this file is work to pick up by reading it.
+Every milestone **shipped**, and every gap this table names is now closed — the 0.42.0 sweep
+fixed sixteen of them and 0.42.3 the last three, so a row below reads *done* with the issue it
+shipped under, not as work to pick up. Checked against the tree at `9bb1d519` (v0.42.9) on
+2026-12-31. The only issue the roadmap still carries is `#3109` (yield-not-kill, filed 2026-12-31),
+which is not a milestone tail: it is the one operation `#3087` deliberately left out.
 
-| | state | what is still missing (issue) |
+| | state | what it was missing — closed, with the issue and the release it shipped in |
 |---|---|---|
 | M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M5.6, M7, M8, M9 (+M9b), M10, M11, M14, M15, M16, M19, M20, M21, M23, M24, M26, M27 | done | nothing outstanding but the deliberate omissions below |
-| **M6** | shipped, **partial** | no per-job `max_iterations`, no session continuity for a cron job (`#3004`) |
-| **M22** | shipped, **partial** | no digest-at-birth beside a tool result (`#3005`) |
-| **M25** | shipped, **partial** | channels are hardcoded, not plugins (deferred to a post-sweep issue); `--repair` for a stopped endpoint landed (`#3006`) |
-| M12 | done | aux tokens counted nowhere; no `[provider.roles]` (`#3007`); no per-turn model selection (`#3000`) |
-| M13 | done | no waiting-approval count on the dashboard, no resume from the panel (`#3008`) |
-| M17 | done | nothing outstanding — a session records its `workspace` (`#2994`) |
-| M18 | done | `--dry-run` cannot show what is new; held-run check is a snapshot (`#3018`) |
-| M19 | done | `/clear`, `/resume`, `/model` missing from the plain REPL; no argument completion (`#3009`) |
-| M20 | done | no wildcard but a trailing `*`; `tool_search` ignores parameter descriptions (`#3010`) |
-| M9b | done | redaction scans tool results only (`#3011`) |
-| M4 | done | `requires` never enforced; a skill cannot ship a tool (`#3012`) |
-| M5 | done | `scripts run` has no timeout, no subdirectories, one policy for all (`#3013`) |
-| M10 | done | provider failure reaches the dashboard as prose; no capability table (`#3014`) |
-| M11 | done | no per-turn timeout (`#3015`) |
-| M23 | done | no export from the dashboard, no bulk delete, no tags/folders (`#3016`) |
-| M26 | done | no lineage dedup (decided: nothing to dedup, a compaction never forks), no demotion of automation sources, no bank-memory recall (`#3017`) |
-| M24 | done | a malformed state file has no recovery path (`#3019`) |
+| **M6** | done | a per-job `max_iterations` and session continuity for a cron job — `#3004`, 0.42.0 |
+| **M22** | done | a digest stored beside a tool result — `#3005`, 0.42.0 |
+| **M25** | done | channels as plugins — `#3066`, 0.42.3; `--repair` for a stopped endpoint — `#3006`, 0.42.0 |
+| M12 | done | aux tokens counted and a route per role (`[provider.roles]`) — `#3007`, 0.42.0; per-turn model selection — `#3000`, 0.42.3 |
+| M13 | done | a waiting-approval count on the dashboard and resume from the panel — `#3008`, 0.42.0 |
+| M17 | done | nothing outstanding — a session records its `workspace` (`#2994`, 0.42.0) |
+| M18 | done | `--dry-run` shows what is new, and the held-run check has a guarantee — `#3018`, 0.42.0 |
+| M19 | done | `/clear`, `/resume`, `/model` in the plain REPL, and argument completion — `#3009`, 0.42.0 |
+| M20 | done | `*` working anywhere in a deferred pattern, and a `tool_search` that walks parameter descriptions — `#3010`, 0.42.0 |
+| M9b | done | redaction reaching tool arguments and the prompt, not only results — `#3011`, 0.42.0 |
+| M4 | done | `requires` enforced, and a skill that ships a tool — `#3012`, 0.42.0 |
+| M5 | done | `scripts run` timeout, subdirectories, a policy per script (`[tools] script_allow`) — `#3013`, 0.42.0 |
+| M10 | done | a provider failure as structured data, and a capability table — `#3014`, 0.42.0 |
+| M11 | done | a per-turn timeout (`[agent] turn_timeout_secs`) — `#3015`, 0.42.0 |
+| M23 | done | export from the dashboard, bulk delete, tags and folders — `#3016`, 0.42.0 |
+| M26 | done | demotion of automation sources and adaptive hydration (`2e450e5d`, 0.42.0), a `memory add` fact recalled by the next turn, and lineage dedup decided as nothing to dedup — `#3017`, 0.42.3 |
+| M24 | done | a recovery path for a malformed state file — `#3019`, 0.42.0 |
 
 Deliberately omitted and **not** filed, because the design is right: `shell` has no tool bridge
 (M21); MCP resources/prompts/sampling/roots (M7); no JSON Schema validation (M15); `[tools] disabled`
