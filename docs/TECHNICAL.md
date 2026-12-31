@@ -81,6 +81,7 @@ never learns exists.
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `cassette` | One run's provider traffic, recorded and replayed: `--cassette` writes it under `<state>/cassettes/`, `--replay-cassette` reads it, and the first divergence — in the messages, the tools offered, the request settings (model, temperature, cap, whether the backend takes tools and which `tool_choice` it would send) or the turn count — fails the run with the effect named. A cassette written before the settings field existed replays on messages and tools alone (`#2334`). A recording also refuses a request patch (`#2191`): a cassette has no slot for one, so a patched turn would replay as an unpatched request and answer with a reply only the patch produced. |
+| `channel` | `#3066`: a chat lane as a plugin manifest, not a spawn in the gateway. A `[[channel]]` entry names a process that speaks the M6 plugin envelope (`event = "message"` on stdin, one JSON object on stdout); `lane_turn` asks that process, runs the turn in a session keyed by the lane's own name, and hands back the text. Telegram keeps its native adapter, so a second lane costs no change to `eclipse-gateway`. |
 | `mcp` | MCP: model tools from a server that speaks JSON-RPC, over a pipe or over Streamable HTTP. Three messages do the work — `initialize`, `tools/list`, `tools/call` — and the rest of the protocol (resources, prompts, sampling, roots) is deliberately absent. |
 | `mcp_oauth` | `#803`: OAuth for `[[mcp]]` HTTP entries — discovery, dynamic registration, the PKCE loopback flow `eclipse mcp auth <name>` runs, the `0600` token file it writes, and the refresh the request path performs on a `401`. |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
@@ -2845,6 +2846,21 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
 | env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the payload, only when it fits in 64 KiB — one env string cannot exceed 131072 bytes and a bigger one made `spawn` fail with `E2BIG`, `#371`; `ECLIPSE_ARGS_BYTES` states the size when it does not), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
+
+**A channel is the same envelope with a different question** (`#3066`). `[[channel]]` names a
+process the same way `[[tool]]` does, and `Plugins::ask_channel` runs it through that same
+`run_command` — same argv-not-a-shell, same scrubbed environment, same timeout clamp. What differs
+is the shape: stdin carries `{event: "message", channel, plugin, message: {chat, from, text,
+message_id, thread}}` and stdout carries one JSON object — `{ignore}` for a message that is not this
+lane's, `{reply}` when the channel answered it itself, `{}` when the turn should run. A non-zero
+exit, an unparseable answer or no answer at all reads as `ignore`: a lane that failed to answer must
+not fail a turn the person is waiting on.
+
+`channel::lane_turn` is the whole of what a lane needs from the gateway, and it lives in
+`eclipse-core` for that reason: the gateway's own machinery is Telegram-shaped (reactions, cards, a
+poll loop, `allowed_chats`) and reusing it would hand a second lane behaviour it never asked for.
+The three steps are the process's word, the turn in the lane's session (`bot_session(channel)` — one
+conversation per lane, keyed the way `[bots]` keys a bot's), and the text back.
 
 `Plugins::run_tool` (`#2307`) runs one `[[tool]]` command through that same `run_command` and
 `command_payload` outside a run, for `eclipse plugins test`: no model, no policy prompt, no
