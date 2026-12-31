@@ -7571,12 +7571,13 @@ impl Agent {
             }
             // A manual compaction (`/compress`) takes the budget out of the decision for the
             // rest of this process: the middle goes, whatever it would have cost.
-            // Rebuilt per turn only when a cap makes it mean something: an uncapped run reuses the
-            // same message, so the default costs nothing.
-            let system = match budget_note(turn, budget) {
-                Some(note) => Message::system(format!("{base_prompt}\n\n{note}")),
-                None => system.clone(),
-            };
+            // `#3245`: the system message is *not* rebuilt per turn. It used to be — the budget
+            // note was spliced into `messages[0]` on the last two turns, which is the one message
+            // a provider's KV prefix cache is anchored on: changing it invalidated the whole
+            // 200–350K-token cache twice, on the two turns a long run can least afford to re-prefill.
+            // The prompt stays byte-identical for the whole run; the note rides at the tail instead.
+            let system = system.clone();
+            let budget_warning = budget_note(turn, budget);
             // `#3067`: `/compress` state is per session now, so what a request is planned against is
             // read for *this* session_id — a `/compress` typed in another conversation is no claim
             // about this one, and it no longer survives a restart of anything but itself.
@@ -7794,7 +7795,13 @@ impl Agent {
                 patch.tool_choice = Some(choice.clone());
             }
             apply_patch(&mut messages, &patch);
-            // `#346`: the last thing done to the request before it goes out. Everything above
+            // `#3245`: the budget note rides at the tail of the request, not in the system
+            // prompt. Applied after the hook's patch so a hook cannot push it out of the tail,
+            // and never stored — the transcript has no row for a warning that describes the
+            // request and not the conversation.
+            if let Some(note) = &budget_warning {
+                append_ephemeral_note(&mut messages, note);
+            }
             // may have added a message (a preamble, a hook's history, a document), so the picture
             // check belongs here, where nothing can slip in behind it.
             if let Err(refusal) = self
@@ -7857,6 +7864,10 @@ impl Agent {
                 let mut rebuilt =
                     crate::context::assemble(&system, planned, windows, note.as_deref());
                 apply_patch(&mut rebuilt, &patch);
+                // `#3245`: the rebuilt request carries the same tail note the first pass had.
+                if let Some(note) = &budget_warning {
+                    append_ephemeral_note(&mut rebuilt, note);
+                }
                 // A picture the first pass described is answered from the run's cache, so the
                 // second pass costs nothing the first one did not already pay for.
                 self.sight(
@@ -9423,6 +9434,8 @@ impl Agent {
             session_id,
             Cap::Iterations(budget),
             budget + 1,
+            &specs,
+            spec_tokens,
             &mut history,
             &mut described,
             provider,
@@ -9484,6 +9497,8 @@ impl Agent {
             session_id,
             Cap::Time(limit),
             next,
+            &[],
+            0,
             &mut history,
             &mut described,
             provider,
@@ -9592,6 +9607,11 @@ impl Agent {
         // The turn number this summary is recorded under: one past the last turn that ran, so a
         // `turn_routes` row for the summary never collides with the turn it summarises.
         summary_turn: usize,
+        // `#3245`: the run's tool specs and what they cost. A backend that understands
+        // `tool_choice: "none"` keeps them on the wire, so the ~12.5K tokens of schemas the
+        // request has always carried stay in the prefix and the KV cache survives the summary.
+        specs: &[crate::tools::ToolSpec],
+        spec_tokens: usize,
         history: &mut Vec<Message>,
         described: &mut std::collections::HashMap<String, String>,
         provider: &dyn ChatProvider,
@@ -9607,6 +9627,15 @@ impl Agent {
         let mut nudge = nudge;
         nudge.seq = Some(seq as u64);
         history.push(nudge);
+        // `#3245`: the summary is tool-less by intent, and there are two ways to say that. Sending
+        // `&[]` strips the schemas off the front of the prompt, which is the ~12.5K tokens every
+        // earlier turn's cached prefix began with — so the summary threw the whole KV cache away a
+        // third time. A backend that understands `tool_choice: "none"` keeps the schemas and is
+        // told in the body to answer in prose; anything else gets the tool-less request it always
+        // got (`supports_tool_choice_none` is `false` for a test double, so nothing changes there).
+        let keep_tools = !specs.is_empty() && provider.supports_tool_choice_none();
+        let summary_specs: &[crate::tools::ToolSpec] = if keep_tools { specs } else { &[] };
+        let summary_spec_tokens = if keep_tools { spec_tokens } else { 0 };
         let mut last_failure: Option<String> = None;
         // `#3121`: labelled, because an overrun the second plan cannot fix is a failed summary
         // call and not a request to send anyway — the sight failure inside the refit below has to
@@ -9617,8 +9646,10 @@ impl Agent {
                 &system,
                 history,
                 self.context_budget(),
-                // No tool specs ride in this request, so none are charged for (`#2107`).
-                0,
+                // `#3245`: charged when the schemas really ride in the request — a backend that
+                // keeps them under `tool_choice: "none"` pays for them, and one that is handed
+                // `&[]` does not (`#2107`).
+                summary_spec_tokens,
                 self.protect_last_n,
                 self.tail_budget(),
             );
@@ -9670,10 +9701,11 @@ impl Agent {
             // `Cap::fallback` instead of delivering the summary it had asked for.
             //
             // Bounded to two refits, as `drive` is: a note that keeps growing cannot be made to
-            // fit by dropping more turns. No tool specs ride in a summary request (`#2107`), so
-            // the schema cost is 0 on both sides of the measurement.
+            // fit by dropping more turns. `#3245`: the schema cost is measured on the same side
+            // as it is charged — `summary_spec_tokens`, which is the run's spec cost when the
+            // schemas ride under `tool_choice: "none"` and 0 when they are left off.
             let mut refits = 0;
-            let mut sent = request_tokens(&messages, 0);
+            let mut sent = request_tokens(&messages, summary_spec_tokens);
             while refits < 2 {
                 let Some(tighter) = self.retrim_for_overflow(&system, history, windows, sent)
                 else {
@@ -9714,7 +9746,7 @@ impl Agent {
                 }
                 messages = rebuilt;
                 refits += 1;
-                sent = request_tokens(&messages, 0);
+                sent = request_tokens(&messages, summary_spec_tokens);
             }
             // `#2763`: the second ceiling — bytes. A long screenshot history fits the token rail
             // and still reaches an endpoint's body cap, so the send path's own order applies
@@ -9733,16 +9765,67 @@ impl Agent {
                 crate::context::PICTURE_FLOOR,
             );
             let hops_before = router.map(|r| r.hops().len()).unwrap_or(0);
-            // No tools: the cap is on tool-calling iterations, so the way out is to say what
+            // No tool call: the cap is on tool-calling iterations, so the way out is to say what
             // happened rather than to spend one more call (`#2431`).
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
-                reply = provider.chat(&messages, &[]) => reply,
+            //
+            // `#3245`: *no call* is said two ways. With a backend that honours `tool_choice:
+            // "none"`, the schemas stay on the wire and the body carries `"tool_choice": "none"`,
+            // so the request's prefix is the one every earlier turn already cached. Otherwise the
+            // list is left off, which is what this always did. A proxy that rejects `"none"` on
+            // its own gets the tool-less request on the second attempt, so a summary is never
+            // lost to the optimisation.
+            let mut tool_choice_refused = false;
+            let reply = loop {
+                let no_tools = !keep_tools || tool_choice_refused;
+                let sent_specs: &[crate::tools::ToolSpec] =
+                    if no_tools { &[] } else { summary_specs };
+                let patch = crate::hooks::RequestPatch {
+                    tool_choice: (!no_tools).then_some(crate::hooks::ToolChoice::None),
+                    ..Default::default()
+                };
+                let attempt = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    attempt = async {
+                        if no_tools {
+                            provider.chat(&messages, sent_specs).await
+                        } else {
+                            provider
+                                .chat_stream_patched(
+                                    &messages,
+                                    sent_specs,
+                                    &|_| {},
+                                    &patch,
+                                )
+                                .await
+                                .map(|(message, _usage)| message)
+                        }
+                    } => attempt,
+                };
+                match attempt {
+                    Ok(message) => break Ok(message),
+                    // A strict proxy/endpoint answers `tool_choice: "none"` with a 400 that names
+                    // the field. One retry without the schemas, and never a second: a summary that
+                    // cannot be delivered with either shape is a failed summary call.
+                    Err(e) if !no_tools && names_tool_choice(&e) => {
+                        tracing::info!(
+                            session = session_id,
+                            turn = summary_turn,
+                            "the endpoint refused `tool_choice: none`, so the summary is sent \
+                             tool-less after all"
+                        );
+                        tool_choice_refused = true;
+                    }
+                    Err(e) => break Err(e),
+                }
             };
             match reply {
                 Ok(message) => {
                     // Reasoning blocks are not the answer: a `think` span stripped, then trimmed.
+                    // `#3245`: a `tool_calls` list on this reply is read by nothing — the summary
+                    // takes `content` alone and the loop below never dispatches — so a backend
+                    // that ignores `tool_choice: "none"` still cannot get a tool run on the turn
+                    // the cap stopped.
                     let text =
                         crate::compact::strip_think(message.content.as_deref().unwrap_or(""))
                             .trim()
@@ -9887,6 +9970,43 @@ fn request_tokens(messages: &[Message], spec_tokens: usize) -> usize {
         .map(crate::context::estimate_message_tokens)
         .sum::<usize>()
         .saturating_add(spec_tokens)
+}
+
+/// `#3245`: whether a provider error is the endpoint refusing `tool_choice`, which is how a
+/// strict OpenAI-compatible proxy answers the summary call's `"tool_choice": "none"`.
+///
+/// Narrow on purpose: the error must *name the field*, the way `provider.rs`'s own refusal tests
+/// read it — a 400 about the context window or an unknown model mentions something else and must
+/// stay on the failure path it always took.
+fn names_tool_choice(e: &Error) -> bool {
+    let text = e.to_string().to_ascii_lowercase();
+    text.contains("tool_choice") || text.contains("tool choice")
+}
+
+/// `#3245`: attach a this-turn note at the *tail* of a request, without storing it.
+///
+/// The budget note used to be spliced into `messages[0]` — the system prompt — which is the one
+/// message a provider's KV prefix cache is anchored on, so the last two turns of a long run threw
+/// the whole 200–350K-token cache away twice. A note at the tail leaves the prefix alone.
+///
+/// It goes on the last `user` message when there is one (a steer, or the run's own prompt), because
+/// a second consecutive `user` turn is what strict alternating templates refuse; otherwise it is a
+/// `user` row of its own, the shape `steer` and [`Cap::nudge`] already send. Never a trailing
+/// `system` row: templates reject it or hoist it back to index 0, which would be the very thing
+/// this exists to avoid.
+fn append_ephemeral_note(messages: &mut Vec<Message>, note: &str) {
+    if let Some(last) = messages.last_mut() {
+        if last.role == crate::message::Role::User {
+            if let Some(text) = last.content.as_mut() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(note);
+                return;
+            }
+        }
+    }
+    messages.push(Message::user(note));
 }
 
 /// The provider failure in `e` when it is the endpoint refusing a request as longer than the model's
@@ -10289,6 +10409,10 @@ mod tests {
         /// the provider this before a turn carrying one, and refuses rather than send bytes into a
         /// void, so a test about pictures has to say what it is standing in for.
         sees: bool,
+        /// `#3245`: whether this double stands in for a backend that honours `tool_choice: "none"`
+        /// beside a non-empty tool list — the capability `cap_summary` asks before deciding to
+        /// keep the schemas on the wire. Off by default, like `sees`.
+        keeps_tools: bool,
     }
 
     impl Scripted {
@@ -10300,6 +10424,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 offered: Mutex::default(),
                 sees: false,
+                keeps_tools: false,
             })
         }
 
@@ -10313,6 +10438,21 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 offered: Mutex::default(),
                 sees: true,
+                keeps_tools: false,
+            })
+        }
+
+        /// `#3245`: the same script behind a provider that honours `tool_choice: "none"` beside a
+        /// tool list, so the summary call keeps the schemas and the cached prefix.
+        fn keeping_tools(mut replies: Vec<Message>) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                patches: Mutex::default(),
+                seen: Mutex::new(Vec::new()),
+                offered: Mutex::default(),
+                sees: false,
+                keeps_tools: true,
             })
         }
     }
@@ -10321,6 +10461,9 @@ mod tests {
     impl ChatProvider for Scripted {
         fn can_see(&self) -> bool {
             self.sees
+        }
+        fn supports_tool_choice_none(&self) -> bool {
+            self.keeps_tools
         }
         async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
             self.seen.lock().unwrap().push(messages.to_vec());
@@ -15034,6 +15177,192 @@ mod tests {
             a.retrim_for_overflow(&system, &history, windows, sent)
                 .is_some(),
             "a request over the rail by its own specs is planned again"
+        );
+    }
+
+    /// `#3245`: the summary call keeps the tool schemas when the backend honours `tool_choice:
+    /// "none"`, so the request's prefix is the one every earlier turn already cached.
+    ///
+    /// Sending `&[]` stripped ~12.5K tokens of schemas off the front of the prompt and threw the KV
+    /// cache away a third time in a row. This asserts the shape that avoids it: the same tool names
+    /// the run's own turns offered, a `ToolChoice::None` patch beside them, and `messages[0]`
+    /// byte-identical to the earlier turns'.
+    #[tokio::test]
+    async fn a_budget_summary_keeps_tool_specs_with_tool_choice_none_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::keeping_tools(vec![
+            tool_call("c1", "nope", "{}"),
+            tool_call("c2", "nope", "{}"),
+            Message::assistant("Stopped: nothing was written."),
+        ]);
+        let a = agent(Arc::clone(&p), dir.path(), 2);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a summary, not an error");
+        assert_eq!(run.reply, "Stopped: nothing was written.");
+
+        let offered = p.offered.lock().unwrap();
+        assert_eq!(offered.len(), 3, "two tool turns and the summary call");
+        let turn_specs = &offered[0];
+        assert!(
+            !turn_specs.is_empty(),
+            "the run's own turns offered tools, or this proves nothing"
+        );
+        assert_eq!(
+            &offered[2], turn_specs,
+            "the summary call offers the same schemas the run's turns did, not an empty list"
+        );
+
+        let patches = p.patches.lock().unwrap();
+        assert!(
+            patches
+                .last()
+                .is_some_and(|p| p.tool_choice == Some(crate::hooks::ToolChoice::None)),
+            "the summary call carries `tool_choice: none` beside the schemas: {:?}",
+            patches.last().map(|p| p.tool_choice.clone())
+        );
+
+        // And the prefix the cache is anchored on is the same message as before.
+        let seen = p.seen.lock().unwrap();
+        let first = seen[0]
+            .first()
+            .and_then(|m| m.content.clone())
+            .expect("the request opens with the system prompt");
+        for (n, request) in seen.iter().enumerate() {
+            assert_eq!(
+                request.first().and_then(|m| m.content.as_deref()),
+                Some(first.as_str()),
+                "request {n} changed messages[0]"
+            );
+        }
+    }
+
+    /// `#3245`: the fallback is the shape that was always sent. A provider that does not claim to
+    /// honour `tool_choice: "none"` gets an empty tool list, and no patch — a capability that is
+    /// `false` changed nothing.
+    #[tokio::test]
+    async fn a_budget_summary_falls_back_to_empty_tools_when_tool_choice_none_is_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "nope", "{}"),
+            tool_call("c2", "nope", "{}"),
+            Message::assistant("Stopped: nothing was written."),
+        ]);
+        assert!(
+            !p.supports_tool_choice_none(),
+            "the plain scripted double is the unsupported backend"
+        );
+        let a = agent(Arc::clone(&p), dir.path(), 2);
+        a.run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("a summary, not an error");
+
+        let offered = p.offered.lock().unwrap();
+        assert_eq!(offered.len(), 3, "two tool turns and the summary call");
+        assert!(
+            !offered[0].is_empty(),
+            "the run's own turns offered tools, or this proves nothing"
+        );
+        assert!(
+            offered[2].is_empty(),
+            "the summary call is tool-less when the backend cannot say `none`: {:?}",
+            offered[2]
+        );
+        let patches = p.patches.lock().unwrap();
+        assert!(
+            patches.iter().all(|p| p.tool_choice.is_none()),
+            "an unsupported backend must not be handed `tool_choice: none`: {:?}",
+            patches
+                .iter()
+                .map(|p| p.tool_choice.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// `#3245`: the budget warning is delivered without touching the system prompt.
+    ///
+    /// The note used to be spliced into `messages[0]` on the run's last two turns — the one
+    /// message a provider's KV prefix cache is anchored on — so the whole 200–350K-token cache was
+    /// thrown away twice at the end of a long run. The prompt is now byte-identical on every turn
+    /// of the run and the warning rides at the tail of the request, unpersisted: it describes the
+    /// request, not the conversation, so the transcript has no row for it.
+    #[tokio::test]
+    async fn a_budget_warning_leaves_the_system_prompt_prefix_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // A budget of three: turn 0 is the ordinary one, turn 1 has two requests left and turn 2
+        // has one — both the turns the note used to rewrite `messages[0]` on. Every reply calls a
+        // tool so the loop reaches all three, and the fourth reply answers the cap summary.
+        let p = Scripted::new(vec![
+            tool_call("c1", "nope", "{}"),
+            tool_call("c2", "nope", "{}"),
+            tool_call("c3", "nope", "{}"),
+            Message::assistant("Done: nothing was read."),
+        ]);
+        let a = agent(Arc::clone(&p), dir.path(), 3);
+        let run = a
+            .run(None, "do it", &DenyAll, &|_| {})
+            .await
+            .expect("the capped run answers with its summary");
+
+        let seen = p.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "three turns and the summary call");
+        let first = seen[0]
+            .first()
+            .and_then(|m| m.content.clone())
+            .expect("the request opens with the system prompt");
+        for (n, request) in seen.iter().enumerate() {
+            let system = request
+                .first()
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or_default();
+            assert_eq!(
+                system, first,
+                "request {n} rewrote messages[0], which is the prefix every earlier turn cached"
+            );
+            assert!(
+                !system.contains("model requests left") && !system.contains("last model request"),
+                "request {n} carries the budget note in the system prompt: {system}"
+            );
+        }
+
+        // And the warning still reaches the model — at the tail of the two turns that ask for it.
+        let two_left = budget_note(1, 3).expect("two requests left");
+        let one_left = budget_note(2, 3).expect("the last request");
+        assert!(
+            seen[1]
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|t| t.ends_with(&two_left)),
+            "turn 1 does not carry the two-requests note at its tail: {:?}",
+            seen[1].last().map(|m| m.content.clone())
+        );
+        assert!(
+            seen[2]
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|t| t.ends_with(&one_left)),
+            "turn 2 does not carry the last-request note at its tail: {:?}",
+            seen[2].last().map(|m| m.content.clone())
+        );
+        // The ordinary turn carries no note at all.
+        assert!(
+            !seen[0].iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|t| t.contains("model requests left"))),
+            "the first turn was warned about a budget it is nowhere near"
+        );
+
+        // The warning is not stored: the transcript has no row for a sentence about the request.
+        let history = a.store().load(&run.session_id).unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(
+                    |t| t.contains("model requests left") || t.contains("last model request")
+                )),
+            "the budget warning was persisted into the transcript"
         );
     }
 
@@ -24651,10 +24980,26 @@ memory = {memory:?}
             "the middle is the handoff"
         );
         assert_eq!(retry[1].role, Role::User, "the ask is still the head");
+        // `#3245`: the retry is the run's last turn, so the budget note rides at its tail now that
+        // the note no longer rewrites `messages[0]`. The newest step's result is the message the
+        // note follows.
         assert_eq!(
             retry.last().unwrap().role,
+            Role::User,
+            "the tail is the budget note, not the system prompt rewritten"
+        );
+        assert!(
+            retry
+                .last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|t| t.contains("last model request")),
+            "the last turn carries the budget note at its tail: {:?}",
+            retry.last().map(|m| m.content.clone())
+        );
+        assert_eq!(
+            retry[retry.len() - 2].role,
             Role::Tool,
-            "the retry ends on the newest step's result"
+            "the newest step's result is the message the note follows"
         );
         let calls: Vec<_> = retry
             .iter()
