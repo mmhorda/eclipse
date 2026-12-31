@@ -2246,6 +2246,11 @@ pub struct FlaresConfig {
     pub max_iterations: usize,
     /// The run's own budget. Not `count x max_iterations` in disguise: this is what stops one
     /// wandering flare before it eats the budget of the three beside it.
+    ///
+    /// Its default is `MAX_FLARES_PER_RUN x max_iterations`, because a job's whole reservation is
+    /// taken up front and only the unused part is refunded (`#755`): a ceiling below the largest
+    /// job list the tool advertises drops the tail as "the run's iteration budget was spent"
+    /// before it ever starts. Raise it to let a run be long; lower it to stop one being long.
     pub total_iterations: usize,
     /// Optional spend cap for the whole run, in tokens. Unset: no cap beyond iterations.
     pub total_tokens: Option<u64>,
@@ -2264,8 +2269,14 @@ impl Default for FlaresConfig {
         Self {
             count: 3,
             max_concurrent: 4,
-            max_iterations: 6,
-            total_iterations: 24,
+            max_iterations: crate::tools_delegate::DEFAULT_CHILD_ITERATIONS,
+            // The ceiling `flares` advertises is `MAX_FLARES_PER_RUN` jobs, and a job that names
+            // no budget gets the same six (`DEFAULT_CHILD_ITERATIONS`). At 24 a run could only
+            // ever start four of them: jobs 5..16 were dropped as "the run's iteration budget
+            // was spent" before they began, so the tool offered a shape the shipped config
+            // refused. Sized to the largest job list the schema accepts, no default surprises.
+            total_iterations: crate::flares::MAX_FLARES_PER_RUN
+                * crate::tools_delegate::DEFAULT_CHILD_ITERATIONS,
             total_tokens: None,
             routes: None,
         }
@@ -8946,7 +8957,13 @@ max_parallel = "two"
         assert_eq!(cfg.flares.count, 3, "the local default");
         assert_eq!(cfg.flares.concurrency(), 4);
         assert_eq!(cfg.flares.per_flare(), 6);
-        assert_eq!(cfg.flares.budget(), 24);
+        // The shipped budget has to hold the whole job list the tool advertises at the per-flare
+        // default: a job's reservation is taken up front, so a smaller ceiling drops the tail.
+        assert_eq!(
+            cfg.flares.budget(),
+            crate::flares::MAX_FLARES_PER_RUN * cfg.flares.per_flare(),
+            "the default budget fits every job `flares` will accept"
+        );
 
         let cfg = Config::from_toml_str(
             r#"

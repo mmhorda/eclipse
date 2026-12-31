@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The shipped flare budget now holds the job list the tool advertises
+
+`flares` takes a job's whole iteration reservation up front and refunds only the part it did not
+use (`#755`), so `[flares] total_iterations` is a ceiling on the whole run and not on one job.
+The default was `24` beside a per-flare default of `6`: four jobs spent it and jobs 5 and up were
+**dropped** — `the run's iteration budget was spent` — before they ever started. The tool schema
+accepts up to `MAX_FLARES_PER_RUN` (16) jobs and the description never names a budget, so the
+model was offered a shape the shipped config silently refused; `flares run -n 8` lost half its
+work on a stock install.
+
+The default is now `16 x 6 = 96`, computed from `MAX_FLARES_PER_RUN` and
+`DEFAULT_CHILD_ITERATIONS` rather than typed as a number, and `flares_default_to_three_on_one_local_slot`
+asserts the invariant instead of the old literal. A config that wants shorter runs sets a smaller
+`total_iterations` — that is a decision about how long one run may be, which is what the key is
+for. No key is added or renamed, so the config shape stays **41**.
+
 ## [0.42.9] — 2027-01-01
 
 A cancel control on every tool call, flare and delegate (`#3087`), and the dashboard's session
