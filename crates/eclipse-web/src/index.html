@@ -1143,6 +1143,11 @@
     animation:rail-ping 2.2s cubic-bezier(0,0,.25,1) infinite; }
   details.tool.refused .mark { background:var(--warn);
     box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
+  /* `#3082`: a call the gate deferred. Not the running ping — the turn that called it has already
+     returned, and the mark is a pause in the alert colour the waiting pill uses, because it is
+     asking for something rather than reporting work. */
+  details.tool.waiting .mark { background:var(--warn); border-radius:9px;
+    box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
   details.tool.failed .mark { background:var(--bad);
     box-shadow:0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
   details.tool .toolname { color:var(--fg); font-weight:500; flex:none; }
@@ -2596,7 +2601,7 @@
   // `#1689`: how bad each state is, for the one mark a collapsed row can show. A row that stands for
   // several calls shows the worst of them, because a summary that hides a call that did not work is
   // a summary that lies.
-  const STATE_RANK = { ok: 0, running: 1, refused: 2, failed: 3 };
+  const STATE_RANK = { ok: 0, running: 1, waiting: 2, refused: 3, failed: 4 };
 
   const firstRunBox = document.getElementById('firstrun');
   const configureBtn = document.getElementById('configurebtn');
@@ -2786,9 +2791,11 @@
   // server has already decided, and a page that guessed would be a rule no test in the repository
   // could check.
   // The mark says how the call went, with the same four glyphs the terminal uses: `⏺` while it is
-  // running, `✓` when it worked, `⊘` when someone declined it, `✗` when it broke. The state comes
+  // running, `✓` when it worked, `⊘` when someone declined it, `✗` when it broke. `#3082` adds a
+  // fifth: `⏸` when the gate deferred it and the turn is parked on an answer — not running, which
+  // is what left a spinner over a call nobody was running. The state comes
   // from the server (`calls::outcome`), never from the page reading the result text.
-  const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
+  const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗', waiting: '⏸' };
 
   function addCall(c) {
     // `#1626`: `hidden` builds the row and never puts it in the page. A detached node, not `null`:
@@ -2972,6 +2979,25 @@
       if ((STATE_RANK[s] === undefined ? 0 : STATE_RANK[s]) > STATE_RANK[worst]) worst = s;
     }
     callState(el, worst);
+  }
+
+  // `#3082`: a turn that parked on an approval has returned, so the call it was holding is not
+  // running any more. The spinner over that row is the page's own leftover — the live frame for a
+  // deferral carries no call outcome, so a row drawn `running` would spin for good — and the stored
+  // transcript settles it as `waiting` (`calls::Outcome::Waiting`), which is what the live one has
+  // to say too, or the row changes mark the moment it is re-read.
+  function settleWaitingCalls() {
+    // Through `recordOutcome`, not `callState`: the row's mark is the worst of the outcomes it
+    // holds, so the per-id map has to say `waiting` too or the next result would put the spinner
+    // straight back.
+    // `callRows` holds `{row, seq}`; `hiddenRows` (`#1688`) holds the element itself.
+    const rows = [];
+    for (const known of callRows.values()) rows.push(known && known.row);
+    for (const el of hiddenRows.values()) rows.push(el);
+    for (const row of rows) {
+      if (!row || !row.classList.contains('running')) continue;
+      for (const id of rowIds(row)) recordOutcome(row, id, 'waiting');
+    }
   }
 
   // The ids a row stands for, in the order it swallowed them (`#1206`).
@@ -5173,8 +5199,20 @@
   // the reader's scroll offset. A stale read (the pane was emptied or reloaded, or a run took it)
   // is dropped by the epoch, the same ownership rule the first page uses.
   async function loadOlder() {
-    if (loadingOlder || busy || !historyHasOlder || historyOldest === null
-        || sessionId === null || tailId !== sessionId) return;
+    // `#3081`: gate on **ownership**, not on idleness. A pane attached to a live run (`#1601`) may
+    // page — the run's frames own only the rows after its own message, so the history below is the
+    // store's to read. `busy` is the right test for a run this page started (`submit()` sets
+    // `tailId = null` and that run's frames own the whole window), and the wrong one for an attached
+    // one: `attachRun` sets `busy` and the attach path sets `tailId = null`, so the old guard read
+    // both as "not mine" and returned on its first line with no fetch, no status and no change on
+    // screen — while `paintOlderRow` went on drawing the row, because `historyHasOlder` stayed true.
+    // The paging machinery was built for exactly this case (`historyUntil`'s filter below, and the
+    // cursor comment in `loadSession`); only the entry guard was written as if it ran against an
+    // idle pane.
+    const attached = historyUntil !== null && tailId === null;   // reattached (`#1601`)
+    if (loadingOlder || !historyHasOlder || historyOldest === null || sessionId === null) return;
+    if (busy && !attached) return;
+    if (tailId !== null && tailId !== sessionId) return;
     const id = sessionId;
     const epoch = historyEpoch;
     const before = historyOldest;
@@ -5190,7 +5228,10 @@
     try { rows = await r.json(); }
     catch (e) { if (epoch === historyEpoch) { loadingOlder = false; paintOlderRow(); } return; }
     // The pane can have been emptied, reloaded or started a run while this read was in flight.
-    if (epoch !== historyEpoch || id !== sessionId || tailId !== id || busy) {
+    // `#3081`: the same ownership rule as the entry guard — a page that lands under an attached run
+    // is not dropped for `busy` alone, or the read just made would be thrown away on arrival.
+    const stillMine = historyUntil !== null && tailId === null;
+    if (epoch !== historyEpoch || id !== sessionId || tailId !== id || (busy && !stillMine)) {
       if (epoch === historyEpoch) loadingOlder = false;
       return;
     }
@@ -5239,7 +5280,18 @@
     let r;
     // `#2525`: the newest page, not the whole transcript — a huge session opened from the sidebar
     // no longer waits for every row (and every inline picture) before the end is shown.
-    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '?limit=' + SESSION_PAGE_ROWS); }
+    //
+    // `#3080`: an attach (`opts.untilSeq`) reads the page that **ends at the run's own message**
+    // instead. The newest page is at the other end of the transcript, so once a run has written a
+    // page of rows every row of it is `> untilSeq`, every one is skipped below, and the pane opens
+    // empty under a `↑ load earlier messages` row that promises history it never draws. `?before=`
+    // is the read that lands under the run: the rows up to and including `start_seq`, which is the
+    // one that carries the run's own user line.
+    const page = until === null
+      ? '/api/sessions/' + encodeURIComponent(id) + '?limit=' + SESSION_PAGE_ROWS
+      : '/api/sessions/' + encodeURIComponent(id) + '?before=' + (until + 1) +
+        '&limit=' + SESSION_PAGE_ROWS;
+    try { r = await fetch(page); }
     catch (e) { if (owner()) add('error', String(e)); return; }
     if (r.status === 401) return location.reload();
     if (!owner()) return;
@@ -8559,7 +8611,29 @@
         }
         steerQueue = [];
         break;
-      case 'error': endBlocks(); add('error', data.message); break;
+      // `#3082`: a turn parked on an approval is not a failure to print as one. The server sends
+      // the deferral beside the sentence (`deferred: {session, calls}`), because the sentence is
+      // `Waiting::hint()` — written for a terminal, and it tells a dashboard reader to run a CLI
+      // command for a state this surface has a button for. The page says what happened in its own
+      // words, names the press that answers it, and keeps the command as secondary text for the
+      // person who prefers a terminal.
+      case 'error':
+        endBlocks();
+        if (data.deferred) {
+          settleWaitingCalls();
+          const n = data.deferred.calls || 0;
+          const pill = n === 1 ? '1 waiting' : n + ' waiting';
+          add('notice', 'this turn stopped for an answer — press ' + pill +
+            ' above the composer to approve the call and carry the turn on. ' +
+            'In a terminal: ' + data.message);
+          // The count the pill reads comes from the list, and the list tick is seconds away: the
+          // sentence above names a control, so the control must exist now.
+          paintWaiting(n);
+          refreshSessions();
+          break;
+        }
+        add('error', data.message);
+        break;
       // `#1485`: the run is over when the server says so, not when this response closes. A retain
       // handed to its own task keeps the stream open for as long as the bank takes, and the
       // composer must not wait for a bank. Idempotent with the reset at the end of the stream.

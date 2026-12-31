@@ -29,6 +29,11 @@ pub enum Outcome {
     /// not a failure.
     Refused,
     Failed,
+    /// `#3082`: the call did not fail and did not run — the gate deferred it and the turn is
+    /// parked on it. It read as `running` before this, so a pane attached to a stopped turn drew
+    /// a spinner over a call that was waiting for a person, and the page offered Stop for a run
+    /// that had already returned.
+    Waiting,
 }
 
 impl Outcome {
@@ -39,6 +44,7 @@ impl Outcome {
             Outcome::Ok => "\u{2713}",
             Outcome::Refused => "\u{2298}",
             Outcome::Failed => "\u{2717}",
+            Outcome::Waiting => "\u{23f8}",
         }
     }
 
@@ -49,6 +55,7 @@ impl Outcome {
             Outcome::Ok => "ok",
             Outcome::Refused => "refused",
             Outcome::Failed => "failed",
+            Outcome::Waiting => "waiting",
         }
     }
 }
