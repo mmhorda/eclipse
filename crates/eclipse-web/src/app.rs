@@ -24342,6 +24342,69 @@ mod tests {
         );
     }
 
+    /// `#3093`: the tool-call card renders square because a legacy `.msg.tool` rule (two classes,
+    /// 0,2,0) outranked `details.tool` (0,1,1) and its `border-radius:0` + left rule won on every
+    /// card. Nothing renders `.msg.tool` without a `<details>` — `addCall()` is the only producer
+    /// and it always builds one — so the rule is gone rather than beaten with `!important`, and the
+    /// card's folded geometry is the phone's: 7px of vertical padding, a radius between Thinking's
+    /// 12px and the composer's 18px, and rounded inner blocks.
+    #[test]
+    fn a_tool_card_is_the_only_rule_that_shapes_it() {
+        // The legacy line, not its comment: a comment naming the rule is fine, the rule is not.
+        let css = INDEX_HTML
+            .split("<style>")
+            .nth(1)
+            .and_then(|rest| rest.split("</style>").next())
+            .expect("the page carries its stylesheet");
+        let mut bare = String::new();
+        let mut rest = css;
+        while let Some(before) = rest.split("/*").next() {
+            bare.push_str(before);
+            match rest[before.len()..].split_once("*/") {
+                Some((_, after)) => rest = after,
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        bare.push_str(rest);
+        // A `.msg.tool` selector of its own (not the shared margin list `.msg.tool, details.msg.tool`)
+        // is the legacy line: nothing draws a tool row without a `<details>`.
+        let standalone = bare.lines().find(|l| {
+            let sel = l.split('{').next().unwrap_or("").trim();
+            sel == ".msg.tool"
+        });
+        assert!(
+            standalone.is_none(),
+            "a rule of its own still shapes `.msg.tool`: {standalone:?}"
+        );
+        assert!(
+            !bare.contains("border-left:3px solid var(--line)"),
+            "no rule down a tool card's left edge"
+        );
+        for rule in [
+            // the card's own shape
+            "border-radius:14px;",
+            "details.tool > summary { display:flex; align-items:center; gap:10px; padding:7px 12px; }",
+            // the inner blocks join the rounded family
+            "details.tool pre.block { margin:2px 12px 4px 22px; padding:6px 9px; border-radius:6px;",
+            "border:1px solid var(--line); border-radius:6px; background:color-mix(in srgb, var(--panel) 70%, transparent);",
+            // collapsed rows sit tighter than they did
+            "padding:0; margin:0 0 6px;",
+            ".msg.tool, details.msg.tool { margin:0 0 6px; }",
+        ] {
+            assert!(bare.contains(rule), "the page keeps {rule}");
+        }
+        // The neighbours the issue puts out of scope are untouched.
+        for keep in [
+            "details.reasoning > summary { font-style:normal; padding:8px 13px; }",
+            "border-radius:12px;",
+        ] {
+            assert!(css.contains(keep), "the page still styles {keep}");
+        }
+    }
+
     /// The header's pills are read-outs: the live tick re-reads the gateway and the effort, so the
     /// dot, the version and the effort move without a reload — and a pick in this page is held
     /// against a reply that crossed it.
