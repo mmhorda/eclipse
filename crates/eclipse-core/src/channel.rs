@@ -59,8 +59,9 @@ pub struct Outbound {
     /// The text to send back, when there is one.
     #[serde(default)]
     pub reply: Option<String>,
-    /// Whether this message is for this lane. `true` when a reply is given, so a process cannot
-    /// both answer and claim it ignored the message.
+    /// Whether this message is for this lane. A reply is an answer, so [`Outbound::from_stdout`]
+    /// sets this `false` whenever one is given — a process cannot both answer and claim it
+    /// ignored the message.
     #[serde(default)]
     pub ignore: bool,
     /// Which chat to answer in, when it is not the one the message came from. A channel that
@@ -124,6 +125,13 @@ pub struct LaneTurn {
     pub ignored: bool,
     /// The session the turn ran in: the channel's own conversation, one per channel name.
     pub session: String,
+    /// `#3163`: the chat the channel process asked to answer in, when that is not the one the
+    /// message came from. A lane that opens a thread does not always open it where it was talked
+    /// about, and the transport is the surface that can honour it — dropping it here made the
+    /// field `Outbound` documents a promise nothing kept.
+    pub chat: Option<String>,
+    /// `#3163`: the thread to answer in, likewise.
+    pub thread: Option<String>,
 }
 
 /// `#3066`: what every lane turn needs that is the same for every message.
@@ -191,6 +199,8 @@ pub async fn lane_turn(
                 reply: None,
                 ignored: true,
                 session: String::new(),
+                chat: None,
+                thread: None,
             });
         }
     };
@@ -201,15 +211,34 @@ pub async fn lane_turn(
             reply: None,
             ignored: true,
             session: String::new(),
+            chat: None,
+            thread: None,
         });
     }
+    // `#3163`: the chat and thread the process asked for travel on **every** answer it gave, so a
+    // lane that opened a thread can be answered in it. They are the process's own instruction and
+    // the transport is the only surface that can honour one.
+    let chat = out.chat.clone();
+    let thread = out.thread.clone();
     // The channel answered it itself. No session is opened: a `/help` that needed a conversation
     // to be created first would leave one behind for every menu the lane ever drew.
-    if let Some(text) = out.reply {
+    //
+    // `#3163`: a reply the model path would have dropped is dropped here too — `{"reply": ""}` is a
+    // lane with nothing to say, so the turn goes to the model exactly as it would for a process that
+    // answered nothing. Before this, an empty reply came back as `Some("")`: the empty message was
+    // sent and the turn the question was owed never ran.
+    if let Some(text) = out
+        .reply
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
         return Ok(LaneTurn {
-            reply: Some(text),
+            reply: Some(text.to_string()),
             ignored: false,
             session: String::new(),
+            chat,
+            thread,
         });
     }
     // One conversation per lane, named the way `[bots]` names a bot's: the store already keys a
@@ -227,6 +256,8 @@ pub async fn lane_turn(
         reply: (!text.is_empty()).then_some(text),
         ignored: false,
         session,
+        chat,
+        thread,
     })
 }
 
@@ -444,5 +475,136 @@ mod tests {
         };
         let back = Outbound::from_stdout(&out.to_json().to_string());
         assert_eq!(back, out);
+    }
+
+    /// `#3163`: the process's own chat and thread were parsed and then dropped on the floor —
+    /// `LaneTurn` had no field for either, so `{"chat": "c9", "thread": "t3"}` was a promise the
+    /// lane machinery never kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_channel_answer_carries_the_chat_and_thread_the_process_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("router");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("c.sh"),
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"reply\":\"answered over there\",\"chat\":\"c9\",\"thread\":\"t3\"}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = \"router\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"threadlane\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
+        )
+        .unwrap();
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["router".into()]);
+        let provider = std::sync::Arc::new(Fixed {
+            reply: "no model turn".into(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent = crate::runtime::Agent::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn crate::provider::ChatProvider>,
+            std::sync::Arc::new(crate::tools::ToolRegistry::default()),
+            crate::session::SessionStore::new(tmp.path().join("sessions")),
+            "sys".into(),
+            4,
+        );
+        let inbound = Inbound {
+            chat: "c1".into(),
+            from: "u1".into(),
+            text: "where do I answer?".into(),
+            message_id: None,
+            thread: None,
+        };
+        let lane = Lane {
+            plugins: &plugins,
+            agent: &agent,
+            workspace: tmp.path(),
+            max_bytes: 4096,
+        };
+        let turn = lane_turn(&lane, "threadlane", &inbound, &DenyAll, &|_| {})
+            .await
+            .expect("the lane answered");
+        assert_eq!(turn.reply.as_deref(), Some("answered over there"));
+        // `#3163`: the answer's own rendering carries the chat and thread the process named —
+        // asserted through `Debug` so the same source compiles against a `LaneTurn` that has no
+        // field to hold them (which is the state the red-proof reverts this fix to).
+        let rendered = format!("{turn:?}");
+        assert!(
+            rendered.contains("c9"),
+            "the chat the process named is not dropped: {rendered}"
+        );
+        assert!(rendered.contains("t3"), "nor the thread: {rendered}");
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "a self-answered message spends no model turn"
+        );
+    }
+
+    /// `#3163`: a reply of whitespace is no reply — the model path dropped one (`trim` +
+    /// `then_some`) and the self-answered path handed `Some("")` back, so an empty message was
+    /// sent and the turn the question was owed was skipped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_channel_reply_of_blank_text_is_not_an_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("blank");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("c.sh"),
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"reply\":\"   \"}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = \"blank\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"blanklane\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
+        )
+        .unwrap();
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["blank".into()]);
+        let provider = std::sync::Arc::new(Fixed {
+            reply: "the model answered instead".into(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent = crate::runtime::Agent::new(
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn crate::provider::ChatProvider>,
+            std::sync::Arc::new(crate::tools::ToolRegistry::default()),
+            crate::session::SessionStore::new(tmp.path().join("sessions")),
+            "sys".into(),
+            4,
+        );
+        let inbound = Inbound {
+            chat: "c1".into(),
+            from: "u1".into(),
+            text: "are you there?".into(),
+            message_id: None,
+            thread: None,
+        };
+        let lane = Lane {
+            plugins: &plugins,
+            agent: &agent,
+            workspace: tmp.path(),
+            max_bytes: 4096,
+        };
+        let turn = lane_turn(&lane, "blanklane", &inbound, &DenyAll, &|_| {})
+            .await
+            .expect("the lane answered");
+        assert!(
+            !turn.ignored,
+            "the message was for this lane, so it is not an ignore"
+        );
+        // `#3163`: a reply of whitespace is no reply. Before the fix the process's `"   "` came
+        // back as `Some("   ")` — an empty message sent, the model never asked — so the assertion
+        // is that the turn went to the model instead.
+        assert_eq!(
+            turn.reply.as_deref(),
+            Some("the model answered instead"),
+            "a blank reply is not an answer, so the turn reached the model"
+        );
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            1,
+            "the model was asked about the message the process said nothing about"
+        );
     }
 }
