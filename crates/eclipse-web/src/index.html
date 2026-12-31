@@ -6505,6 +6505,9 @@
     modelLabel.title = MODEL_TITLE;
     modelLabel.textContent = modelText(model || route, route);
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
+    // `#3092`: a pick with no session open is the lane's, so the blank pane paints it from then on
+    // (`paintModel`'s blank answer) — the same fact the gateway now holds for the next turn.
+    if (!sessionId) blankTarget = { route: route || 'default', model: model || '' };
     if (row) {
       row.dataset.targetJson = JSON.stringify({ route: route || 'default', model: model || '' });
       // `#2669`: the same pick takes the hop mark off, as the doc above promises. `paintModel`
@@ -6531,6 +6534,14 @@
   }
 
   const MODEL_TITLE = 'the model the next turn uses — click to switch';
+  // `#3092`: what the server wrote into the button when it served the page — the blank pane's own
+  // answer (the lane's pick, else the chain head). Captured before any session repaints the pill,
+  // so a pane with nothing open has something true to fall back to rather than the string the
+  // session just left on screen.
+  const MODEL_SERVED = modelLabel.textContent;
+  // A pick made while nothing is open belongs to the lane, not to a session: it is the blank
+  // pane's target from then on, and it outlives the pane that made it.
+  let blankTarget = null;
 
   function paintModel() {
     const row = sessionId ? master.find(li => li.dataset.id === sessionId) : null;
@@ -6562,12 +6573,26 @@
       }
       return;
     }
-    if (routeData && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
-      const first = routeData.routes.find(r => r.chain_position === 1) || routeData.routes[0];
+    // `#3092`: nothing above could describe this pane — either it holds no session at all (the
+    // blank pane `+ New session`, `/clear` and a deleted session leave behind) or the session's
+    // row carries no target yet. Leaving the last string on the button is what made the pill name
+    // a model the next turn would not use; so the blank answer is stated instead: the lane pick a
+    // blank-pane click made, else the chain head the routes list names, else the label the server
+    // itself rendered. `modelText` on nothing spells `(not configured)` rather than a lie.
+    const blank = !sessionId;
+    if (blank && blankTarget) {
+      modelLabel.textContent = modelText(blankTarget.model || blankTarget.route, blankTarget.route);
+      return;
+    }
+    const routes = routeData && Array.isArray(routeData.routes) ? routeData.routes : null;
+    if (routes && routes.length > 0) {
+      const first = routes.find(r => r.chain_position === 1) || routes[0];
       if (first && first.model) {
         modelLabel.textContent = modelText(first.model, first.is_default ? null : first.name);
+        return;
       }
     }
+    modelLabel.textContent = MODEL_SERVED || modelText(null, null);
   }
 
   async function refreshRoutesQuiet() {
