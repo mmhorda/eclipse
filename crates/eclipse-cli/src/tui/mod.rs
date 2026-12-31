@@ -1420,6 +1420,43 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         }
                         redraw = true;
                     }
+                    // `#3087`: stop one running call and let the turn carry on. The oldest
+                    // still-running row is the one a person is looking at — the block order is
+                    // emission order — and pressing again cancels the next one. The note names the
+                    // call, because "the running call" is ambiguous with a batch in flight.
+                    Action::CancelCall => {
+                        if let Some(flight) = &running {
+                            let target = app.blocks.iter().find_map(|b| match b {
+                                Block::Tool {
+                                    call_id,
+                                    name,
+                                    state: app::ToolState::Running,
+                                    ..
+                                } if !call_id.is_empty() => Some((call_id.clone(), name.clone())),
+                                _ => None,
+                            });
+                            match target {
+                                Some((call_id, name)) if flight.calls.cancel(&call_id) => {
+                                    app.note(
+                                        NoteKind::Warn,
+                                        format!(
+                                            "cancelling `{name}` — the rest of the turn carries on"
+                                        ),
+                                    );
+                                }
+                                Some((_, name)) => app.note(
+                                    NoteKind::Info,
+                                    format!(
+                                        "`{name}` has already settled, so there was nothing to stop"
+                                    ),
+                                ),
+                                None => {
+                                    app.note(NoteKind::Info, "no tool call is running to cancel")
+                                }
+                            }
+                        }
+                        redraw = true;
+                    }
                     Action::Resume(id) => {
                         let agent = Arc::clone(&l.agent);
                         // `#1611`: the store is what lets a resumed transcript draw a write's
@@ -3286,6 +3323,17 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 Action::None
             }
         }
+        // `#3087`: one running call, not the turn. `Ctrl-X` rather than a plain `x`: while the
+        // composer is the live overlay a bare `x` is a character the person is typing, and it is
+        // asserted to be `Action::None` there. With nothing running it does nothing at all — the
+        // key is not a second kill-the-line.
+        KeyCode::Char('x') if ctrl => {
+            if app.busy() {
+                Action::CancelCall
+            } else {
+                Action::None
+            }
+        }
         KeyCode::Char('d') if ctrl => {
             if app.input.is_empty() {
                 Action::Quit
@@ -3673,6 +3721,9 @@ enum Sent {
 struct Running {
     cancel: Cancel,
     steer: Steer,
+    /// `#3087`: the per-call cancel registry this run's calls are registered in — the same one the
+    /// run was handed (`RunOptions::calls`). `Ctrl-X` cancels one running row through it.
+    calls: eclipse_core::cancel::CallCancels,
 }
 
 /// `/model`'s in-progress line (`#2915`), armed so the answer can settle it in place rather than
@@ -3830,9 +3881,13 @@ fn submit_as(
     // `#646`: the queue this run reads at its boundaries. Kept beside the cancel so Enter can
     // reach it while the run is working, and so `/stop` can drop it.
     let steer = Steer::new();
+    // `#3087`: made here, handed to both the run and the `Running` row, so `Ctrl-X` reaches the
+    // flag the dispatch is racing.
+    let calls = eclipse_core::cancel::CallCancels::new();
     *running = Some(Running {
         cancel: cancel.clone(),
         steer: steer.clone(),
+        calls: calls.clone(),
     });
 
     let agent = Arc::clone(&l.agent);
@@ -3875,6 +3930,8 @@ fn submit_as(
             // `#646`: Enter while this turn is working fills this, and the loop reads it at its
             // next boundary — the same one the hooks fire on.
             steer,
+            // `#3087`: and the registry `Ctrl-X` reaches for one call.
+            calls,
             ..RunOptions::default()
         };
         let result = agent
@@ -4775,6 +4832,53 @@ mod tests {
         assert_eq!(act(&mut a, ctrl_d), Action::Quit);
     }
 
+    /// `#3087`: `Ctrl-X` stops one running call and is **not** the run's cancel; a plain `x` is
+    /// still a character the person is typing, which is why the per-call key took the modifier.
+    #[test]
+    fn ctrl_x_cancels_one_call_and_a_plain_x_still_types() {
+        let mut a = app();
+        // A run in flight, with one call row still running.
+        a.running = true;
+        a.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: r#"{"command":"sleep 30"}"#.into(),
+            state: app::ToolState::Running,
+            output: String::new(),
+            diff: Vec::new(),
+        });
+        assert_eq!(
+            act(&mut a, ctrl('x')),
+            Action::CancelCall,
+            "the per-call key is its own action"
+        );
+        assert_ne!(
+            act(&mut a, ctrl('x')),
+            Action::CancelRun,
+            "and it is not the whole turn's stop"
+        );
+
+        // A plain `x` is a letter, not a control.
+        let mut b = app();
+        b.running = true;
+        assert_eq!(
+            act(&mut b, key(KeyCode::Char('x'))),
+            Action::None,
+            "a bare x is type-ahead in the live composer"
+        );
+        assert_eq!(b.input, "x", "and it lands in the line");
+        assert_eq!(
+            act(&mut b, ctrl('c')),
+            Action::CancelRun,
+            "esc and ctrl-c still stop the run"
+        );
+
+        // With nothing running the key is inert: not a second kill-the-line.
+        let mut c = app();
+        assert_eq!(act(&mut c, ctrl('x')), Action::None);
+        assert!(c.input.is_empty(), "it does not touch the line");
+    }
+
     #[test]
     fn an_approval_owns_the_keyboard() {
         let mut a = app();
@@ -4803,6 +4907,7 @@ mod tests {
             Action::Resume(_) => "resume",
             Action::Submit { .. } => "submit",
             Action::CancelRun => "cancel-run",
+            Action::CancelCall => "cancel-call",
             Action::Quit => "quit",
             Action::Command(_) => "command",
             Action::PickModel(..) => "pick-model",
@@ -8856,6 +8961,7 @@ mod wheel_and_paste_tests {
         let flight = Running {
             cancel: Cancel::new(),
             steer: Steer::new(),
+            calls: eclipse_core::cancel::CallCancels::new(),
         };
         steer(&mut a, &flight, "check the tests first".into());
         assert_eq!(
@@ -8895,6 +9001,7 @@ mod wheel_and_paste_tests {
         let flight = Running {
             cancel: Cancel::new(),
             steer: Steer::new(),
+            calls: eclipse_core::cancel::CallCancels::new(),
         };
         for i in 0..eclipse_core::steer::STEER_CAP {
             assert!(matches!(
@@ -8930,6 +9037,7 @@ mod wheel_and_paste_tests {
         let mut handle: Option<Running> = Some(Running {
             cancel: Cancel::new(),
             steer: Steer::new(),
+            calls: eclipse_core::cancel::CallCancels::new(),
         });
         let next = Cancel::new();
         let keep = next.clone();
@@ -8937,6 +9045,7 @@ mod wheel_and_paste_tests {
             *slot = Some(Running {
                 cancel: next,
                 steer: Steer::new(),
+                calls: eclipse_core::cancel::CallCancels::new(),
             })
         });
         let armed = handle.expect("the continuation's handle survives the turn that ended");

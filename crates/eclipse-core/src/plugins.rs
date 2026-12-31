@@ -4182,6 +4182,7 @@ print(f"one-shot worker saw: {prompt}")
             is_error: false,
             malformed: false,
             deferred: false,
+            cancelled: false,
         };
 
         let untrusted = Hooks::new(
@@ -4321,6 +4322,7 @@ print(f"one-shot worker saw: {prompt}")
                     is_error: false,
                     malformed: false,
                     deferred: false,
+                    cancelled: false,
                 },
                 None,
             )
@@ -4347,6 +4349,7 @@ print(f"one-shot worker saw: {prompt}")
                     is_error: true,
                     malformed: false,
                     deferred: false,
+                    cancelled: false,
                 },
                 None,
             )
@@ -4426,6 +4429,7 @@ print(f"one-shot worker saw: {prompt}")
                     is_error: false,
                     malformed: false,
                     deferred: false,
+                    cancelled: false,
                 },
                 None,
             )
@@ -4468,6 +4472,7 @@ print(f"one-shot worker saw: {prompt}")
                     is_error: false,
                     malformed: false,
                     deferred: false,
+                    cancelled: false,
                 },
                 None,
             )
@@ -4542,6 +4547,7 @@ print(f"one-shot worker saw: {prompt}")
             is_error: false,
             malformed: false,
             deferred: false,
+            cancelled: false,
         };
         let named = hooks
             .after("read_file", &json!({}), outcome(), Some("c7"))

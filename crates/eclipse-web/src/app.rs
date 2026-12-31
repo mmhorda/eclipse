@@ -395,6 +395,11 @@ struct LiveRun {
     session: String,
     cancel: Cancel,
     steer: eclipse_core::steer::Steer,
+    /// `#3087`: the per-call cancel registry this run's calls are registered in — the same one the
+    /// run itself was handed (`RunOptions::calls`). A row here and a registry built inside the run
+    /// would be two maps, and `POST /api/runs/:id/calls/<call>/cancel` would flip a flag no call is
+    /// racing (`#2374`'s lesson, for `steer`).
+    calls: eclipse_core::cancel::CallCancels,
 }
 
 /// `#775`: a `/loop` or `/goal` tick runs a real turn with no browser attached, so nothing
@@ -420,8 +425,11 @@ impl TickedRun {
         state: &Shared,
         session: &str,
         steer: eclipse_core::steer::Steer,
-    ) -> (Self, Cancel) {
+    ) -> (Self, Cancel, eclipse_core::cancel::CallCancels) {
         let cancel = Cancel::new();
+        // `#3087`: the per-call registry comes from here, so the run and this row are handed the
+        // same one — a registry built inside the run is a map no `×` on a card can reach.
+        let calls = eclipse_core::cancel::CallCancels::new();
         // One id per tick, from the same counter the chat routes take theirs from: two ticks of
         // one session overlap only when they are on different sessions, but the row is keyed by id
         // and a repeated key would replace a live handle.
@@ -437,6 +445,7 @@ impl TickedRun {
                     session: session.to_string(),
                     cancel: cancel.clone(),
                     steer,
+                    calls: calls.clone(),
                 },
             );
         (
@@ -445,6 +454,7 @@ impl TickedRun {
                 token,
             },
             cancel,
+            calls,
         )
     }
 }
@@ -522,9 +532,9 @@ impl ForeignRun {
         state: &Shared,
         session: &str,
         steer: eclipse_core::steer::Steer,
-    ) -> (Self, Cancel) {
-        let (inner, cancel) = TickedRun::register(state, session, steer);
-        (Self(inner), cancel)
+    ) -> (Self, Cancel, eclipse_core::cancel::CallCancels) {
+        let (inner, cancel, calls) = TickedRun::register(state, session, steer);
+        (Self(inner), cancel, calls)
     }
 }
 
@@ -1555,6 +1565,8 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/questions/:id", post(answer_question))
         .route("/api/secrets/:id", post(answer_secret))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        // `#3087`: stop one call inside a run that carries on — the `×` on a tool card.
+        .route("/api/runs/:id/calls/:call_id/cancel", post(cancel_call))
         .route("/api/runs/:id/steer", post(steer_run))
         // `#1633`: take one queued message back. A separate route rather than a word on the one
         // above, because the two requests mean different things — one adds words the run will read,
@@ -4991,6 +5003,11 @@ async fn get_session(
         // A session written before that table existed answers with an empty map, which reads as
         // "no verdict on record" and falls back to the text.
         let marks = store.tool_outcomes(&id).map_err(Some)?;
+        // `#3087`: and which of them were stopped at a person's request. `is_error` is a bool and
+        // holds neither reading for a cancelled call, so the reload asks the column the cancel path
+        // writes; a session recorded before the column existed answers empty and the sentence is
+        // the fallback.
+        let cancelled = store.cancelled_calls(&id).map_err(Some)?;
         // `#2709`: and what each call changed — the rows the call drew when it happened. A session
         // recorded before this table existed answers empty here and the reader falls back to
         // deriving them, the way it did for every row.
@@ -4999,7 +5016,7 @@ async fn get_session(
         // result row, so without this it falls through to `running` below and the pane draws a
         // spinner over a call nobody is running.
         let waiting = eclipse_core::approvals::waiting(&store, &id).unwrap_or_default();
-        Ok((msgs, marks, changes, has_older, waiting))
+        Ok((msgs, marks, cancelled, changes, has_older, waiting))
     })
     .await
     else {
@@ -5010,7 +5027,7 @@ async fn get_session(
         .into_response();
     };
     match loaded {
-        Ok((msgs, marks, stored_changes, has_older, waiting)) => {
+        Ok((msgs, marks, cancelled, stored_changes, has_older, waiting)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -5020,15 +5037,20 @@ async fn get_session(
             // the call it answers; the verdict is read off that text (`calls::outcome`) because the
             // message has no `is_error` field and must not grow one. A call with no result yet is
             // still running, which is also what a session that died mid-call should say.
-            let mut results: std::collections::HashMap<&str, (&str, Option<bool>)> =
+            let mut results: std::collections::HashMap<&str, (&str, Option<bool>, Option<bool>)> =
                 std::collections::HashMap::new();
             for m in &msgs {
                 if let (Some(id), Some(text)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
                     // The recorded verdict when there is one; `None` on a session recorded before
                     // it was kept, which is what makes the text inference the fallback rather
-                    // than the rule.
+                    // than the rule. `#3087`: and the cancelled column beside it — always a real
+                    // answer from the store, so a cancelled call never reads as a success.
                     let mark = marks.get(id).copied();
-                    results.entry(id).or_insert((text, mark));
+                    // `#3087`: the column when it says yes, and `None` when it says no — that is
+                    // the fallback for a row written before the column existed, where the sentence
+                    // the cancel path writes is the only record left.
+                    let stopped = cancelled.contains(id).then_some(true);
+                    results.entry(id).or_insert((text, mark, stopped));
                 }
             }
             let shown: Vec<serde_json::Value> = msgs
@@ -5074,7 +5096,7 @@ async fn get_session(
                         .map(|c| {
                             let state = results
                                 .get(c.id.as_str())
-                                .map(|(text, mark)| calls::outcome(text, *mark))
+                                .map(|(text, mark, stopped)| calls::outcome(text, *mark, *stopped))
                                 // `#3082`: a call with no result that the gate is holding for an
                                 // answer is waiting, not running — the turn that called it has
                                 // already returned.
@@ -5132,7 +5154,7 @@ async fn get_session(
                             // `#656`: the parsed rows travel beside the stored output, so a
                             // reloaded edit draws the same rows as the live run and neither
                             // surface re-reads the text.
-                            if let Some((text, _)) = results.get(c.id.as_str()) {
+                            if let Some((text, ..)) = results.get(c.id.as_str()) {
                                 // `#1179`: the count the lane prints under the call
                                 // (`exit 0 · 14 lines`), so a reloaded card and a live one agree
                                 // about what the tool did and not only about how it ended.
@@ -9604,6 +9626,60 @@ impl Decision {
     }
 }
 
+/// `POST /api/runs/:id/calls/:call_id/cancel` — stop **one** call in a run that carries on
+/// (`#3087`).
+///
+/// The `×` on a tool card posts here. A call's own flag is what the loop races its dispatch on, so
+/// everything the run's `Cancel` does for the run, this does for one row: `shell` kills its child on
+/// drop, a delegate's child stops, and the rest of the batch keeps running.
+///
+/// Answers `{"cancelled": true}` for a live call. `404` for an unknown run or an unknown or already
+/// settled call — a settled call's registration went with its dispatch, so this falls out of the
+/// one lookup rather than needing a second rule. Nothing here touches the steer queue: only
+/// `cancel_run` drops it (`#646`), and a run that is still going has a use for its words.
+async fn cancel_call(
+    State(st): State<Shared>,
+    Path((id, call_id)): Path<(String, String)>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
+    }
+    // A call id is the model's own string, so it is length-bounded only — requiring hex would
+    // refuse the ids every provider actually sends (`call_abc123`, `toolu_…`).
+    if call_id.is_empty() || call_id.len() > 200 {
+        return error(StatusCode::BAD_REQUEST, "invalid call id").into_response();
+    }
+    let (calls, session) = {
+        let guard = st.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&id) {
+            Some(run) => (run.calls.clone(), run.session.clone()),
+            None => (eclipse_core::cancel::CallCancels::new(), String::new()),
+        }
+    };
+    if calls.cancel(&call_id) {
+        return Json(json!({ "cancelled": true })).into_response();
+    }
+    // `#3087` §8: a `×` on a call **parked at the approval gate** has no in-flight dispatch to
+    // drop — the loop is not awaiting it, the store is holding its row. Clearing that row is the
+    // whole of the cancel, and without it the next resume asks a person to approve a call they
+    // already killed.
+    if !session.is_empty() {
+        let store = st.store.clone();
+        let parked = call_id.clone();
+        let cleared = blocking(move || store.clear_call(&session, &parked).unwrap_or(0))
+            .await
+            .unwrap_or(0);
+        if cleared > 0 {
+            return Json(json!({ "cancelled": true, "parked": cleared })).into_response();
+        }
+    }
+    error(
+        StatusCode::NOT_FOUND,
+        "no such call in that run (it has already settled, or this run never made it)",
+    )
+    .into_response()
+}
+
 /// `POST /api/runs/:id/cancel` stops a chat run. The id is the `run_id` from the `session`
 /// SSE event. Answers `{"cancelled": true}`; an unknown or already-finished run is 404.
 async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -10353,6 +10429,9 @@ async fn chat(
     let steer = eclipse_core::steer::Steer::new();
     // `#2200`: a guard, not an insert — a turn refused here, or a request dropped at any await
     // below, takes the row with it. The run's own task takes it over at the spawn.
+    // `#3087`: the per-call registry, made here so the run and the row above are handed the same
+    // one — a `×` on a card reaches the flag the dispatch is racing only if they are one map.
+    let calls = eclipse_core::cancel::CallCancels::new();
     let pending = PendingRun::arm(
         &st,
         &run_id,
@@ -10360,6 +10439,7 @@ async fn chat(
             session: session_id.clone(),
             cancel: cancel.clone(),
             steer: steer.clone(),
+            calls: calls.clone(),
         },
     );
     let run_token = run_id.clone();
@@ -10436,6 +10516,9 @@ async fn chat(
         images: pictures,
         // The queue `POST /api/runs/:id/steer` fills while this turn is streaming (`#646`).
         steer,
+        // `#3087`: the registry the `LiveRun` row holds, so `POST /api/runs/:id/calls/<call>/cancel`
+        // flips the flag this run's dispatch is racing.
+        calls,
         // `#1344`: the answer ends the page's turn; the memory write the run has already sent is
         // its own. A page that closes once the answer is painted is not a person cancelling a
         // write, and this stream is the one place where the two used to be the same signal — the
@@ -10699,7 +10782,10 @@ impl RenderCtx {
                     // The verdict is the server's, so a live row and the same row replayed from
                     // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
                     // call that worked. The output travels for the row's toggle, not for the page.
-                    "state": calls::outcome(&output, Some(is_error)).as_str(),
+                    // `#3087`: `None` for the third input, so a cancelled call reads as cancelled
+                    // off the sentence the loop wrote — the same rule the reload uses, and the one
+                    // function decides both (`calls::outcome`).
+                    "state": calls::outcome(&output, Some(is_error), None).as_str(),
                     // `#1179`: what the tool did, counted — the same string the lane prints
                     // under the call, so the two surfaces cannot describe one result twice.
                     "verdict": eclipse_core::present::verdict(&name, &output, is_error),
@@ -11176,10 +11262,13 @@ async fn resume_session(
     }
     // The resumed turn is a real run: registered so `/stop`, the cancel route and the session's
     // live-run lookup all reach it, exactly as a chat run is (`#775`'s guard, same reason).
-    let (guard, cancel) = TickedRun::register(&st, &id, eclipse_core::steer::Steer::new());
+    let (guard, cancel, calls) = TickedRun::register(&st, &id, eclipse_core::steer::Steer::new());
     let run_id = guard.token.to_string();
     let opts = eclipse_core::runtime::RunOptions {
         resume: true,
+        // `#3087`: a replayed call has its own flag too, or a reload after a per-call cancel paints
+        // a different row than the live one did.
+        calls,
         ..Default::default()
     };
     // A resumed call that meets a *new* gate is answered through the same panel machinery the live
@@ -11486,6 +11575,160 @@ mod tests {
             .header(CSRF_HEADER, TEST_CSRF)
             .body(Body::empty())
             .unwrap()
+    }
+
+    fn cancel_call_req(run_id: &str, call_id: &str) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/runs/{run_id}/calls/{call_id}/cancel"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// `#3087` §9.7: the page's `GLYPH` and `STATE_RANK` carry every state the server can send,
+    /// and the TUI draws the same glyph for the same key. Two tables answering one question is how
+    /// the surfaces drifted apart before, so this is the test that keeps them together.
+    #[test]
+    fn the_cancelled_state_is_in_both_page_tables_and_both_agree_on_the_glyph() {
+        use crate::calls::Outcome as O;
+        let cancelled = O::Cancelled;
+        assert_eq!(cancelled.as_str(), "cancelled");
+        assert_eq!(cancelled.glyph(), "\u{25a0}");
+        assert!(
+            INDEX_HTML.contains(&format!("cancelled: '{}'", cancelled.glyph())),
+            "the page's GLYPH table has the cancelled key and the same glyph"
+        );
+        assert!(
+            INDEX_HTML.contains("cancelled: 3"),
+            "and STATE_RANK gives it a distinct rank, or a collapsed row folds it away"
+        );
+        // Every state the server can send is in both page tables — not just the new one.
+        for outcome in [
+            O::Running,
+            O::Ok,
+            O::Refused,
+            O::Failed,
+            O::Waiting,
+            O::Cancelled,
+        ] {
+            let key = outcome.as_str();
+            assert!(
+                INDEX_HTML.contains(&format!("{key}: '{}'", outcome.glyph())),
+                "GLYPH is missing `{key}`"
+            );
+            assert!(
+                INDEX_HTML.contains(&format!("{key}: ")),
+                "STATE_RANK is missing `{key}`"
+            );
+        }
+    }
+
+    /// `#3087`: `POST /api/runs/:id/calls/:call_id/cancel` answers 200 with `cancelled: true` for a
+    /// call that is in flight, 404 for a call id that was never registered (which is what a call
+    /// that has already settled looks like — its registration went with its dispatch), and 404 for
+    /// a run that is not live. And the reload agrees: `GET /api/sessions/:id` reports the call
+    /// `cancelled`, not `failed`.
+    #[tokio::test]
+    async fn cancelling_one_call_answers_about_that_call_and_the_reload_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _entered, _dropped) = hanging_state(dir.path());
+
+        // A live run row with one call registered in it — the state the loop is in the moment
+        // between registering a call and its dispatch returning.
+        let calls = eclipse_core::cancel::CallCancels::new();
+        let guard = calls.register("call_live");
+        let run = "abcd1234".to_string();
+        st.cancels.lock().unwrap().insert(
+            run.clone(),
+            LiveRun {
+                session: "s1".into(),
+                cancel: Cancel::new(),
+                steer: eclipse_core::steer::Steer::new(),
+                calls: calls.clone(),
+            },
+        );
+
+        let ok = router(st.clone())
+            .oneshot(cancel_call_req(&run, "call_live"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(text(ok).await.contains("\"cancelled\":true"));
+        assert!(
+            guard.flag().is_cancelled(),
+            "the flag the loop's dispatch is racing is the one the route flipped"
+        );
+
+        // A call id nobody registered: the id of a call that has already settled.
+        let unknown = router(st.clone())
+            .oneshot(cancel_call_req(&run, "call_settled"))
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown.status(),
+            StatusCode::NOT_FOUND,
+            "a settled call has no registration left, so there is nothing to stop"
+        );
+        // And an unknown run is 404, exactly as `cancel_run` answers.
+        let no_run = router(st.clone())
+            .oneshot(cancel_call_req("ffff9999", "call_live"))
+            .await
+            .unwrap();
+        assert_eq!(no_run.status(), StatusCode::NOT_FOUND);
+        drop(guard);
+
+        // The reload: a stored row whose result the cancel path wrote reads as `cancelled`, and
+        // the same row read off the column alone (`set_tool_outcome_cancelled`) does too.
+        let store = st.store.clone();
+        let sid = store.new_id();
+        store
+            .append(&sid, &eclipse_core::message::Message::user("go"))
+            .unwrap();
+        let mut call_msg = eclipse_core::message::Message::assistant("running");
+        call_msg.tool_calls = vec![eclipse_core::message::ToolCall {
+            id: "call_live".into(),
+            kind: "function".into(),
+            function: eclipse_core::message::FunctionCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"sleep 30"}"#.into(),
+            },
+        }];
+        store.append(&sid, &call_msg).unwrap();
+        store
+            .append(
+                &sid,
+                &eclipse_core::message::Message::tool_result(
+                    "call_live",
+                    eclipse_core::cancel::cancelled_sentence(
+                        eclipse_core::cancel::Who::User,
+                        eclipse_core::cancel::Phase::InFlight,
+                    ),
+                ),
+            )
+            .unwrap();
+        store.set_tool_outcome_cancelled(&sid, "call_live").unwrap();
+
+        let got = router(st)
+            .oneshot(
+                HttpRequest::get(format!("/api/sessions/{sid}"))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.status(), StatusCode::OK);
+        let page = text(got).await;
+        assert!(
+            page.contains("\"state\":\"cancelled\""),
+            "a reloaded cancelled call says cancelled, not failed: {page}"
+        );
+        assert!(
+            !page.contains("\"state\":\"failed\""),
+            "a stop is not a break: {page}"
+        );
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -13582,15 +13825,15 @@ mod tests {
         // pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            28,
+            29,
             "model, reasoning, settings, context, approval, chat, cancel, steer, the steer \
              take-back, logout, the session writes, the bot writes, the flare cancel, the \
              question answer, the secret answer (`#2407`), the task kill, the panel row's stop, \
              the three route writes (add, edit, test), the pane's upload and remove, the resume \
              of a paused turn (`#3008`), the \
              one write that acts on a confirmation (`#1612`, `#1613`), `#3016`'s two — the \
-             bulk delete/archive and the tag write — and `#2997`'s one, the tools pane's \
-             deferral toggle"
+             bulk delete/archive and the tag write — `#2997`'s one, the tools pane's \
+             deferral toggle, and `#3087`'s per-call cancel"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -26286,6 +26529,7 @@ mod tests {
                 session: id.clone(),
                 cancel: Cancel::new(),
                 steer: eclipse_core::steer::Steer::new(),
+                calls: eclipse_core::cancel::CallCancels::new(),
             },
         );
         let refused = router(st.clone())
@@ -26541,6 +26785,7 @@ mod tests {
                 session: "s1".into(),
                 cancel: Cancel::new(),
                 steer: steer.clone(),
+                calls: eclipse_core::cancel::CallCancels::new(),
             },
         );
         let app = router(st);
@@ -26782,6 +27027,7 @@ mod tests {
                 session: "s1".into(),
                 cancel: Cancel::new(),
                 steer: steer.clone(),
+                calls: eclipse_core::cancel::CallCancels::new(),
             },
         );
         let app = router(st);
@@ -30740,6 +30986,7 @@ adapter = "telegram"
                 session: id.clone(),
                 cancel: eclipse_core::cancel::Cancel::new(),
                 steer,
+                calls: eclipse_core::cancel::CallCancels::new(),
             },
         );
 
@@ -30862,6 +31109,7 @@ adapter = "telegram"
                 session: id.clone(),
                 cancel: eclipse_core::cancel::Cancel::new(),
                 steer: steer.clone(),
+                calls: eclipse_core::cancel::CallCancels::new(),
             },
         );
 
@@ -32282,6 +32530,7 @@ model = \"small\"
             session: "s1".into(),
             cancel: Cancel::new(),
             steer: eclipse_core::steer::Steer::new(),
+            calls: eclipse_core::cancel::CallCancels::new(),
         };
         let dropped = PendingRun::arm(&st, "run-dropped", live());
         assert!(

@@ -821,6 +821,18 @@ impl Tool for DelegateTool {
         // The same child a flare is (`#171`), on the same code path: what differs is the origin
         // string, the budget and whether `delegate`'s cap counted it.
         let session_id = self.store.new_id();
+        // `#3087`: the child stops with **this call**, not with the run. A `×` on a delegate card
+        // has to end the child and leave the parent going with its remaining calls — handing the
+        // child `scope.run.cancel` made the two one fact, and a `×` on one card would have taken
+        // the whole turn down. The child cannot outlive a run-level stop either way: the run's own
+        // `select!` drops the whole batch, which drops this future, which drops the child loop.
+        //
+        // Falls back to the run's flag when no per-call flag is registered (a direct `dispatch`, a
+        // test), so nothing outside a run changes behaviour.
+        let child_cancel = scope
+            .call_id
+            .and_then(|id| scope.run.calls.get(id))
+            .unwrap_or_else(|| scope.run.cancel.clone());
         let outcome = self
             .run_child(
                 Arc::clone(&self.tools),
@@ -838,7 +850,7 @@ impl Tool for DelegateTool {
                     },
                 },
                 scope.approver,
-                &scope.run.cancel,
+                &child_cancel,
             )
             .await;
         let child = ChildRun {
@@ -2026,6 +2038,70 @@ for line in sys.stdin:
         let children = run.children.runs();
         assert_eq!(children.len(), 1);
         assert!(children[0].failed);
+    }
+
+    /// `#3087` §9.4: a `×` on a delegate card stops the child and never the parent run. The child
+    /// is handed the **call's** own flag, so the run's `Cancel` is still unset when the child has
+    /// stopped — which is the whole point: the parent carries on with its remaining calls.
+    #[tokio::test]
+    async fn a_call_flag_stops_the_delegate_child_and_leaves_the_run_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Arc::new(Hanging::default());
+        let tool = tool_with_providers(
+            vec![("slow", Arc::clone(&slow) as Arc<dyn ChatProvider>)],
+            "slow",
+            dir.path(),
+        );
+        // No run-level cancel is ever set: only the call's own flag moves.
+        let run_cancel = crate::cancel::Cancel::new();
+        let calls = crate::cancel::CallCancels::new();
+        let run = crate::tools::RunScope::new("p")
+            .cancellable(&run_cancel)
+            .with_calls(&calls);
+        let guard = calls.register("call_delegate");
+
+        // The child has to be inside its request before the flag moves, or this proves nothing.
+        let flag = guard.flag();
+        let notifier = Arc::clone(&slow);
+        let canceller = tokio::spawn(async move {
+            notifier.asked.notified().await;
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            // The call id has to be on the scope, because that is how the delegate finds the
+            // flag a `×` on its own card flips.
+            let registry = crate::tools::ToolRegistry::new(4096);
+            tool.call_scoped(
+                json!({"prompt": "work it out"}),
+                &CallScope {
+                    approver: &DenyAll,
+                    run: &run,
+                    registry: &registry,
+                    call_id: Some("call_delegate"),
+                    authority: Default::default(),
+                },
+            )
+            .await
+        })
+        .await
+        .expect("the child stopped at the call's flag, not at its own timeout");
+        canceller.abort();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the child kept working after its own card was cancelled"
+        );
+        outcome.expect_err("a cancelled child has no answer to give");
+        assert!(
+            !run_cancel.is_cancelled(),
+            "the run's own flag was never touched: the parent carries on"
+        );
+        assert!(
+            run.children.runs()[0].failed,
+            "the child's ledger row says it did not finish"
+        );
+        drop(guard);
+        assert!(!calls.is_running("call_delegate"), "and the row is gone");
     }
 
     #[tokio::test]

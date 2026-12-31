@@ -5948,6 +5948,7 @@ fn lane_options(
     progress_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     retain_started: &Arc<AtomicBool>,
     steer: Steer,
+    calls: eclipse_core::cancel::CallCancels,
 ) -> RunOptions {
     RunOptions {
         resume: false,
@@ -5973,6 +5974,9 @@ fn lane_options(
         // `#2374`: the queue this turn's own mid-run messages (and the dashboard's `steer` row)
         // join, drained by the run at its next iteration boundary.
         steer,
+        // `#3087`: and the per-call registry the `#868` row holds, so a `×` on a card this turn
+        // draws reaches the call it belongs to.
+        calls,
         ..RunOptions::default()
     }
 }
@@ -6047,7 +6051,7 @@ async fn bot_turn(
     // while the turn kept spending. It is registered where every other run is.
     // `#2374`: registered with the queue this turn drains, so the dashboard's `steer` row reaches
     // the run instead of a queue nothing reads.
-    let (registration, cancel) =
+    let (registration, cancel, calls) =
         eclipse_web::app::ForeignRun::register(&state, &session_id, steer.clone());
     let cancel_watch = cancel.clone();
     let watcher = tokio::spawn(async move {
@@ -6126,7 +6130,7 @@ async fn bot_turn(
         // `#2272`: the card reads the same key the block does.
         display,
     };
-    let opts = lane_options(images, &progress_tx, &retain_started, steer);
+    let opts = lane_options(images, &progress_tx, &retain_started, steer, calls);
     let result = agent
         .run_cancellable_with(
             Some(&session_id),
@@ -15900,7 +15904,7 @@ allowed_chats = [42]
     fn the_lanes_run_options_hand_the_retain_to_the_background() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let started = Arc::new(AtomicBool::new(false));
-        let opts = lane_options(Vec::new(), &tx, &started, Steer::new());
+        let opts = lane_options(Vec::new(), &tx, &started, Steer::new(), Default::default());
         assert!(
             opts.retain_in_background,
             "the answer is the turn, and the bank does not hold it"

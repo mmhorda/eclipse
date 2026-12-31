@@ -34,6 +34,10 @@ pub enum Outcome {
     /// a spinner over a call that was waiting for a person, and the page offered Stop for a run
     /// that had already returned.
     Waiting,
+    /// `#3087`: someone stopped the call. Nothing broke — this is not a failure and, for a call
+    /// that had not started, not a success either. It ranks below `Failed` and above `Ok` so a
+    /// collapsed row that swallowed one still shows it.
+    Cancelled,
 }
 
 impl Outcome {
@@ -45,6 +49,11 @@ impl Outcome {
             Outcome::Refused => "\u{2298}",
             Outcome::Failed => "\u{2717}",
             Outcome::Waiting => "\u{23f8}",
+            // `#3087`: `■` (U+25A0), warn. Hermes' own value for a cancelled child
+            // (`ui-tui/src/lib/subagentGlyph.ts`: `cancelled: '■'`, `interrupted: '■'`, both warn);
+            // `⊘` there is `rejected`, which is the slot our `refused` already holds, so `■` is the
+            // one that transfers without a collision. `✗` stays failure.
+            Outcome::Cancelled => "\u{25a0}",
         }
     }
 
@@ -56,13 +65,24 @@ impl Outcome {
             Outcome::Refused => "refused",
             Outcome::Failed => "failed",
             Outcome::Waiting => "waiting",
+            Outcome::Cancelled => "cancelled",
         }
     }
 }
 
 /// The verdict on one result. `live` is the tool's own `is_error` when the caller has it; a stored
-/// result has none, and the verdict is read off the text.
-pub fn outcome(result: &str, live: Option<bool>) -> Outcome {
+/// result has none, and the verdict is read off the text. `cancelled` is the store's own column
+/// (`#3087`), `None` for a session recorded before the column existed.
+pub fn outcome(result: &str, live: Option<bool>, cancelled: Option<bool>) -> Outcome {
+    // `#3087`: the cancellation wins over both readings, because a cancelled call is neither a
+    // success nor a failure — its result is a `cancelled at your request …` sentence and
+    // `is_error` was written `false`. Live and replayed rows go through here (`app.rs`: the live
+    // frame and `GET /api/sessions/:id`), so they cannot disagree.
+    if cancelled == Some(true)
+        || (cancelled.is_none() && eclipse_core::cancel::is_cancelled_sentence(result))
+    {
+        return Outcome::Cancelled;
+    }
     match live {
         Some(true) if refused(result) => Outcome::Refused,
         Some(true) => Outcome::Failed,
@@ -468,17 +488,21 @@ mod tests {
     #[test]
     fn a_stored_result_says_how_the_call_went() {
         assert_eq!(
-            outcome("exit code: 0\nstdout:\nMon Nov 30\n\nstderr:\n", None),
+            outcome("exit code: 0\nstdout:\nMon Nov 30\n\nstderr:\n", None, None),
             Outcome::Ok
         );
         assert_eq!(
-            outcome("exit code: 2\nstdout:\n\nstderr:\nno such file\n", None),
+            outcome(
+                "exit code: 2\nstdout:\n\nstderr:\nno such file\n",
+                None,
+                None
+            ),
             Outcome::Failed
         );
         // No exit code and no refusal: a tool that returned normally. Reading that as a failure
         // would paint every `read_file` red.
-        assert_eq!(outcome("wrote 46080 bytes", None), Outcome::Ok);
-        assert_eq!(outcome("", None), Outcome::Ok);
+        assert_eq!(outcome("wrote 46080 bytes", None, None), Outcome::Ok);
+        assert_eq!(outcome("", None, None), Outcome::Ok);
     }
 
     /// A refusal is not a failure: nothing broke, someone said no. It gets the third mark, and the
@@ -487,9 +511,9 @@ mod tests {
     #[test]
     fn a_declined_call_is_its_own_mark() {
         let text = "the user declined to run `shell`: that would delete the tree";
-        assert_eq!(outcome(text, Some(true)), Outcome::Refused);
+        assert_eq!(outcome(text, Some(true), None), Outcome::Refused);
         assert_eq!(
-            outcome(text, None),
+            outcome(text, None, None),
             Outcome::Refused,
             "a reload has to agree with the turn it is replaying"
         );
@@ -498,7 +522,7 @@ mod tests {
             "an approval rule declined to run `shell`: the request timed out before anyone answered",
         ] {
             assert_eq!(
-                outcome(other, Some(true)),
+                outcome(other, Some(true), None),
                 Outcome::Refused,
                 "every decider's refusal is the same mark: {other}"
             );
@@ -514,18 +538,22 @@ mod tests {
         let output =
             "crates/eclipse-web/src/calls.rs:78: // the user declined to run it, so nothing";
         assert_eq!(
-            outcome(output, None),
+            outcome(output, None, None),
             Outcome::Ok,
             "a replay of a call that succeeded"
         );
         assert_eq!(
-            outcome(output, Some(false)),
+            outcome(output, Some(false), None),
             Outcome::Ok,
             "and the live flag agrees with the text"
         );
         // The anchored sentence, which is the only thing a refusal starts with.
         assert_eq!(
-            outcome("the user declined to run `shell`: that is a delete", None),
+            outcome(
+                "the user declined to run `shell`: that is a delete",
+                None,
+                None
+            ),
             Outcome::Refused
         );
     }
@@ -534,8 +562,8 @@ mod tests {
     /// is authoritative even when the text would read differently.
     #[test]
     fn the_live_flag_wins_over_the_text() {
-        assert_eq!(outcome("exit code: 1", Some(false)), Outcome::Ok);
-        assert_eq!(outcome("all good", Some(true)), Outcome::Failed);
+        assert_eq!(outcome("exit code: 1", Some(false), None), Outcome::Ok);
+        assert_eq!(outcome("all good", Some(true), None), Outcome::Failed);
         assert_eq!(Outcome::Running.as_str(), "running");
     }
 

@@ -505,6 +505,10 @@ pub struct RunOptions {
     /// what it finds as ordinary `user` rows. Empty for every front with no keyboard, which is
     /// what `RunOptions::default()` gives: `eclipse run`, cron and the gateway never fill it.
     pub steer: crate::steer::Steer,
+    /// `#3087`: the per-call cancel registry a front keeps a row of, so the `×` on one card can
+    /// stop that call inside a run that carries on. Built here for a front that never fills it, so
+    /// the run and the surface are handed the same one — the lesson `#2374` wrote down for `steer`.
+    pub calls: crate::cancel::CallCancels,
     /// `#1344`: whether the settled memory write is part of the run the front waits for.
     ///
     /// Off by default, which is what a process that ends with its turn wants: `eclipse run` exits
@@ -556,6 +560,7 @@ impl Default for RunOptions {
             title: true,
             images: Vec::new(),
             steer: crate::steer::Steer::new(),
+            calls: crate::cancel::CallCancels::new(),
             retain_in_background: false,
             retain_events: None,
             caller_tools: Vec::new(),
@@ -5141,6 +5146,11 @@ impl Agent {
             // Bound before the `select!`: `dispatch_scoped` borrows it, and a temporary created
             // inside the macro is dropped while the future it feeds is still alive.
             let recorder = crate::approvals::Recorded::new(&self.store, id, approver);
+            // `#3087`: a replayed call gets its own flag too. Without it a reload after a per-call
+            // cancel had nothing to stop — the replayed dispatch raced only the run's flag, so a
+            // `×` on that row found no entry and the call ran anyway.
+            let guard = scope.calls.register(&call.id);
+            let call_flag = guard.flag();
             let outcome = tokio::select! {
                 biased;
                 // `#1945`: a stop that lands while an approved call is replaying drops the call's
@@ -5148,6 +5158,11 @@ impl Agent {
                 // blocked — holding the in-process session mutex — until the tool finished,
                 // whatever the tool was waiting on.
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
+                // `#3087`: and one call's own flag, answered the same way the live loop answers it.
+                _ = call_flag.cancelled() => crate::tools::ToolOutcome::cancelled(
+                    scope.calls.who(&call.id),
+                    crate::cancel::Phase::InFlight,
+                ),
                 outcome = self.tools.dispatch_scoped(
                     &name,
                     &arguments,
@@ -5160,6 +5175,7 @@ impl Agent {
                     scope,
                 ) => outcome,
             };
+            drop(guard);
             // A call that deferred again has no result and no answer: appending an error and
             // clearing its row turned a waiting call into a tool failure and destroyed the only
             // thing that could answer it (#556). Its row stays, and the run stops here — in the
@@ -5261,8 +5277,13 @@ impl Agent {
             // replayed result is in the transcript and a compaction may drop it, so `span_of`
             // has to find it in the store or the handoff cannot cover the drop (`#2591`).
             msg.seq = Some(self.store.append_seq(id, &msg)? as u64);
-            self.store
-                .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            // `#3087`: a call cancelled on this path writes its own column, as a live one does.
+            if outcome.cancelled {
+                self.store.set_tool_outcome_cancelled(id, &call.id)?;
+            } else {
+                self.store
+                    .set_tool_outcome(id, &call.id, outcome.is_error)?;
+            }
             // `#3005`: a replayed call is the same call, so it gets the same digest the live loop
             // would have written — built from the arguments that actually ran and the result that
             // was actually stored, after the hooks and the cap.
@@ -6599,6 +6620,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let run_provider = self.provider_for_run()?;
         let scope = crate::tools::RunScope::new(&session_id)
             .cancellable(cancel)
+            .with_calls(&opts.calls)
             .steered(opts.steer.clone());
         let route_name = run_provider
             .router
@@ -8676,6 +8698,18 @@ impl Agent {
                     let name = call.function.name.clone();
                     let args = call.function.arguments.clone();
                     let id = call.id.clone();
+                    // `#3087`: this call's own cancel flag. Registered before the dispatch, so a
+                    // `×` that arrives while the call is queued behind the semaphore still lands —
+                    // the guard holds the entry until this dispatch ends, however it ends.
+                    let guard = scope.calls.register(&id);
+                    let flag = guard.flag();
+                    if flag.is_cancelled() {
+                        // Stopped before it was ever polled: nothing ran, and the sentence says so.
+                        return crate::tools::ToolOutcome::cancelled(
+                            scope.calls.who(&id),
+                            crate::cancel::Phase::NotStarted,
+                        );
+                    }
                     // `#2108`: the turn's allow-list withheld this tool's schema, so the call is
                     // refused here rather than dispatched. Nothing runs, and the model reads why.
                     if withheld.contains(&id) {
@@ -8697,11 +8731,27 @@ impl Agent {
                         // nesting went wrong in traces (#557). The rest of this module does it this
                         // way; this was the one place that did not.
                         use tracing::Instrument as _;
-                        let outcome = self
-                            .tools
-                            .dispatch_scoped(&name, &args, serial, Some(&id), scope)
-                            .instrument(span.clone())
-                            .await;
+                        // `#3087`: raced against this call's own flag. Dropping the dispatch is what
+                        // stops it — `shell` kills its child on drop — and the other calls in this
+                        // batch are their own futures, so they keep running and the turn carries on.
+                        // The run's flag still ends the whole batch below; this one stops one row.
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = flag.cancelled() => crate::tools::ToolOutcome::cancelled(
+                                scope.calls.who(&id),
+                                // The dispatch has been polled by the time this arm can win (the
+                                // pre-check above caught the never-polled case), so the call had
+                                // started. Whether dropping it also stopped it is the tool's own
+                                // business — `shell` kills its child through `kill_on_drop`, a
+                                // `write_file` or a `delegate` mid-await keeps running unobserved —
+                                // and "its effects are unknown" is the only honest claim for both.
+                                crate::cancel::Phase::InFlight,
+                            ),
+                            outcome = self
+                                .tools
+                                .dispatch_scoped(&name, &args, serial, Some(&id), scope)
+                                .instrument(span.clone()) => outcome,
+                        };
                         span.record(
                             "gen_ai.tool.outcome",
                             if outcome.is_error { "error" } else { "ok" },
@@ -8728,6 +8778,9 @@ impl Agent {
                         }
                         outcome
                     };
+                    // The registration ends with the dispatch: a `×` on this call from now on finds
+                    // no entry, which is what the route answers 404 for.
+                    drop(guard);
                     outcome
                 }
             }));
@@ -8978,8 +9031,16 @@ impl Agent {
                 // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
                 // shape and carries no `is_error`, so a replayed row used to read the mark off the
                 // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
-                self.store
-                    .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                //
+                // `#3087`: a call a person stopped writes its own column — `is_error` is a bool and
+                // cannot hold "neither", so a reloaded row painted a cancelled call as a success.
+                if outcome.cancelled {
+                    self.store
+                        .set_tool_outcome_cancelled(session_id, &call.id)?;
+                } else {
+                    self.store
+                        .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
+                }
                 // `#3005`: the digest, computed here where Eclipse built the result string itself
                 // and **after** the hooks and the cap — it describes what the model is handed, not
                 // what the tool printed before redaction. Beside the outcome row and before
@@ -18532,6 +18593,130 @@ mod tests {
         );
     }
 
+    /// `#3087` §9.2: the replay path has a per-call flag too. A `×` on a replayed call must stop
+    /// that call and leave the run going — without its own registration the replayed dispatch
+    /// raced only the run's flag, so a reload after a per-call cancel painted a different row
+    /// than the live one did.
+    #[tokio::test]
+    async fn a_replayed_call_has_its_own_flag_and_cancelling_it_leaves_the_run_going() {
+        struct Slow;
+
+        #[async_trait]
+        impl crate::tools::Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "takes its time"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("late".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let cfg = ToolsConfig::default();
+        let build = |provider: Arc<dyn ChatProvider>| {
+            let mut reg = ToolRegistry::from_config(&cfg, dir.path().join("ws"));
+            reg.register(Arc::new(Slow), Policy::Ask);
+            Agent::new(
+                provider,
+                Arc::new(reg),
+                SessionStore::new(dir.path().join("sessions")),
+                "sys".into(),
+                4,
+            )
+            .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        };
+
+        {
+            // First process: the call is deferred, then the process is gone.
+            let p = Scripted::new(vec![tool_call("c1", "slow", "{}")]);
+            let a = build(Arc::clone(&p) as Arc<dyn ChatProvider>);
+            assert!(a
+                .run(Some("s1"), "wait for it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        // Second process: the approved call replays, and the *call's* flag is flipped while it is
+        // still running. The run's own flag is never set.
+        let p = Scripted::new(vec![Message::assistant("carried on")]);
+        let a = build(p as Arc<dyn ChatProvider>);
+        let cancel = crate::cancel::Cancel::new();
+        let calls = crate::cancel::CallCancels::new();
+        let flipper = {
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    if calls.cancel("c1") {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        let started = std::time::Instant::now();
+        let run = a
+            .run_cancellable_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+                &RunOptions {
+                    resume: true,
+                    calls: calls.clone(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            flipper.await.unwrap(),
+            "the replay registered the call before dispatching it"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the replayed call waited for the tool instead of stopping: {elapsed:?}"
+        );
+        assert!(
+            !cancel.is_cancelled(),
+            "the run's own flag was never touched"
+        );
+        let ended = run.expect("a cancelled replayed call does not end the run");
+        assert_eq!(ended.reply, "carried on", "the run went on to its answer");
+        // The reload reads the same verdict the live row drew: cancelled, not failed.
+        let saved = store.load("s1").unwrap();
+        let said = saved
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or_default();
+        assert!(
+            crate::cancel::is_cancelled_sentence(said),
+            "the replayed row says cancelled: {said:?}"
+        );
+        assert!(
+            store.cancelled_calls("s1").unwrap().contains("c1"),
+            "and the store's own column says so too"
+        );
+    }
+
     // ---- M15: structured output ------------------------------------------------------------
 
     #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -24126,5 +24311,158 @@ memory = {memory:?}
         let a = judged(Arc::clone(&aux), dir.path());
         a.judge(&dropped).await.expect_err("a plain 400 is final");
         assert_eq!(aux.seen.lock().unwrap().len(), 1);
+    }
+
+    /// `#3087`, the acceptance bullet: two calls in one batch, one of them stopped at a person's
+    /// request while both are in flight. The cancelled call ends `cancelled` — not an error — and
+    /// its sibling runs to completion in the same batch. Proven on the two-sided reading: A's
+    /// result is the cancel sentence, B's is its own answer, and the store says A was cancelled.
+    #[tokio::test]
+    async fn a_cancelled_call_ends_cancelled_while_its_sibling_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Blocks until the test lets it go, and reports whether it was let go at all.
+        struct Held {
+            released: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl crate::tools::Tool for Held {
+            fn name(&self) -> &str {
+                "held"
+            }
+            fn description(&self) -> &str {
+                "waits until the test releases it"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                // Five seconds is an age for a test and short enough that a red-proof that never
+                // cancels fails fast instead of hanging.
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                self.released.store(true, Ordering::SeqCst);
+                Ok("held finished".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        tools.register(
+            Arc::new(Held {
+                released: Arc::clone(&released),
+            }),
+            crate::config::Policy::Allow,
+        );
+        // Two calls of the same tool in one reply: both are dispatched in one batch, and one of
+        // them is stopped while the other keeps going.
+        let mut both = Message::assistant("running both");
+        both.tool_calls = vec![
+            ToolCall {
+                id: "call_a".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "held".into(),
+                    arguments: "{}".into(),
+                },
+            },
+            ToolCall {
+                id: "call_b".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "held".into(),
+                    arguments: "{}".into(),
+                },
+            },
+        ];
+        let p = Scripted::new(vec![both, Message::assistant("both were answered")]);
+        let a = Agent::new(
+            p.clone(),
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            4,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_concurrency(2);
+
+        let calls = crate::cancel::CallCancels::new();
+        let opts = RunOptions {
+            calls: calls.clone(),
+            ..RunOptions::default()
+        };
+        // Cancel A a moment after the batch is dispatched, while both calls are in flight. The id
+        // is registered by the loop before it polls the dispatch, so the map has it by then.
+        let canceller = {
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    if calls.cancel("call_a") {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        let run = a
+            .run_cancellable_with(
+                None,
+                "run both",
+                &DenyAll,
+                &|_| {},
+                &crate::cancel::Cancel::new(),
+                &opts,
+            )
+            .await
+            .expect("a cancelled call does not end the run");
+        assert!(
+            canceller.await.unwrap(),
+            "the loop registered call_a before dispatching it"
+        );
+
+        let session = run.session_id.clone();
+        let stored = a.store().load(&session).unwrap();
+        let results: std::collections::HashMap<&str, &str> = stored
+            .iter()
+            .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.content.as_deref()?)))
+            .collect();
+        let a_said = results.get("call_a").copied().unwrap_or_default();
+        let b_said = results.get("call_b").copied().unwrap_or_default();
+        assert!(
+            crate::cancel::is_cancelled_sentence(a_said),
+            "A was stopped, so its result is the cancel sentence: {a_said:?}"
+        );
+        assert!(
+            a_said.contains("at your request"),
+            "and it names the issuer: {a_said:?}"
+        );
+        assert!(
+            !a_said.contains("interrupted before the tool finished"),
+            "never the stand-in sentence: {a_said:?}"
+        );
+        assert_eq!(
+            b_said, "held finished",
+            "B is a sibling of A, not a casualty of it: the batch carried on"
+        );
+        assert!(
+            released.load(Ordering::SeqCst),
+            "B really ran to its end while A was dropped"
+        );
+        // The store's own column says cancelled, which is what a reload draws from.
+        let cancelled = a.store().cancelled_calls(&session).unwrap();
+        assert!(
+            cancelled.contains("call_a") && !cancelled.contains("call_b"),
+            "the verdict is A's alone: {cancelled:?}"
+        );
+        assert_eq!(
+            a.store().tool_outcomes(&session).unwrap().get("call_a"),
+            Some(&false),
+            "a cancelled call is not an error: `is_error` stays false"
+        );
     }
 }

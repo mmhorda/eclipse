@@ -2047,16 +2047,37 @@ impl SessionStore {
     /// The verdict belongs beside the message, not inside it: a `tool` message is the model's wire
     /// shape, and a field there would either be sent to the model or skipped and never stored. The
     /// call id is what a replayed row joins on, so it is the key.
+    ///
+    /// `#3087`: `cancelled` rides the same row. A call stopped at a person's request is neither a
+    /// success nor a failure, and a bool could hold neither reading — the row then drew a
+    /// cancelled call as a break. `set_tool_outcome_cancelled` is the one caller that passes `true`.
     pub fn set_tool_outcome(&self, id: &str, call_id: &str, is_error: bool) -> Result<()> {
+        self.set_tool_outcome_full(id, call_id, is_error, false)
+    }
+
+    /// [`set_tool_outcome`](Self::set_tool_outcome) for a call that was cancelled (`#3087`).
+    pub fn set_tool_outcome_cancelled(&self, id: &str, call_id: &str) -> Result<()> {
+        self.set_tool_outcome_full(id, call_id, false, true)
+    }
+
+    fn set_tool_outcome_full(
+        &self,
+        id: &str,
+        call_id: &str,
+        is_error: bool,
+        cancelled: bool,
+    ) -> Result<()> {
         validate_id(id)?;
         let session = id.to_string();
         let call = call_id.to_string();
         self.with_db(|db| {
             db.conn
                 .execute(
-                    "INSERT INTO tool_outcomes (session_id, call_id, is_error) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (session_id, call_id) DO UPDATE SET is_error = excluded.is_error",
-                    rusqlite::params![session, call, is_error as i64],
+                    "INSERT INTO tool_outcomes (session_id, call_id, is_error, cancelled)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET is_error = excluded.is_error,
+                                                                     cancelled = excluded.cancelled",
+                    rusqlite::params![session, call, is_error as i64, cancelled as i64],
                 )
                 .map_err(|e| Error::Session(e.to_string()))?;
             Ok(())
@@ -2185,6 +2206,35 @@ impl SessionStore {
             for row in rows {
                 let (call, is_error) = row.map_err(|e| Error::Session(e.to_string()))?;
                 out.insert(call, is_error);
+            }
+            Ok(out)
+        })
+    }
+
+    /// `#3087`: which calls were cancelled, by call id — the flag beside the verdict in
+    /// [`tool_outcomes`](Self::tool_outcomes).
+    ///
+    /// A call that was stopped on request did not fail and did not succeed, and `is_error` is a
+    /// bool that can hold neither: a row painted from it drew a cancelled call as a break on the
+    /// terminal and as a red card on the page. A session recorded before this column existed
+    /// answers with an empty map, and the reader falls back to the sentence the cancel path writes
+    /// ([`crate::cancel::is_cancelled_sentence`]).
+    pub fn cancelled_calls(&self, id: &str) -> Result<std::collections::HashSet<String>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT call_id FROM tool_outcomes WHERE session_id = ?1 AND cancelled = 1",
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| row.get::<_, String>(0))
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashSet::new();
+            for row in rows {
+                out.insert(row.map_err(|e| Error::Session(e.to_string()))?);
             }
             Ok(out)
         })
@@ -5214,6 +5264,16 @@ impl Db {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN workspace TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#3087`: whether a call was cancelled. `is_error` is a bool and held neither reading
+            // for "stopped at a person's request", so a reloaded row painted a cancelled call as a
+            // break. `DEFAULT 0` is the whole migration: every row written before this column is a
+            // call that ran to its own end, and the reader falls back to the sentence for them.
+            if !has_column(&tx, "tool_outcomes", "cancelled").map_err(db_err(&path))? {
+                tx.execute_batch(
+                    "ALTER TABLE tool_outcomes ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(db_err(&path))?;
+            }
             if title_source_added {
                 // Every title that exists before this column came into being was typed by a person:
                 // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
@@ -5449,6 +5509,7 @@ CREATE TABLE IF NOT EXISTS tool_outcomes (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   call_id    TEXT NOT NULL,
   is_error   INTEGER NOT NULL,
+  cancelled  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, call_id)
 );
 -- `#2709`: the rows a call's change drew, kept beside the message and the verdict rather than
@@ -6069,6 +6130,51 @@ mod tests {
         );
         assert_eq!(marks.get("c1"), Some(&true));
         assert_eq!(marks.get("c2"), Some(&false));
+    }
+
+    /// `#3087`: the cancelled column round-trips beside the verdict, and a row written before the
+    /// column existed still reads as cancelled off the sentence the cancel path writes — the
+    /// anchored-prefix fallback, which is what makes an older session's reloaded row agree with
+    /// the live one it was drawn from.
+    #[test]
+    fn a_cancelled_call_is_recorded_in_its_own_column_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        store.append(&id, &Message::user("run two")).unwrap();
+        assert!(
+            store.cancelled_calls(&id).unwrap().is_empty(),
+            "nothing recorded is an empty set, not an error"
+        );
+
+        store.set_tool_outcome_cancelled(&id, "a").unwrap();
+        store.set_tool_outcome(&id, "b", false).unwrap();
+        let cancelled = store.cancelled_calls(&id).unwrap();
+        assert!(cancelled.contains("a"), "the stopped call is in the set");
+        assert!(!cancelled.contains("b"), "its sibling is not");
+        // And it is not an error: a cancelled call did not break, so `is_error` stays false.
+        let marks = store.tool_outcomes(&id).unwrap();
+        assert_eq!(marks.get("a"), Some(&false), "not a failure");
+        assert_eq!(marks.get("b"), Some(&false));
+
+        // Rewriting the same call as an ordinary outcome clears the column — the last write wins,
+        // exactly as `is_error` does, so a resumed call that then failed is not stuck cancelled.
+        store.set_tool_outcome(&id, "a", true).unwrap();
+        assert!(
+            !store.cancelled_calls(&id).unwrap().contains("a"),
+            "an ordinary outcome replaces the cancelled flag"
+        );
+
+        // The fallback: a session written by a build before the column existed. Its row has no
+        // cancelled flag, and the sentence is the only record left.
+        let said = crate::cancel::cancelled_sentence(
+            crate::cancel::Who::User,
+            crate::cancel::Phase::InFlight,
+        );
+        assert!(
+            crate::cancel::is_cancelled_sentence(&said),
+            "a pre-column row is recognised off its own sentence"
+        );
     }
 
     /// `#3005`: a digest written beside a call is read back, keyed by the same call id the verdict

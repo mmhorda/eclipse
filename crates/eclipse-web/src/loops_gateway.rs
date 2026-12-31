@@ -558,13 +558,15 @@ async fn run_turn(
     // `#775`: the row `/stop` walks. Without it a tick was invisible to every cancel path, and
     // the dashboard answered "nothing is running" while this turn was running.
     // A tick has no keyboard and never fills its queue (docs/TECHNICAL.md, `Steer`).
-    let (_registered, cancel) =
+    let (_registered, cancel, calls) =
         crate::app::TickedRun::register(st, session, eclipse_core::steer::Steer::new());
     let sink = |_: AgentEvent| {};
     let opts = RunOptions {
         resume: false,
         // A tick is not the session's opening message: the name belongs to whoever opened it.
         title: false,
+        // `#3087`: the registry the row above holds, so a `×` on a tick's card reaches the call.
+        calls,
         ..RunOptions::default()
     };
     match agent
