@@ -17,6 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.11**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from the tag (crates.io is the record of what is published). An audit sweep and a cache repair: three merged batches close **29** audit findings — nine in the runtime's turn loop (`#3114`–`#3122`), ten across flares, redaction, the channel contract and delivery (`#3134`–`#3136`, `#3151`–`#3153`, `#3162`, `#3163`, `#3207`, `#3208`), and ten in the risk classifier, the sudo path, the verify gate, cgroup reaping, ComfyUI cancellation and the config migration (`#3113`, `#3123`, `#3125`, `#3126`, `#3145`, `#3195`, `#3197`, `#3202`, `#3206`, `#3216`) — and `#3245` stops the budget note and the cap summary from throwing the whole KV prefix cache away on a run's last three turns. Config shape unchanged: **42**.
 - **0.42.10**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from the tag (crates.io is the record of what is published). A route's flare lane count comes from the profile that serves the backend (`#3238`) — `openai` 4, `ollama-cloud` 3, `custom` 1, and one lane for any local address, with the capacity declared on `ProviderProfile` and a manifest allowed to state its own; `[provider] max_parallel` is a setting at last, so a stock install can state one. Six `[provider.roles]` defects land with it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`). Config shape moves: **42**.
 - **0.42.9**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A cancel control on every tool call,
@@ -290,6 +291,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.11** | An audit sweep and a cache repair, with no config key moved. Three merged batches close 29 audit findings — the turn loop's cancel path, guards and compaction (`#3114`–`#3122`), flares/redaction/channel/deliver (`#3134`–`#3136`, `#3151`–`#3153`, `#3162`, `#3163`, `#3207`, `#3208`), and risk/sudo/verify-gate/cgroup/comfy/migrate (`#3113`, `#3123`, `#3125`, `#3126`, `#3145`, `#3195`, `#3197`, `#3202`, `#3206`, `#3216`) — and `#3245` stops the budget note and the cap summary from throwing the KV prefix cache away on a run's last three turns — config shape does not move (**42**) |
 | **0.42.10** | A route's flare lane count comes from the profile that serves the backend (`#3238`) — `ollama-cloud` 3, `openai` 4, `custom` 1, and one lane for any local address — with the capacity declared on `ProviderProfile` and `[[provider.route]] max_parallel` still the override; `[provider] max_parallel` is a setting at last, so a stock install can state one. Six `[provider.roles]` defects with it: a named route no longer carries the role table (`#3137`), and a route the table names is reached (`#3138`), stays in the picker (`#3141`), is referenced and detached (`#3139`), makes `aux` shadowed (`#3142`), and is refused inside a route (`#3140`) — config shape goes to **42** |
 | **0.42.9** | A cancel control on every tool call, flare and delegate (`#3087`): a per-call `CallCancels` registry on the run, raced per dispatch, so a `×` on one card drops that call and the batch carries on; the cancelled call is its own state (`■` warn) kept in a `tool_outcomes.cancelled` column, a delegate's `×` stops the child and not the parent, and `POST /api/runs/:id/calls/:call_id/cancel` plus the terminal's `Ctrl-X` are the two doors. Plus the rail's selection (`#3107`): a `Set` of ids that survives the list refresh, a select-all on every date heading with a real tri-state, and active/selected as two distinguishable states — config shape does not move (**41**) |
 | **0.42.8** | A repair to 0.42.7: `drawCallLabel` overwrote the coloured spans it had just drawn whenever `phrase !== verb + target + tail`, which is every `shell` row, so the folded card went back to a bare `Ran` (`#3099`, `#3103`) — config shape does not move (**41**) |
@@ -369,6 +371,13 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.42.11 is released**: an audit sweep and a cache repair, and no config key moved — three merged
+batches close **29** audit findings (`#3113`, `#3114`, `#3115`, `#3116`, `#3117`, `#3118`, `#3119`,
+`#3120`, `#3121`, `#3122`, `#3123`, `#3125`, `#3126`, `#3134`, `#3135`, `#3136`, `#3145`, `#3151`,
+`#3152`, `#3153`, `#3162`, `#3163`, `#3195`, `#3197`, `#3202`, `#3206`, `#3207`, `#3208`, `#3216`),
+and `#3245` stops the budget note and the cap summary from throwing the whole KV prefix cache away on
+a run's last three turns. No shape step: this build ships **42**.
 
 **0.42.10 is released**: a route's flare lane count comes from the profile that serves the backend (`#3238`), and six `[provider.roles]` defects go with it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`). The config shape goes to **42**.
 
