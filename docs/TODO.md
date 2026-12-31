@@ -17,6 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.2**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The last two dashboard defects the 0.42.1
+  sweep left open, both presentation and neither needing a setting. The tools pane's NAME column
+  stops collapsing: the shared name rule breaks with `break-word` instead of `anywhere`, the column
+  gets a `24ch` floor and ceiling, and `#toolstable td.prompt` is the rule that lets the description
+  absorb the squeeze (`#3073`). And the approvals pill says `smart`, the one word every terminal
+  surface says, rather than `judged` (`#3072`). Config shape unchanged: **41**.
 - **0.42.1**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). Three of the six issues the 0.41.21 sweep
   left open, and the gate defect they surfaced. `/compress` is per session and pins a compaction
@@ -179,7 +186,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
   deterministic prune before the planner (`#2683`). Config shape **37** (`context.prune`).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
-- **Config shape v39** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+- **Config shape v41** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
   and the stamp in a config file both have something to say, and `doctor` can warn when they
   disagree.
 - **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
@@ -223,6 +230,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.2** | The last two dashboard defects: the tools pane's NAME column gets a `24ch` floor and the shared name rule breaks with `break-word` instead of `anywhere`, so 54 px of column stops shredding every tool name (`#3073`); the approvals pill says `smart`, the one word every terminal surface says (`#3072`) — config shape does not move (**41**) |
 | **0.42.1** | Three of the six issues the 0.41.21 sweep left open. `/compress` is per session and pins a frontier rather than re-forcing every later turn (`#3067`); the Tools view joins the dock and table rules its siblings have and colours its word-carrying state cell through `data-state` (`#3068`); the project chip is drawn only when two projects make it able to hide a row (`#3069`); the tool-log test pins `$ECLIPSE_HOME` too (`#3061`) — config shape does not move (**41**) |
 | **0.42.0** | The 0.41.21 issue sweep — 59 of 63 fixed on one branch. `doctor --repair <area>` re-probes an area and writes nothing (`#3006`); one registry walker behind `eclipse tools list --json` and the dashboard's tools pane (`#2997`); a turn's own wall clock (`#3015`); the aux spend counted (`#3007`); a skill whose `requires:` cannot be met dropped (`#3012`); a script timeout and subdirectories (`#3013`); a cron job capping its own turns (`#3004`); a shortened tool result becomes its digest (`#3005`); dashboard exports, bulk actions and tags (`#3016`); the redactor on tool arguments and the prompt (`#3011`); a session's own project (`#2994`) — config shape goes to **41** |
 | **0.41.21** | The 0.41.8 web audit lane — 17 fixes in the dashboard page (17 issues) and #2869 closed as falsified. A chip's accessible name is its measurement (`#2866`); the patch delta is printed once (`#2897`); the MCP empty cell spans the table (`#2900`); a diff copies as `copy diff` (`#2871`) and its marker draws the rest (`#2896`); search hits copy (`#2870`); a failed preview is not `loaded` (`#2872`); replay keeps file cards (`#2867`); `loadOlder` does not collapse (`#2868`); `/new` clears the stats (`#2884`); a blank rename is not sent (`#2892`); archiving the open session lets the pane go (`#2893`); a find hit is marked active (`#2894`); an orphan paste chip goes (`#2883`); `https://` is refused for its missing host (`#2885`); the gateway pill agrees with its card (`#2898`); a slow MCP save says `saving…` (`#2899`) — config shape does not move (**40**) |
@@ -294,17 +302,27 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.42.1 is released**: three of the six issues the 0.41.21 sweep left open, and the gate defect they surfaced — no new setting in any of them, so the config shape does not move and this build ships **41**. `/compress` is per session: the process-wide `AtomicBool` became a per-session map, `eclipse-web` refuses it with no session open, and the TUI and REPL arm their own session so `/new` and `/resume` start disarmed (`#3067`); the forced flag also stopped being permanent — `Forced::Armed` is spent once and `context::plan_pinned` keeps that frontier from then on, so the drop is a fixed point and the prefix cache stays hot. The Tools view joins every dock and per-table selector list its siblings were in, gets a masked-SVG wrench, and colours its word-carrying state cell through a `data-state` attribute `renderTools()` stamps beside the word (`#3068`). The rail's project chip is drawn only when two distinct non-NULL workspaces make it able to hide a row, clears its own filter when it goes, and names the count in its tooltip (`#3069`). And `tui::toollog`'s offload test pins `$ECLIPSE_HOME` as well as `$HOME`, because the documented PC1 gate recipe sets it and `home_root` prefers it (`#3061`).
+**0.42.2 is released**: the last two dashboard defects the 0.42.1 sweep left open, and neither
+needed a setting, so the config shape does not move and this build ships **41**. The tools pane's
+NAME column stops collapsing — the shared name rule breaks with `break-word` instead of `anywhere`,
+which was making the cell's min-content one character and letting `table-layout:auto` shrink the
+column to 54 px and hand the width to the description, so all 146 registered names wrapped into
+vertical stacks (`#3073`); and the approvals pill says `smart`, the one word every terminal surface
+says, in place of the `judged` that survived `#3045` because the web crate was not in that commit
+(`#3072`).
 
-What is open is still the roadmap of enhancements: per-turn model selection (`#3000`) — one new
-`on_model_select` hook event and three rules the issue spells out, a pin wins, the switch is per
-turn and does not stick, and the route that answered is recorded — a channel as a plugin manifest
-(`#3066`), whose acceptance is an inbound message answered through the lane machinery with no
-change to `eclipse-gateway` while Telegram's native adapter stays, and the two halves of `#3017`
-that no column links today (lineage dedup, and reading the `memory` tool's own bank). Note for
-whoever picks up `#3017`: the store has no compaction fork — `lineage_root` walks `origin`, and
-`queue_recall`/`take_recall` in `runtime.rs` already wire `[memory] bank_recall` — so both halves
-want a decision before a patch. Nothing in that list is started.
+What is open is the roadmap of enhancements, and none of it is going into a release until it is
+designed: per-turn model selection (`#3000`) — one new `on_model_select` hook event and three rules
+the issue spells out, a pin wins, the switch is per turn and does not stick, and the route that
+answered is recorded — a channel as a plugin manifest (`#3066`), whose acceptance is an inbound
+message answered through the lane machinery with no change to `eclipse-gateway` while Telegram's
+native adapter stays, and the two halves of `#3017` that no column links today (lineage dedup, and
+reading the `memory` tool's own bank). Note for whoever picks up `#3017`: the store has no
+compaction fork — `lineage_root` walks `origin`, and `queue_recall`/`take_recall` in `runtime.rs`
+already wire `[memory] bank_recall` — so both halves want a decision before a patch. Nothing in that
+list is started.
+
+**0.42.1 is released**: three of the six issues the 0.41.21 sweep left open, and the gate defect they surfaced — no new setting in any of them, so the config shape does not move and this build ships **41**. `/compress` is per session: the process-wide `AtomicBool` became a per-session map, `eclipse-web` refuses it with no session open, and the TUI and REPL arm their own session so `/new` and `/resume` start disarmed (`#3067`); the forced flag also stopped being permanent — `Forced::Armed` is spent once and `context::plan_pinned` keeps that frontier from then on, so the drop is a fixed point and the prefix cache stays hot. The Tools view joins every dock and per-table selector list its siblings were in, gets a masked-SVG wrench, and colours its word-carrying state cell through a `data-state` attribute `renderTools()` stamps beside the word (`#3068`). The rail's project chip is drawn only when two distinct non-NULL workspaces make it able to hide a row, clears its own filter when it goes, and names the count in its tooltip (`#3069`). And `tui::toollog`'s offload test pins `$ECLIPSE_HOME` as well as `$HOME`, because the documented PC1 gate recipe sets it and `home_root` prefers it (`#3061`).
 
 **0.42.0 is released**: the 0.41.21 issue sweep — 63 open audit issues worked in waves on one branch, 59 fixed here and three left half built with what is left named on the issue. The config shape goes to **41**, carrying the five settings the fixes needed: `[tools] always_allow` (`#2996`), `[provider.roles]` (`#3007`), `[tools] script_allow` (`#3013`), `[skills] dirs` (`#3012`) and `[agent] turn_timeout_secs` (`#3015`). `doctor --repair <area>` re-probes an area and writes nothing (`#3006`); `eclipse_core::tools_view` is one registry walker behind both the CLI and the dashboard's tools pane (`#2997`); a script takes a timeout and lives in a subdirectory (`#3013`); a skill whose `requires:` cannot be met is dropped from the index (`#3012`); a cron job caps its own turns (`#3004`); a shortened tool result is replaced by its digest (`#3005`); the dashboard exports, bulk-acts and tags sessions (`#3016`); the redactor reaches tool arguments and the prompt as well as the result (`#3011`); a session records the project it ran in (`#2994`).
 

@@ -6,6 +6,43 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.2] — 2026-12-31
+
+The last two dashboard defects the 0.42.1 sweep left open. Both are presentation — a column width
+and a word — and neither needed a setting, so the config shape does not move and this build ships
+**41**.
+
+### The tools pane's NAME column stops collapsing (`#3073`)
+
+`#2997` built the pane and `#3068` themed it, but the shared name rule broke names with
+`overflow-wrap:anywhere`. That does two things at once: it lets a long word break, *and* it makes
+the cell's min-content width one character. The table is `table-layout:auto`, so the column-sizing
+algorithm was free to shrink `NAME` to its min-content and hand the freed width to the column that
+cannot shrink — and the description cell is exactly that column, because `renderTools()` gives it
+`class="prompt"` while only `#taskstable td.prompt` had a rule. At a 1693 px viewport the NAME
+column landed at 54 px and all 146 registered names wrapped: `audio_understand` drew as six stacked
+fragments, the longest name (`media_player__HassMediaPlayerUnmute`, 35 characters) as twelve lines.
+The shared rule now breaks with `break-word`, which still breaks a name that genuinely cannot fit
+without contributing to min-content sizing; `#toolstable td.name` gets a `24ch` floor and ceiling,
+the measured balance point where the description keeps its room; and `#toolstable td.prompt` is the
+rule that lets the prose beside it absorb the squeeze. No markup changed and no JavaScript changed.
+The `#3068` test keeps all three pinned — a revert to `anywhere`, or either tools-specific rule
+dropped, fails there.
+
+### The approvals pill says `smart`, as the terminal does (`#3072`)
+
+`#3045` gave the smart approval mode one word on every surface it touched (`tui/app.rs`,
+`tui/mod.rs`, `tui/view.rs`) and the web crate was not in that commit, so the dashboard's
+`#statsrow` pill still read `judged` — a second name for the mode, uppercased by CSS so it read
+like a separate thing entirely, while its own tooltip already spelled the mode `smart`. The literal
+is `smart` now, the comments above it and in `app.rs` name the pill as the terminal does, and the
+two order assertions that carried the old word in their failure text say `SMART`. No logic moved:
+`JUDGE_ATTR` still shows and hides the pill from the agent's own `approval_judge()`, so a reload
+reports what is really in force. The new
+`the_smart_approval_pill_says_smart_and_follows_the_agents_own_flag` reads the page through the
+real `index` handler both ways: the pill's text is `smart`, carries `judged` nowhere, and is hidden
+exactly while the agent is not judging.
+
 ## [0.42.1] — 2026-12-31
 
 Three of the six issues left open by the 0.41.21 sweep, plus the one gate defect they surfaced. No
