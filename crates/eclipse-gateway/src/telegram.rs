@@ -6511,6 +6511,14 @@ impl Progress {
                     // Directly under its own call. The verdict replaces nothing, so a call and its
                     // outcome are both readable a minute later.
                     Some(at) => {
+                        // `#3102`: the call under this verdict has returned, so its row reads in
+                        // the past tense — `Ran`, not `Running` — the way the terminal's does
+                        // (`#2919`). The bot was the second surface that kept the present-tense
+                        // phrase over a settled call, and `✔ ⏺ 💻 Running` with `exit 0` under it
+                        // is a row contradicting itself.
+                        if let Some(Piece::Call { words, .. }) = self.pieces.get_mut(at) {
+                            *words = eclipse_core::present::settled_words(words);
+                        }
                         let at = at + 1;
                         self.pieces.insert(at, piece);
                         for index in self.calls.values_mut() {
@@ -15422,10 +15430,11 @@ allowed_chats = [42]
             !html.contains("working out a tool call"),
             "the clock was replaced, not left above the call: {html}"
         );
+        // `#3102`: the write returned, so its row reads `Wrote index.html`.
         assert_eq!(
-            html.matches("Writing index.html").count(),
+            html.matches("Wrote index.html").count(),
             1,
-            "one call, one line: {html}"
+            "one call, one line, in the settled tense: {html}"
         );
         let lines = html.lines().count();
         assert_eq!(
@@ -15465,8 +15474,9 @@ allowed_chats = [42]
                 !text.contains("line 1") && !text.contains("br"),
                 "not one line of it reaches the chat: {text}"
             );
+            // `#3102`: a call that has a result reads in the past tense.
             assert!(
-                text.contains("Writing index.html"),
+                text.contains("Wrote index.html"),
                 "the sentence and the count are what a phone gets: {text}"
             );
         }
@@ -15934,10 +15944,56 @@ allowed_chats = [42]
             false,
         ));
         let plain = block.render(Flavour::Plain);
-        let one = plain.find("Reading one.md").expect("the first call");
+        // `#3102`: the first call has its result, so it is settled (`Read`); the second is still in
+        // flight and keeps the present tense. The order is what is under test here.
+        let one = plain.find("Read one.md").expect("the first call");
         let verdict = plain.find("1\u{2013}9 of 9 lines").expect("the verdict");
         let two = plain.find("Reading two.md").expect("the second call");
         assert!(one < verdict && verdict < two, "{plain}");
+    }
+
+    /// `#3102`: a call whose verdict has landed reads in the past tense. `#2919` made that true in
+    /// the terminal only, so the bot answered `⏺ 💻 Running` with `✔ exit 0` under it — a row
+    /// marked finished that still claimed to be running.
+    #[test]
+    fn a_settled_call_reads_in_the_past_tense_on_the_chat() {
+        let mut block = Progress::default();
+        block.apply(call_event(
+            "a",
+            "shell",
+            r#"{"command":"cargo test -p eclipse-gateway"}"#,
+        ));
+        // In flight: the present tense, because it is still running.
+        let running = block.render(Flavour::Plain);
+        assert!(running.contains("Running"), "{running}");
+        block.apply(result_event(
+            "a",
+            "shell",
+            "exit code: 0\nstdout:\nok\n",
+            false,
+        ));
+        let settled = block.render(Flavour::Plain);
+        assert!(
+            settled.contains("Ran"),
+            "a finished call says it ran: {settled}"
+        );
+        assert!(
+            !settled.contains("Running"),
+            "and never that it is still running: {settled}"
+        );
+        // The command itself is still under it, unclipped, and the verdict is still its own.
+        assert!(
+            settled.contains("cargo test -p eclipse-gateway"),
+            "{settled}"
+        );
+        assert!(settled.contains("exit 0"), "{settled}");
+        // A tool whose phrase is a noun keeps its sentence; the past tense only touches the verb.
+        let mut block = Progress::default();
+        block.apply(call_event("b", "read_file", r#"{"path":"notes.md"}"#));
+        block.apply(result_event("b", "read_file", "one\ntwo\n", false));
+        let plain = block.render(Flavour::Plain);
+        assert!(plain.contains("Read notes.md"), "{plain}");
+        assert!(!plain.contains("Reading"), "{plain}");
     }
 
     /// `#2509`: the trimmed rendering is the **fallback** now, and it still says how much it left
@@ -16014,8 +16070,9 @@ allowed_chats = [42]
             "40 steps of 300-character commentary is several messages: {}",
             frozen_halves.len()
         );
+        // `#3102`: each of these calls has a result, so its row is settled — `Read fileN.md`.
         for step in 0..40 {
-            let row = format!("Reading file{step}.md");
+            let row = format!("Read file{step}.md");
             assert_eq!(
                 chat.matches(&row).count(),
                 1,
@@ -16025,9 +16082,11 @@ allowed_chats = [42]
         }
         // And in the order the turn produced them: an append-only log is only append-only if the
         // rows a person already read are still *above* the new ones.
+        // `#3102`: every call in this loop has a result, so each row is settled — `Read fileN.md`,
+        // in the order the turn produced them.
         let mut at = 0;
         for step in 0..40 {
-            let row = format!("Reading file{step}.md");
+            let row = format!("Read file{step}.md");
             let found = chat[at..]
                 .find(&row)
                 .unwrap_or_else(|| panic!("`{row}` is out of order or missing"));
@@ -16225,8 +16284,14 @@ allowed_chats = [42]
                 text.encode_utf16().count()
             );
         }
-        for step in 0..40 {
-            let row = format!("Reading file{step}.md");
+        // `#3102`: the first call never gets a result here, so it is still in flight and keeps the
+        // present tense; every row from `c1` on has returned, so it reads `Read fileN.md`.
+        assert!(
+            texts.iter().any(|text| text.contains("Reading file0.md")),
+            "the call still in flight never reached the chat"
+        );
+        for step in 1..40 {
+            let row = format!("Read file{step}.md");
             assert!(
                 texts.iter().any(|text| text.contains(&row)),
                 "`{row}` never reached the chat"
@@ -16446,7 +16511,9 @@ allowed_chats = [42]
         ));
         let plain = block.render(Flavour::Plain);
         assert!(!plain.contains('<'), "{plain}");
-        assert!(plain.contains("\u{1F4BB} Running"), "{plain}");
+        // `#3102`: the shell call has returned, so the row reads `Ran`, not `Running`.
+        assert!(plain.contains("\u{1F4BB} Ran"), "{plain}");
+        assert!(!plain.contains("Running"), "{plain}");
         assert!(
             plain.contains("   \u{2714} exit 0 \u{00B7} 1 line"),
             "{plain}"

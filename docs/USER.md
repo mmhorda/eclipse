@@ -3776,8 +3776,8 @@ note: this session only — `--global high` writes config.toml and starts the ne
   never described says `sent as-is`.
 - **Display is this process's screen, but it has a file default.** `show` (also `full`) draws
   reasoning whole, `hide` draws none of it, `clamp 200` folds to a preview of 200 characters and
-  one ellipsis, and the default `folded` is **one summary row** — `💭 reasoning · 36 line(s) ·
-  ^T shows it all` (or `… thinking` while it is still arriving) — with no line of the block
+  one ellipsis, and the default `folded` is **one summary row** — `💭 thinking · 4210 chars ·
+  ^T shows it all` (and `thought` once the block has finished) — with no line of the block
   itself, which is the same thing `folded` means on the page. `^T` opens the block in place while
   it is still on screen. The file names the default for each surface:
   `[cli] reasoning_display = "hidden"` for the terminal and `[web] reasoning_display = "hidden"`
@@ -7064,7 +7064,7 @@ sessions" anchors on it. Turn it on by naming it in `[hooks] order` if you like 
 ### Long runs, and what the interface shows while it waits
 
 A reasoning model can think for minutes. The interface shows that work as a **folded** block — one
-summary row, `💭 reasoning · 36 line(s) · thinking · ^T shows it all`, with the count growing as
+summary row, `💭 thinking · 4210 chars · ^T shows it all`, with the count growing as
 text arrives, so a long turn reads as "still working" rather than as a wall of dim prose that has
 buried the answer. `^T` opens the reasoning that has not been printed yet; press it again to fold it
 back.
@@ -7936,7 +7936,8 @@ add form ready and its preset picker focused). Everything in the view is backed 
   ordering rule to keep in step. `Archived` is the last section, and only exists while the filter
   is on: looking at what you filed away must not move a live row.
 - **Thinking and tool calls are folded.** A reasoning model can think for a page before it says
-  anything, so `reasoning_content` arrives as one collapsed row — `💭 Thinking · 14 lines` —
+  anything, so `reasoning_content` arrives as one collapsed row — `thought · 4210 chars` (`#3101`:
+characters, the same number the terminal and the phone show) —
   opened with a click or with Enter on the row, and one block at a time. The `expand all thinking`
   control above the transcript opens every block (and changes to `collapse all thinking`), and the
   fold survives a reload: a stored session is replayed folded, because the text is in the store,

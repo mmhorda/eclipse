@@ -147,6 +147,39 @@ pub fn phrase(name: &str, arguments: &str) -> eclipse_core::present::Call {
     eclipse_core::present::call(name, arguments, None)
 }
 
+/// `#3099`: the parts of a call's phrase that a card draws separately.
+///
+/// `verb` is muted, `target` is coloured by `target_kind`, `tail` is muted again, and the row's
+/// `phrase` is the three of them joined — which is what the terminal and the chat have always
+/// printed. Emitting them separately is what lets the page style a row without keeping a table of
+/// verb prefixes, which is the table the phone had and had drifted by sixteen entries.
+///
+/// Empty strings for a phrase with no argument: a `delegate` call has no target, and a page that
+/// drew one would be inventing a span. The whole sentence is still in `phrase`, so a surface that
+/// wants one string needs nothing else.
+pub fn parts(call: &eclipse_core::present::Call) -> serde_json::Value {
+    match &call.target {
+        Some(target) => serde_json::json!({
+            "verb": target.verb,
+            "target": target.text,
+            "tail": target.tail,
+            "target_kind": target.kind.as_str(),
+        }),
+        None => serde_json::json!({
+            "verb": "",
+            "target": "",
+            "tail": "",
+            "target_kind": "plain",
+        }),
+    }
+}
+
+/// `#3102`: the same parts, for a call that is **settled** — the past-tense verb, and the target
+/// and tail unchanged because a path does not have a tense.
+pub fn settled_parts(call: &eclipse_core::present::Call) -> serde_json::Value {
+    parts(&call.settled())
+}
+
 /// The spans of a tool body, for a surface that can colour them (`#2981`).
 ///
 /// `lang` is the language the body is in — `Lang::Bash` for a `shell` command, the file's own

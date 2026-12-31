@@ -6,6 +6,70 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.7] — 2027-01-01
+
+Five defects in one seam: the sentence a tool call reads as, and who re-words it. No config key
+moves, so the config shape does not move and this build ships **41**.
+
+### The folded tool card names its argument again (`#3099`)
+
+A folded card drew only the phrase, and a `shell` call's phrase is the single word `Running` — so
+six finished shell rows read `● Running` with `exit 0 · 3 lines` beside it and the command nowhere
+but behind the fold, while an edit row read well only because its phrase carries the path. Commit
+`531d8681` made `cmd` a fallback second line for a phrase that was absent, which left `subject`
+unused and the argument off the row.
+
+Core now says which part of a phrase is the argument: `present::Target { verb, text, tail, kind }`,
+recorded by the same arm that writes the sentence, so `verb + text + tail` is the phrase itself and
+no surface re-derives it. A `shell` call's target is its command's first line, whitespace-collapsed
+— the rule the terminal already clips by (`COMMAND_FLOOR`, `#3038`). Both dashboard frames (live
+`tool_call` and the replayed row) carry `verb` / `target` / `tail` / `target_kind` beside `phrase`,
+and `calls::parts` reads them. `present::call` grew a `target` field on every arm that names an
+argument; the test `every_arm_that_names_an_argument_records_it_as_the_target` pins the invariant
+that the target is a slice of the words.
+
+### The card draws a muted verb and a coloured argument (`#3103`)
+
+The phone has split a phrase into a muted verb and a syntax-coloured target since `#160`, and the
+dashboard drew one flat colour. The page now styles what the server split — `details.tool
+.toolname .verb` in `--dim`, `t-path` in `--kind-code`, `t-str` in `--k-string`, `t-url` in `--user`,
+`plain` in the row's own text — and keeps **no prefix table**: the Android app's seventeen-entry
+`ChatStyle.VERB_PREFIXES` against core's forty-two phrases is the drift this avoids. `kind` is a
+vocabulary, not a colour; the palette is still the page's.
+
+### A settled call reads in the past tense on the page and in the chat (`#3102`)
+
+`#2919` put a finished call in the past tense in the terminal only. The page wrote the label once
+when the call arrived and never touched it again, the chat inserted its verdict under a
+still-present-tense header, and the app drew `ev.phrase` untouched — so a row marked `✓ exit 0`
+still claimed to be running. The page re-words a live card from the `tool_result` frame (the
+renderer keeps each call's `Call` by id, because the result event carries no arguments) and a
+replayed row settles from its own `state`; the chat rewrites its `Piece::Call` words through
+`present::settled_words`. The past-tense table also covers the verbs the earlier list missed
+(`Edited`, `Asked`, `Checked`, `Waiting`, `Generated` and ten more), so `Editing src/x.rs` is
+`Edited src/x.rs` once the patch returned.
+
+### Reasoning is counted in characters, once, in core (`#3101`)
+
+One thought was `12 line(s)` in the terminal (wrapped lines, so the number moved with the window),
+`1 line` on the page (raw newlines, so a paragraph that fills a 344 dp phone read as one line) and
+`4210 chars` on the phone — and a line count stalls while the block streams, where a character
+count keeps moving. `present::reasoning_size` and `present::reasoning_summary` are now the one rule:
+characters, `1.0k chars` past a thousand, `thinking` while the block is still arriving and `thought`
+once it has finished (the phone's two words, which the other two surfaces lacked). The page draws
+the sentence the server sends on the `reasoning` frame; a stored message carries its own
+`reasoning_summary`. The terminal's `line(s)` plural is gone with it.
+
+### Five registered tools had no arm in `present::call` (`#3100`)
+
+`process`, `web_search` and the three `generate_*` tools were registered and phrased by their own
+`describe_call`, which the chat passed in and the terminal and the dashboard passed as `None` — so
+a background job's row read `process` and a search read `web_search`. Five arms now mirror each
+tool's own one-liner (`Listing background jobs`, `Waiting for background job job-7`, `Searching the
+web for \"basalt lanes\"`, `Generating an image (qwen-image-2.1, portrait): a warm kitchen at dawn`).
+The guard test that let this class through asserted only "no brace, not empty, not JSON" — which
+`Call::new(icon, name)` satisfies — so it now also asserts the words differ from the tool id.
+
 ## [0.42.6] — 2026-12-31
 
 Two dashboard defects on the pane you read and the page you sign in through. No config key moves,
