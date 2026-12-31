@@ -17,6 +17,14 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.8**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). A repair to 0.42.7, which shipped `#3099`
+  and `#3103` wired but not drawn: `drawCallLabel` appended the muted verb, the coloured target and
+  the tail and then rewrote `host.textContent = phrase` whenever `phrase !== verb + target + tail`
+  — which is the normal case for a `shell` call, whose phrase is only its verb. The guard is gone,
+  so the folded card names its command and colours it; the shipped page was reproduced failing under
+  `node` and the guard test now asserts the drawn text rather than the source. Config shape
+  unchanged: **41**.
 - **0.42.7**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). One seam, five defects: the sentence a
   tool call reads as, and who re-words it. Core now says which part of a phrase is the argument
@@ -273,6 +281,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.8** | A repair to 0.42.7: `drawCallLabel` overwrote the coloured spans it had just drawn whenever `phrase !== verb + target + tail`, which is every `shell` row, so the folded card went back to a bare `Ran` (`#3099`, `#3103`) — config shape does not move (**41**) |
 | **0.42.7** | Five defects in the call row. Core records the phrase's argument as `present::Target`, so a folded card names its command again (`#3099`) and the dashboard styles a muted verb beside a coloured target with no prefix table of its own (`#3103`); a settled call reads in the past tense on the page, in the chat and in the card (`#3102`); reasoning is counted in characters once in core, `thinking` then `thought` (`#3101`); and `process`, `web_search` and the three `generate_*` tools have a phrase instead of their bare id (`#3100`) — config shape does not move (**41**) |
 | **0.42.6** | Three dashboard fixes. A legacy `.msg.tool` rule outranked `details.tool` and its `border-radius:0` plus left rule won on every tool card — the rule is gone and the card takes the phone's folded geometry (`#3093`); the model pill stops naming the session you just left on a blank pane (`#3092`); and the sign-in page wears the dashboard's and Android's login theme (`#3094`) — config shape does not move (**41**) |
 | **0.42.5** | The dashboard's tool card becomes the phone's card: a phrase line over the tool name, the verdict beside it, and the copy glyph on the header row (`#3085`); the glyph copies the raw arguments the row was built from rather than the summary the header drew, and the session menu's copy control is the mark alone (`#3088`); and `-delete`/`--delete` are read as their own token, so `gh pr merge … --delete-branch` no longer parks a turn on the approval card (`#3089`) — config shape does not move (**41**) |
@@ -349,6 +358,13 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.42.8 is released**: a repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn
+— `drawCallLabel` appended the muted verb, the coloured target and the tail and then rewrote
+`host.textContent = phrase` whenever `phrase !== verb + target + tail`, which is the normal case for
+a `shell` call whose phrase is only its verb, so the folded card went back to a bare `Ran` with one
+flat colour. The guard is gone and the row names its command again. No config key moves, so the
+config shape does not move and this build ships **41**.
 
 **0.42.7 is released**: five defects in one seam — the sentence a tool call reads as, and who
 re-words it. Core records the phrase's argument as `present::Target`, so a folded card names its

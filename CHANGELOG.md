@@ -6,6 +6,39 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.8] — 2027-01-01
+
+A repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn. No config key moves, so
+the config shape does not move and this build ships **41**.
+
+### The card's parts are the row (`#3099`, `#3103`)
+
+`drawCallLabel` appended the muted verb, the coloured target and the tail — and then ran
+
+```js
+if (phrase && phrase !== whole) host.textContent = phrase;
+```
+
+where `whole` was `verb + target + tail`. That guard was written for the case of a caller sending
+parts that disagree with its phrase, but a `shell` call's phrase is **only** its verb: the command is
+in `block`, which is the whole point of `#3099`. So `phrase !== whole` was true for exactly the rows
+the issue was about, the guard fired every time, and the row went back to a bare `● Ran` with the
+command behind the fold — and with one flat colour, because `textContent` had just wiped the spans
+`#3103` had drawn.
+
+The guard is gone: when the server sent a `target`, the parts are the row. The no-target path — an
+older gateway, a stored row from before — still falls back to the phrase as one run of text.
+
+The test that was supposed to catch this asserted the source *contains* the drawing calls, which it
+did — through a function whose last statement erased them. The guard is now stated on the body: no
+`textContent` assignment after `host.append(targetSpan(...))`, and no `phrase !== whole`. It was
+watched failing against the 0.42.7 page and passing against this one; the drawn text was
+additionally run under `node` with a small DOM shim, which is what reproduced the reported screenshot
+(`shell row -> "Ran" []` before, `"Ran cd /mnt/sandbox/projects/eclipse && gh release download"
+[ 'verb', 't-plain' ]` after). `approving_an_ask_tool_in_the_ui_runs_it` also asserts the frame
+carries `verb` / `target` / `target_kind`, so a server that stopped sending them fails here rather
+than silently reverting to the flat phrase.
+
 ## [0.42.7] — 2027-01-01
 
 Five defects in one seam: the sentence a tool call reads as, and who re-words it. No config key
