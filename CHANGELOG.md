@@ -4,6 +4,172 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [0.42.11] — 2027-01-01
+
+An audit sweep, a cache repair, and no config key moved. Three merged batches close **29** audit findings — nine in the runtime's turn loop (`#3114`, `#3115`, `#3116`, `#3117`, `#3118`, `#3119`, `#3120`, `#3121`, `#3122`), ten across flares, redaction, the channel contract and delivery (`#3134`, `#3135`, `#3136`, `#3151`, `#3152`, `#3153`, `#3162`, `#3163`, `#3207`, `#3208`), and ten in the risk classifier, the sudo path, the verify gate, cgroup reaping, ComfyUI cancellation and the config migration (`#3113`, `#3123`, `#3125`, `#3126`, `#3145`, `#3195`, `#3197`, `#3202`, `#3206`, `#3216`) — and `#3245` repairs the last three turns of a capped run, which were throwing the whole KV prefix cache away three times in a row. No shape step happens here; the config shape does not move, and this release ships **42**.
+
+### A queued call can be cancelled before it takes a permit (`#3114`)
+
+The per-call cancel flag was registered *after* `gate.acquire().await`, so a call queued behind the
+semaphore had no entry for a front's `×` to name: the request answered 404, the `NotStarted` check
+could not be reached for a queued call, and the call ran as soon as a permit freed. Registration
+moves above the acquire and the flag is read before the dispatch.
+
+### A call the person stopped is not the model looping (`#3115`)
+
+The four loop guards — identical-call streak, cycle, poll rate, stall count — counted a call the
+user stopped with its own `×`. Two cancellations at `max_identical_tool_calls = 1` ended the run
+blaming "the model is looping rather than working" for calls the person stopped. A cancelled
+outcome is now skipped before the guards see it.
+
+### A cancelled replayed call keeps its column when a hook stops the run (`#3116`)
+
+`resume_tool_calls`' two early exits out of the outcome hooks stored the row with
+`set_tool_outcome(is_error)`, dropping the `#3087` `cancelled` column, and told the model "the call
+ran" about a call that never finished. Both arms branch on `outcome.cancelled` now and keep the
+cancelled sentence.
+
+### A call whose outcome was recorded is never run again (`#3117`)
+
+A pending approval row whose `tool_outcomes` row already existed was answered with a synthetic
+`tool_result`, and the spent `#2993` intent row was left in `approvals` for good — so
+`eclipse approve <session> --list` kept offering a call that had already run.
+
+### A timed-out turn closes its calls through the approvals table too (`#3118`)
+
+`close_dangling_calls` closed a timed-out turn's calls in the transcript without clearing their
+intent rows, contradicting its own "nothing is pending".
+
+### A stale default pin on a chain without it is not the default route (`#3119`)
+
+`route_is_default(Some(name))` answered `true` on the name alone, without asking whether the agent
+still holds a route by that name. A stale pin naming `default` after the config moved the lane onto
+a chain without it made `advertised_context_window_for` return `[context] window_tokens` for a route
+that is not `[provider]`, while `pin_probe_target` resolved the same pin to the chain head.
+
+### An overflow recovery survives the schema cost being counted only after the refusal (`#3120`)
+
+The overflow saving was measured across two scales: a run starting with `context_budget() == 0`
+measured the refused request with `spec_tokens = 0`, then `#2618` refreshed `spec_tokens` to the
+real schema cost once recovery lowered a window, so `after` carried the schemas and `before` did
+not — a recovery that really did halve the history was aborted for "a forced compaction could not
+make it measurably smaller". Both sides are measured message-only with the current schema block
+added to both (`overflow_shrank`), and `spec_tokens` now charges the caller's own tool definitions
+that ride the same request.
+
+### A summary request is retrimmed when the note puts it over the rail (`#3121`)
+
+`cap_summary` never re-checked the assembled request against the rail after the compiled note and
+the `sight` describe pass landed, so an overrun went to `provider.chat` as it stood, was refused,
+and the turn answered with `Cap::fallback` instead of its summary. It runs the same bounded
+`retrim_for_overflow` loop `drive` does.
+
+### A cancel while the turn hook awaits keeps the answer (`#3122`)
+
+A stop that landed while `hooks.model_turn_finished` awaited dropped the reply the model had
+already given: the turn had finished, its stats were emitted, the prose was on screen.
+`store_partial_reply` stores it now, the finished reply preferred over the streamed deltas.
+
+### A `×` on a flares card reaches the call it names (`#3134`, `#3135`, `#3136`)
+
+The run answered `scope.run.cancel` instead of the call's own flag, so a per-call cancel never set
+the run's token, the child ran to completion and the ledger closed `done` (`#3135`). The cancel
+watcher is a spawned task and only `watch.abort()` after the await stopped it — which a dropped
+future never reaches, and being dropped is the one way a cancelled tool call ends: `watch_cancel`
+returns a `WatchGuard` whose `Drop` aborts it (`#3134`). And `execute`'s doc claimed no
+`tokio::spawn` appears in it, hiding the one task that outlives the future (`#3136`).
+
+### A percent-encoded credential is not a leak (`#3151`, `#3152`, `#3153`)
+
+`between_forward`, `between_back` and `quoteless` stepped over literal quotes but not `%22`/`%27`,
+and a quote closes a value — so a percent-encoded quoted credential ended the walk at the escape and
+leaked in the clear (`#3152`). `gap` knew the literal blanks only, so `api_key%20%3D%20…` never
+reached its separator, and the `%20` walk ran after `quoteless`, leaving the quote outside the value
+(`#3151`). The password branch scanned raw bytes only, so `%26` — the `&` that ends a query
+parameter — did not stop it and a URL-encoded query swallowed every parameter behind the password
+into one marker (`#3153`).
+
+### A lane turn says which chat it was for (`#3162`, `#3163`)
+
+`Outbound::ignore` was documented as "`true` when a reply is given", the opposite of what
+`from_stdout` does (`#3162`). `LaneTurn` had no field for the chat and thread the process asked
+for, so cross-chat routing was parsed and dropped; and a blank `{"reply": ""}` came back as
+`Some("")`, sending an empty message and skipping the turn the question was owed (`#3163`).
+
+### A delivered card has to be a path inside the workspace (`#3207`, `#3208`)
+
+`marker()` checked only "not empty", so a relative path and a traversal were stripped out of the
+prose, counted as a delivered card and written to `delivered.txt` verbatim (`#3207`). And
+`record_delivered` wrote any path a reply named into `delivered.txt`, while the read routes grant
+access to a path on that list — so a prompt-injected reply could make `/etc/passwd` or
+`~/.ssh/id_rsa` fetchable through the dashboard; system trees and the hidden roots the web route
+refuses by name are refused at the record too (`#3208`).
+
+### A glued shell payload and a forced refspec are read behind the shell's own syntax (`#3126`, `#3123`)
+
+`shell_payload` matched the dash on the raw word, so a quote or backslash the shell strips first
+hid the glued head: `bash '\-c"rm -rf build"'` read its payload as `-rf build` and `danger()`
+answered `None`. `forced_refspec` compared words raw too, so `/usr/bin/git push origin +main`,
+`\git push`, `git 'push'` all missed and ran with no approval card (`#3123`): `basename` for the
+program, `unescape` for the rest.
+
+### A sudo password is only cached once the retry actually ran (`#3125`, `#3113`)
+
+The password was cached before the retry was built, so `build_command` refusing `sudo -S -p ''`
+under `shell_allowlist` left an unverified password in `secrets` for the session (`#3125`). And
+`sudo_can_take_stdin_alone` treated double quotes as inert content, so `sudo id "$(cat >&2)"` ran
+the substitution and printed the plaintext password: only single quotes are inert now, and an
+unclosed quote fails closed (`#3113`).
+
+### The approval card names the file the recipe came from (`#3197`, `#3195`)
+
+`verify_gate` named `<project>/.eclipse/environment.json` in every card, whatever was actually
+loaded — the loaded path is threaded through `approved` / `approved_build` / `ask` now, and a
+recipe that did not run leaves the run held to nothing (`#3195`), the four `budget` fields
+committed in the `Ok(report)` arm of the `spawn_blocking` match rather than before the spawn.
+
+### A render future dropped mid-job still cancels and hands the card back (`#3202`)
+
+A generation future dropped mid-render left the job running on ComfyUI and the render card held
+for good: `JobCancelGuard` sends `/interrupt` and `/queue delete` from its `Drop`, and `HookGuard`
+runs the post-render hand-back, both disarmed on normal completion.
+
+### The shrink order the module header states is the one the code takes (`#3206`)
+
+The header claimed resolution is lowered before quality while `shrink` steps JPEG quality down at
+`MAX_EDGE` first. The header matches the code, and a test reads both out of the same source.
+
+### A leaf the async wait gave to the reaper is not reaped twice (`#3216`)
+
+`Drop` started a second `cgroup-reap` thread for a leaf `wait_empty_and_remove_async` had already
+handed to the reaper, and spent an extra 25 ms of blocking sleep doing it.
+
+### A baseline is written where it is never seen half-written (`#3145`)
+
+`config/migrate.rs` wrote the baseline with a truncating `std::fs::write`; it goes through
+`write_file_atomically` now.
+
+### The last three turns of a run keep the prefix cache they built (`#3245`)
+
+A 200-turn run held a 99.6% prefix hit rate and lost it on turns 199, 200 and 201 — 7.9%, 7.8% and
+2.1%, three back-to-back full-context prefill passes — because two mutations hit the one message a
+provider's KV cache is anchored on.
+
+The budget note was spliced into `messages[0]`. It now rides at the **tail** of the request as an
+ephemeral message: appended to the last `user` row when there is one (a second consecutive `user`
+turn is what strict alternating templates refuse), else a `user` row of its own, never a trailing
+`system` row — which templates reject or hoist back to index 0 — and never stored.
+
+And `cap_summary` sent `&[]`, stripping the ~12.5K tokens of tool schemas off the front of the
+prompt. `ChatProvider` gains a defaulted `supports_tool_choice_none()`; `OpenAiProvider` answers it
+from the profile's `supports_tools` and `tool_choice` and the model's `Feature::ToolChoice`
+capability row. When it is true the summary sends the run's own `specs` beside a
+`ToolChoice::None` patch, so the prefix matches every earlier turn; the schema cost is charged to
+`plan_windows` and to both `request_tokens` measurements so the `#3121` refit stays honest. An
+endpoint that answers that with a 400 naming `tool_choice` gets one tool-less retry, and the
+summary reply still reads `content` alone, so a backend that ignores the field cannot run a tool
+call on the turn the cap stopped.
+
 ## [0.42.10] — 2027-01-01
 
 A route's flare lane count now comes from the profile that serves the backend rather than from the profile's name (`#3238`), and `[provider]` can state one of its own. Six defects around `[provider.roles]` (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`) are fixed with it. No shape step above is repeated here; the release ships **42**.
