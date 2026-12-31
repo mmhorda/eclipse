@@ -14,6 +14,11 @@
 pub const MAX_FILES: usize = 8;
 
 /// The path a line delivers, if it is a delivery line.
+///
+/// `#3207`: the marker is documented as `MEDIA:/absolute/path` and the check was only "not empty",
+/// so `MEDIA:foo/bar.png` and `MEDIA:../../etc/passwd` were stripped out of the prose, counted as
+/// delivered cards and appended to `delivered.txt` verbatim. A path that is not absolute is not
+/// this rule's business, and one that climbs is not a file the reply was handed.
 fn marker(line: &str) -> Option<String> {
     let rest = line.trim().strip_prefix("MEDIA:")?.trim();
     let path = rest
@@ -21,7 +26,20 @@ fn marker(line: &str) -> Option<String> {
         .trim_matches('"')
         .trim_matches('\'')
         .trim();
-    (!path.is_empty()).then(|| path.to_string())
+    if path.is_empty() {
+        return None;
+    }
+    let parsed = std::path::Path::new(path);
+    if !parsed.is_absolute() {
+        return None;
+    }
+    if parsed
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path.to_string())
 }
 
 /// One pass, one rule (`#1050`): which paths are delivered, and which lines said so. `files` and
@@ -89,6 +107,37 @@ pub fn strip(text: &str) -> String {
 /// addition to the roots. One line per path, as the reply wrote it.
 pub const DELIVERED_FILE: &str = "delivered.txt";
 
+/// `#3208`: whether a path a reply names is one the store must not treat as a delivery.
+///
+/// The marker is the permission for one file, and the read routes grant that permission on the
+/// store's word — so a reply that a prompt injection wrote could hand over anything the process can
+/// read: `/etc/passwd`, `/proc/self/environ`, `~/.ssh/id_rsa`. The web route refuses the hidden
+/// roots and `.env*` by name; this is the same list read at the other end, where the record is
+/// made, plus the system trees no render lane ever writes to.
+fn is_sensitive_path(path: &std::path::Path) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run", "/var/lib",
+    ];
+    if SYSTEM.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    // `default_hidden_paths` is the list the read route refuses (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+    // `~/.hermes`), read here so the two ends cannot disagree about what a secret tree is. The
+    // entries are written with a `~`, so they are expanded before the comparison — an unexpanded
+    // `~/.ssh` starts with nothing a real path begins with, and the check would pass everything.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    crate::config::default_hidden_paths().iter().any(|root| {
+        let root = match root.strip_prefix("~") {
+            Ok(rest) => match &home {
+                Some(h) => h.join(rest),
+                None => return false,
+            },
+            Err(_) => root.clone(),
+        };
+        path.starts_with(&root)
+    })
+}
+
 /// Record every path `text` delivers, in `dir`, skipping the ones already recorded.
 ///
 /// A reply with no `MEDIA:` line records nothing and does not create the file. A failure here is
@@ -99,6 +148,9 @@ pub fn record_delivered(dir: &std::path::Path, text: &str) -> std::io::Result<()
     let fresh: Vec<String> = files(text)
         .into_iter()
         .filter(|path| !known.contains(path))
+        // `#3208`: a path the read routes must never serve is not recorded, so the marker cannot
+        // be used to make a secret file fetchable.
+        .filter(|path| !is_sensitive_path(std::path::Path::new(path)))
         .collect();
     if fresh.is_empty() {
         return Ok(());
@@ -232,5 +284,60 @@ mod tests {
         assert_eq!(files(twice), vec!["/tmp/a.mp3"]);
         let many: Vec<String> = (0..20).map(|i| format!("MEDIA:/tmp/{i}.png")).collect();
         assert_eq!(files(&many.join("\n")).len(), MAX_FILES);
+    }
+
+    /// `#3207`: the marker is documented as `MEDIA:/absolute/path`, and the check was only "not
+    /// empty" — so a relative path and a traversal were stripped out of the prose, counted as a
+    /// delivered card and appended to `delivered.txt` verbatim.
+    #[test]
+    fn a_marker_that_is_not_an_absolute_path_is_not_a_delivery() {
+        assert!(
+            files("MEDIA:foo/bar.png").is_empty(),
+            "a relative path is not the marker's shape"
+        );
+        assert!(
+            files("MEDIA:../../etc/passwd").is_empty(),
+            "nor is one that climbs out of where it came from"
+        );
+        assert!(
+            files("MEDIA:/tmp/../etc/passwd").is_empty(),
+            "an absolute path that still climbs is not a delivered file"
+        );
+        // The unchanged control: the marker's own shape still delivers, and stays in the prose
+        // when it is not a path at all.
+        assert_eq!(files("MEDIA:/tmp/clip.mp4"), vec!["/tmp/clip.mp4"]);
+        let text = "Here it is.\nMEDIA:foo/bar.png\nThat is all.";
+        assert!(
+            strip(text).contains("MEDIA:foo/bar.png"),
+            "a line that delivers nothing is left where the reader can see it"
+        );
+    }
+
+    /// `#3208`: `record_delivered` wrote any path a reply named into `delivered.txt`, and the read
+    /// routes grant access to a path on that list — so a prompt-injected reply could make
+    /// `/etc/passwd` or `~/.ssh/id_rsa` fetchable through the dashboard.
+    #[test]
+    fn a_secret_or_system_path_is_never_recorded_as_a_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        record_delivered(
+            dir.path(),
+            "MEDIA:/etc/passwd\nMEDIA:/proc/self/environ\nMEDIA:/render/out/clip.mp4\n",
+        )
+        .unwrap();
+        assert_eq!(
+            delivered(dir.path()),
+            vec!["/render/out/clip.mp4"],
+            "a system path is not a delivery the read route may serve"
+        );
+        // The hidden roots the web route refuses by name are refused here too, and the comparison
+        // is on the expanded path — `~/.ssh` written as `~` starts with nothing a real path does.
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let ssh_key = home.join(".ssh/id_rsa");
+        record_delivered(dir.path(), &format!("MEDIA:{}", ssh_key.display())).unwrap();
+        assert_eq!(
+            delivered(dir.path()),
+            vec!["/render/out/clip.mp4"],
+            "a key under `~/.ssh` is not recorded"
+        );
     }
 }

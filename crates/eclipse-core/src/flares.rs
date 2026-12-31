@@ -720,8 +720,16 @@ impl Tool for FlareTool {
             run: &run,
             armed: true,
         };
+        // `#3135`: the cancel this run answers to is **this call's** flag, resolved the way
+        // `delegate` resolves its child's (`#3087`): a `×` on a flares card must stop this run and
+        // leave the rest of the batch going, and a per-call cancel never sets `scope.run.cancel`.
+        // The run's own token is the fallback for a call that has none registered.
+        let call_cancel = scope
+            .call_id
+            .and_then(|id| scope.run.calls.get(id))
+            .unwrap_or_else(|| scope.run.cancel.clone());
         let mut result = self
-            .execute(&run, &jobs, merge, worktrees.as_ref(), &scope.run.cancel)
+            .execute(&run, &jobs, merge, worktrees.as_ref(), &call_cancel)
             .await;
 
         // `#757`: committing and merging shell out to `git` as well. Bounded per call now, but a
@@ -761,7 +769,7 @@ impl Tool for FlareTool {
         // one, so `run_state` was told `false` and closed these runs `partial` or `failed`.
         let state = run_state(
             &result.lines,
-            scope.run.cancel.is_cancelled() || result.cancelled_by_store,
+            call_cancel.is_cancelled() || result.cancelled_by_store,
         );
         let _ = self.store.finish_flare_run(
             &run,
@@ -1002,8 +1010,11 @@ impl FlareTool {
     /// Start every job, in the lead's order, under the run's caps.
     ///
     /// One future per lane, `join_all`ed: a lane is a serial queue on one server, so concurrent
-    /// lanes are concurrent *servers*. That is why no `tokio::spawn` appears here — everything
-    /// lives in the tool call that asked for it, and a cancelled call drops the futures.
+    /// lanes are concurrent *servers*. Every child future lives in the tool call that asked for it,
+    /// and a cancelled call drops them — but there is one `tokio::spawn` in here, and the doc that
+    /// said there was none was wrong (`#3136`): [`watch_cancel`] spawns a polling task per job to
+    /// read the ledger's cancel row, and it is ended by the [`WatchGuard`]'s `Drop` (`#3134`), not
+    /// by the code after the `.await` — which a dropped future never reaches.
     async fn execute(
         &self,
         run: &str,
@@ -1278,13 +1289,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(200);
 /// Stop a child when either source says so: the parent's token (Esc, `#171`) or the store's flag
 /// (`flares cancel` in another process, `#554`). The flag is polled because it is a row, and a row
 /// cannot notify a process that is not looking at it.
-fn watch_cancel(
-    parent: Cancel,
-    child: Cancel,
-    store: SessionStore,
-    run: String,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn watch_cancel(parent: Cancel, child: Cancel, store: SessionStore, run: String) -> WatchGuard {
+    let handle = tokio::spawn(async move {
         loop {
             if parent.is_cancelled() || matches!(store.flare_cancel_requested(&run), Ok(true)) {
                 child.cancel();
@@ -1292,7 +1298,30 @@ fn watch_cancel(
             }
             tokio::time::sleep(CANCEL_POLL).await;
         }
-    })
+    });
+    WatchGuard(handle)
+}
+
+/// `#3134`: the polling task a job's cancel watcher spawns, and the guard that ends it.
+///
+/// `watch.abort()` after the child used to be the only thing that stopped this task, and the one
+/// way the child's future has of ending is being **dropped** — the runtime cancels a run by
+/// `tokio::select!` — which skips everything after the `.await`, including that `abort()`. The
+/// task then polled `flare_cancel_requested` every `CANCEL_POLL` until the process exited. A
+/// `Drop` guard is the piece of this a dropped future cannot skip; the abort is idempotent, so an
+/// explicit `abort()` on the way out is still safe.
+struct WatchGuard(tokio::task::JoinHandle<()>);
+
+impl WatchGuard {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Record one child's row in the ledger.
@@ -3239,5 +3268,105 @@ for line in sys.stdin:
         // A drop nobody cancelled is a partial run, and a real cancel still says so.
         assert_eq!(run_state(&[done, dropped.clone()], false), "partial");
         assert_eq!(run_state(&[dropped], true), "cancelled");
+    }
+
+    /// `#3135`: the flares run answered `scope.run.cancel` instead of **this call's** flag, so a
+    /// `×` on a flares card (`#3087`) reached nothing: the run had its own token and a per-call
+    /// cancel never sets it. The child ran to completion after the person had stopped it.
+    #[tokio::test]
+    async fn a_per_call_stop_of_flares_ends_the_run_and_leaves_the_runs_own_token_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(&["should not be asked"]);
+        let (tool, store) = harness(dir.path(), Arc::clone(&provider), FlaresConfig::default());
+        let scope = crate::tools::RunScope::new("lead");
+        // The loop registers a call before dispatching it; this is that registration.
+        let _guard = scope.calls.register("call-flares");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: Some("call-flares"),
+            authority: Default::default(),
+        };
+        assert!(
+            scope.calls.cancel("call-flares"),
+            "the card's `×` names the call, not the run"
+        );
+
+        let text = tool
+            .call_scoped(json!({"jobs": [{"prompt": "one"}]}), &call)
+            .await
+            .unwrap();
+        assert!(
+            text.contains("0 of 1 finished"),
+            "the stopped call did not run its child: {text}"
+        );
+        assert!(
+            provider.offered.lock().unwrap().is_empty(),
+            "no model request was made for a call a person stopped"
+        );
+        assert!(
+            !scope.cancel.is_cancelled(),
+            "the rest of the batch is not taken down with the one call"
+        );
+        let run = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(
+            run.state, "cancelled",
+            "and the ledger says the run was stopped, not that it finished"
+        );
+        assert!(
+            store.flares_of(&run.id).unwrap().is_empty(),
+            "a stopped job has no child session to open"
+        );
+    }
+
+    /// `#3134`: the cancel watcher is a spawned task, and the only thing that stopped it was
+    /// `watch.abort()` after the await — which a dropped future never reaches, and a dropped future
+    /// is the one way a cancelled tool call ends. The guard's `Drop` aborts it now, so a watcher
+    /// whose run is over stops arming the child it was watching.
+    #[tokio::test]
+    async fn a_cancelled_watch_cancel_does_not_outlive_the_future_that_spawned_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let parent = Cancel::new();
+        let child = Cancel::new();
+        {
+            let _watch = watch_cancel(
+                parent.clone(),
+                child.clone(),
+                store.clone(),
+                "run-under-test".to_string(),
+            );
+            // Exactly what `select!` does to a cancelled call: the future, and everything it
+            // holds, is dropped here.
+        }
+        // Well past `CANCEL_POLL`: a watcher still alive would have seen the parent's flag and
+        // armed the child by now.
+        tokio::time::sleep(CANCEL_POLL * 4).await;
+        parent.cancel();
+        tokio::time::sleep(CANCEL_POLL * 4).await;
+        assert!(
+            !child.is_cancelled(),
+            "the watcher's task went with the future that spawned it"
+        );
+
+        // The other side: a watcher that is still held does arm the child from the parent's flag.
+        let parent = Cancel::new();
+        let child = Cancel::new();
+        let watch = watch_cancel(
+            parent.clone(),
+            child.clone(),
+            store,
+            "run-under-test".to_string(),
+        );
+        parent.cancel();
+        for _ in 0..40 {
+            if child.is_cancelled() {
+                break;
+            }
+            tokio::time::sleep(CANCEL_POLL / 4).await;
+        }
+        assert!(child.is_cancelled(), "a live watcher still stops its child");
+        watch.abort();
     }
 }

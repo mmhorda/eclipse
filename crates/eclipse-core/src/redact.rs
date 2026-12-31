@@ -282,8 +282,11 @@ fn json_escape_ending_at(b: &[u8], k: usize) -> bool {
 fn between_forward(b: &[u8], mut k: usize) -> usize {
     const PLAIN: &[u8] = b" \t\"'\\\r\n";
     loop {
-        let escaped =
-            pct_byte(b, k).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+        // `#3152`: `%22` and `%27` are the quotes a URL encode leaves, and a quote ends a value
+        // (`closes_value`), so a quoted credential in a percent-encoded string stopped the walk at
+        // the escape and leaked. The same escape the literal bytes take.
+        let escaped = pct_byte(b, k)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''));
         if escaped {
             k += 3;
         } else if fold_escape(b, k) {
@@ -306,7 +309,7 @@ fn between_back(b: &[u8], mut k: usize) -> usize {
     const PLAIN: &[u8] = b" \t\"'\\\r\n";
     loop {
         let escaped = escape_ending_at(b, k)
-            .is_some_and(|(_, byte)| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+            .is_some_and(|(_, byte)| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''));
         if escaped {
             k -= 3;
         } else if k >= 2 && fold_escape(b, k - 2) {
@@ -653,7 +656,12 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
             k += 1;
         }
         if matches!(b.get(k), Some(b'"' | b'\'')) {
-            k += 1;
+            return k + 1;
+        }
+        // `#3152`: a quote a URL encode left (`%22`, `%27`) ends a value exactly as the literal one
+        // does, so the same step is taken over the three bytes.
+        if pct_byte(b, k).is_some_and(|byte| matches!(byte, b'"' | b'\'')) {
+            k += 3;
         }
         k
     };
@@ -669,6 +677,14 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         loop {
             if fold_escape(b, k) {
                 k += 2;
+                continue;
+            }
+            // `#3151`: `%20` is the blank a URL encode leaves, and `gap` only knew the literal
+            // bytes — so `api_key%20%3D%20abcdef` never reached its separator and
+            // `token=%20"abcdef"` stopped at the escape. Folded in here, where every other blank
+            // is read, so the step is taken on the way to a name, a separator and a value alike.
+            if pct_byte(b, k).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+                k += 3;
                 continue;
             }
             let next = run(b, k, blank);
@@ -690,15 +706,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         return None;
     }
     j = sep;
+    // `#3151`: the quote is read **before** the `%20` walk now, so `token=%20"abcdef"` loses both
+    // its blank and its opening quote. The walk used to run first, which left the quote outside the
+    // value: the run began at `"`, stopped on it, and the credential went out in the clear.
     j = quoteless(b, gap(b, j));
-    // `#2105`: a query value that survived a URL encode spells the space after `=` as `%20`, so
-    // the value began at the escape and read as the empty run in front of it —
-    // `?token=%20abcdef…` redacted nothing at all.
-    while pct_byte(b, j).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
-        j += 3;
-        // `#2796`: a fold escaped behind the `%20` is the same blank.
-        j = gap(b, j);
-    }
     // A password is a password whatever it looks like: `hunter2` and `Sup3r$ecret!` are the shapes
     // a `cat .env` actually produces, and both were missed because the value was scanned as a
     // base64url run (the `$` and `!` ended it after five characters) and then held to a twelve
@@ -727,15 +738,35 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
         )
     };
     let mut end = if password {
+        // `#3153`: this branch scanned raw bytes only, so `%26` — the `&` that ends a query
+        // parameter — did not stop it and a URL-encoded query swallowed every parameter behind the
+        // password into the one marker. It is a byte walk now, the rule `#1533` put on the other
+        // branch: a `%XX` that stands for a byte ending a value ends the run, one that stands for
+        // anything else is three bytes of the value.
         let mut end = j;
-        loop {
-            end = run(b, end, not_a_separator);
+        while end < b.len() {
+            // The escape is read **before** the byte, because `%` is itself a byte a password may
+            // carry (`not_a_separator` accepts it) and a walk that stepped over the `%` lost the
+            // three-byte escape behind it — `abc%26next=1` was swallowed whole.
+            let escaped = pct_byte(b, end);
+            if let Some(byte) = escaped {
+                if closes_value(byte) {
+                    break;
+                }
+                end += 3;
+                continue;
+            }
+            if not_a_separator(b[end]) {
+                end += 1;
+                continue;
+            }
             // `#2189`: `{"password": "a\/bcdef"}` is one value with a slash in it, and the run used
             // to stop on the backslash — the value was cut short and only its prefix redacted.
-            match (b.get(end), b.get(end + 1)) {
-                (Some(b'\\'), Some(b'/')) => end += 2,
-                _ => break,
+            if b[end] == b'\\' && b.get(end + 1) == Some(&b'/') {
+                end += 2;
+                continue;
             }
+            break;
         }
         end
     } else {
@@ -1879,5 +1910,62 @@ mod tests {
             "q%2Dapi_key=abcdef0123456789",
             "q%2Dapi_key=[redacted:api_key]",
         );
+    }
+
+    /// `#3152`: `%22` and `%27` are the quotes a URL encode leaves, and a quote ends a value
+    /// (`closes_value`) — so `Authorization%3A%20Bearer%20%22abcdef0123456789%22` stopped the walk
+    /// at the escape, read an empty token, and leaked the credential in the clear.
+    #[test]
+    fn a_percent_encoded_quote_does_not_end_the_walk_before_the_value() {
+        fires(
+            "Authorization%3A%20Bearer%20%22abcdef0123456789%22",
+            "Authorization%3A%20Bearer%20%22[redacted:bearer-token]%22",
+        );
+        fires(
+            "Authorization%3A%20%22Bearer%20abcdefgh%22",
+            "Authorization%3A%20%22Bearer%20[redacted:bearer-token]%22",
+        );
+        fires(
+            "api_key%3D%22abcdef0123456789%22",
+            "api_key%3D%22[redacted:api_key]%22",
+        );
+        // A single quote is the same quote, and an unchanged control keeps the rule honest: a
+        // value that is a bare word is still left alone.
+        fires(
+            "token=%27abcdef0123456789%27",
+            "token=%27[redacted:token]%27",
+        );
+        passes("api_key=%22the_value%22");
+    }
+
+    /// `#3151`: `gap` knew the literal blanks only, so `api_key%20%3D%20…` never reached its
+    /// separator, and the `%20` walk ran *after* `quoteless` — leaving the quote outside the value,
+    /// where the run stopped on it and leaked. Both are folded into `gap` now.
+    #[test]
+    fn a_percent_encoded_blank_is_the_blank_it_stands_for() {
+        fires(
+            "token=%20%22abcdef0123456789%22",
+            "token=%20%22[redacted:token]%22",
+        );
+        fires(
+            "api_key%20%3D%20abcdef0123456789",
+            "api_key%20%3D%20[redacted:api_key]",
+        );
+        // The unchanged control: a `%20` where a name has no separator after it is still nothing.
+        passes("api_key%20is%20a%20word");
+    }
+
+    /// `#3153`: the password branch scanned raw bytes only, so `%26` — the `&` that ends a query
+    /// parameter — did not stop it, and a URL-encoded query swallowed every parameter after
+    /// the password into the one marker. The rule `#1533` put on the other branch applies here.
+    #[test]
+    fn a_percent_encoded_delimiter_ends_a_password_run() {
+        fires(
+            "https://example.com/?password=hunter2%26next=1",
+            "https://example.com/?password=[redacted:password]%26next=1",
+        );
+        // The unchanged control: a `%XX` that is part of the value still is part of it — `%2F` is
+        // a `/`, and a password keeps its slashes, so the whole run is the one marker.
+        fires("password=hunter2%2Ftail", "password=[redacted:password]");
     }
 }
