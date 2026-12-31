@@ -15441,7 +15441,8 @@ mod tests {
         );
         // The three call sites that used to do their own thing go through it.
         assert!(
-            page.contains("const ok = await copyText(text);"),
+            page.contains("const copy = copyButton((lang.textContent || 'code') + ' block: copy',")
+                && page.contains("() => pre.textContent.replace(/\\n$/, '')"),
             "the fence"
         );
         assert!(
@@ -15466,8 +15467,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("the card does not carry `{needle}`"))
         };
         assert!(
-            at("view.textContent = 'preview'") < at("copyVerb.textContent = 'copy'")
-                && at("copyVerb.textContent = 'copy'") < at("get.textContent = 'download'"),
+            at("view.textContent = 'preview'") < at("paintMark(copyVerb, copyMark);")
+                && at("paintMark(copyVerb, copyMark);") < at("get.textContent = 'download'"),
             "preview, copy, download — in that order"
         );
         assert!(
@@ -15476,7 +15477,7 @@ mod tests {
         );
         // A tool row carries one, labelled by what it copies.
         assert!(
-            page.contains("bar.appendChild(copyButton(made.label,"),
+            page.contains("bar.appendChild(btn);") && page.contains("copyButton(made.label,"),
             "a tool row's copy control goes through the one helper"
         );
         assert!(
@@ -15486,10 +15487,43 @@ mod tests {
         );
         // The pane's preview header has the verb.
         assert!(
-            page.contains(
-                "<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden>copy</button>"
-            ),
+            page.contains("<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden></button>"),
             "the workspace preview's header carries the copy verb"
+        );
+        // `#2678`: the copy control is a mark, not the word `copy`, on every surface that copies.
+        // One glyph table, one button helper, and the words only in `title`/`aria-label`.
+        assert!(
+            page.contains("const copyMark = (() => {")
+                && page.contains("const copiedMark = (() => {"),
+            "the page draws one copy glyph and one check for a landed write"
+        );
+        assert!(
+            page.contains("paintMark(btn, copyMark);")
+                && page.contains("paintMark(btn, copiedMark);"),
+            "the helper paints the glyph, not a label"
+        );
+        for gone in [
+            "copy.textContent = 'copy'",
+            "copyVerb.textContent = 'copy'",
+            "copyVerb.textContent = ok ? 'copied' : (said || 'no clipboard')",
+            "paneCopy.textContent = 'copy'",
+            "item('copy', 'copy id'",
+            ">copy</button>",
+        ] {
+            assert!(
+                !page.contains(gone),
+                "no copy control still spells the word: found `{gone}`"
+            );
+        }
+        // And the helper never puts a label back on its button as text — the glyph comes back
+        // through `paintMark`, not a word. Scoped to `copyButton` itself: `dockCount` writes its
+        // own label as text, and that is not a copy control.
+        let helper_at = page.find("function copyButton(").expect("the copy helper");
+        let helper = &page[helper_at..helper_at + page[helper_at..].find("\n  }\n").unwrap() + 5];
+        assert!(
+            !helper.contains("btn.textContent = label;")
+                && helper.contains("paintMark(btn, copyMark);"),
+            "the helper restores the glyph, not the label"
         );
     }
 
@@ -16578,8 +16612,9 @@ mod tests {
             "an origin without navigator.clipboard still copies, via the fallback"
         );
         assert!(
-            INDEX_HTML.contains("ok ? 'copied' : 'no clipboard'"),
-            "the label tells the truth about whether the write landed"
+            INDEX_HTML.contains("paintMark(btn, copiedMark);")
+                && INDEX_HTML.contains("btn.textContent = 'no clipboard';"),
+            "the check is painted only once the write landed"
         );
     }
 
@@ -19788,7 +19823,7 @@ mod tests {
             "function caretSpan",
             "function syncCaret",
             "caret.textContent = el.open ? '▾' : '▸'",
-            "line.append(caretSpan(), mark, toolname, cmd, verdict, count)",
+            "line.append(caretSpan(), mark, titles, verdict, count, copy)",
             "summary.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
             "const DIFF_ROWS = 24;",
@@ -24259,15 +24294,25 @@ mod tests {
 
     /// A call card is the tool's own name and the one argument it touched, chosen by the server:
     /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
+    ///
+    /// The shape is the phone's card: the gateway's one-line phrase on the title line, and a
+    /// smaller second line naming the tool or the argument (`cmd`) only when it says something the
+    /// phrase does not. The copy glyph rides the header row.
     #[test]
     fn a_call_card_names_the_tool_and_its_argument() {
         assert!(
-            INDEX_HTML.contains("line.append(caretSpan(), mark, toolname, cmd, verdict, count)"),
-            "the card's row is the state light, the name, the argument and the count"
+            INDEX_HTML.contains("line.append(caretSpan(), mark, titles, verdict, count, copy)"),
+            "the card's row is the light, the title block, the count and the copy glyph"
         );
         assert!(
-            INDEX_HTML.contains("cmd.textContent = (c.subject || c.phrase || '')"),
-            "the argument comes from the server and falls back to the phrase"
+            INDEX_HTML.contains("const label = (c.phrase || c.name || 'tool').trim() || 'tool';")
+                && INDEX_HTML.contains("toolname.textContent = label;"),
+            "the title line is the gateway's phrase, falling back to the tool name"
+        );
+        assert!(
+            INDEX_HTML.contains("const subject = (c.subject || '').trim();")
+                && INDEX_HTML.contains("if (subject && !label.includes(subject)"),
+            "the argument comes from the server and is not repeated when the phrase names it"
         );
         assert!(
             !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),
