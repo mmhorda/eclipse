@@ -688,9 +688,9 @@
   #sessions .menu button:hover, #sessions .menu button:focus-visible { background:color-mix(in srgb, var(--fg) 7%, transparent); }
   #sessions .menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #sessions .menu button.danger { color:var(--bad); }
-  /* The copy row carries the page's copy glyph beside a noun (`id`), because every other copy
-     control on the page is that mark. */
-  #sessions .menu button.copyrow { display:flex; align-items:center; gap:7px; }
+  /* The copy row is the page's copy glyph, with its accessible name on the button. */
+  #sessions .menu button.copyrow { display:inline-flex; align-items:center; justify-content:center;
+    width:32px; height:28px; padding:4px 8px; }
   #sessions .menu button.copyrow .ic { display:inline-flex; color:var(--faint); }
   #sessions .menu button.copyrow:hover .ic { color:var(--accent); }
   /* The row being read: the accent glass fill and a lit hairline at its left edge — the same
@@ -2851,7 +2851,8 @@
     cmd.className = 'cmd';
     // The second line, when the name says something the sentence does not. A tool whose phrase is
     // its own name (`process`) says it once, and a phrase that already names the argument
-    // (`Reading crates/x.rs` beside `crates/x.rs`) is not repeated.
+    // (`Reading crates/x.rs` beside `crates/x.rs`) is not repeated. The raw arguments remain the
+    // copy payload: display text is a presentation summary, not necessarily the command or path.
     const subject = (c.subject || '').trim();
     const extra = [];
     if (c.name && c.name !== label) extra.push(c.name);
@@ -3116,9 +3117,11 @@
     }
     const shown = el.querySelector('summary .toolname');
     if (shown && shown.textContent.trim()) {
-      const extra = el.querySelector('summary .cmd');
-      const tail = (extra && extra.textContent.trim()) || '';
-      return { label: 'copy', text: tail ? shown.textContent.trim() + ' ' + tail : shown.textContent };
+      // The header is a presentation summary. When the server supplied no defining argument, copy
+      // the same raw argument the row was built from instead of inventing a command from its words.
+      const raw = el.dataset.args || '';
+      if (raw.trim() && raw.trim() !== '{}') return { label: 'copy arguments', text: raw };
+      return { label: 'copy', text: shown.textContent };
     }
     return { label: 'copy', text: name };
   }
@@ -4587,11 +4590,11 @@
                  : 'file this session away — out of the list, still in the find box');
     item('rename', 'rename', 'give this session a title');
     item('tag', 'tag', 'put a tag on this session, or take one off');
-    // The copy row wears the page's copy glyph, not the word: a menu of nouns does not need an
-    // instruction spelled out, and every other copy control on the page is this same mark.
+    // The copy row wears the page's copy glyph, not a word: the menu keeps a noun for context, but
+    // the control itself is the same mark used by the tool rows, fences and file cards.
     const copyRow = item('copy', '', 'copy the id to the clipboard');
     copyRow.classList.add('copyrow');
-    copyRow.append(copyGlyph(), document.createTextNode('id'));
+    copyRow.append(copyGlyph());
     copyRow.setAttribute('aria-label', 'copy the session id');
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
     // `#3016`: the file `eclipse sessions export` writes, from here. A link and not a fetch — the

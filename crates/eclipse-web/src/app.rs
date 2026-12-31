@@ -15502,6 +15502,16 @@ mod tests {
                 && page.contains("paintMark(btn, copiedMark);"),
             "the helper paints the glyph, not a label"
         );
+        assert!(
+            page.contains("const raw = el.dataset.args || '';")
+                && page.contains("if (raw.trim() && raw.trim() !== '{}') return { label: 'copy arguments', text: raw };"),
+            "a tool row without a defining argument copies its raw arguments, not display text"
+        );
+        assert!(
+            page.contains("copyRow.append(copyGlyph());")
+                && !page.contains("copyRow.append(copyGlyph(), document.createTextNode('id'))"),
+            "the session menu's copy control is only the glyph"
+        );
         for gone in [
             "copy.textContent = 'copy'",
             "copyVerb.textContent = 'copy'",
