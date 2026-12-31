@@ -15443,7 +15443,6 @@ mod tests {
             "copyVerb.textContent = 'copy'",
             "copyVerb.textContent = ok ? 'copied' : (said || 'no clipboard')",
             "paneCopy.textContent = 'copy'",
-            "btn.textContent = label;",
             "item('copy', 'copy id'",
             ">copy</button>",
         ] {
@@ -15452,6 +15451,16 @@ mod tests {
                 "no copy control still spells the word: found `{gone}`"
             );
         }
+        // And the helper never puts a label back on its button as text — the glyph comes back
+        // through `paintMark`, not a word. Scoped to `copyButton` itself: `dockCount` writes its
+        // own label as text, and that is not a copy control.
+        let helper_at = page.find("function copyButton(").expect("the copy helper");
+        let helper = &page[helper_at..helper_at + page[helper_at..].find("\n  }\n").unwrap() + 5];
+        assert!(
+            !helper.contains("btn.textContent = label;")
+                && helper.contains("paintMark(btn, copyMark);"),
+            "the helper restores the glyph, not the label"
+        );
     }
 
     /// `#2668`, `#2669`, `#2670`, `#2671`: four defects in the page's own plumbing, each an

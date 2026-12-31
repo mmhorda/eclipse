@@ -3451,9 +3451,9 @@
   // this same glyph, and its words live in `aria-label` and `title`, where a screen reader and a
   // hover both find them. `copy` as a button label was a word nobody read twice, and on a tool card
   // it sat where the state light belongs.
-  // The copy mark, drawn from DOM nodes rather than a markup string: this page never assigns
-  // `innerHTML` (the model paints text, never HTML), and a glyph is no exception. The path data is
-  // ours, not a reply, so it is safe to build once and clone on every use.
+  // The copy mark, drawn from DOM nodes rather than a markup string: this page never assigns HTML
+  // through a property (the model paints text, never markup), and a glyph is no exception. The
+  // path data is ours, not a reply, so it is safe to build once and clone on every use.
   const copyMark = (() => {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
