@@ -47,7 +47,7 @@ issue; nothing in this file is work to pick up by reading it.
 | M10 | done | provider failure reaches the dashboard as prose; no capability table (`#3014`) |
 | M11 | done | no per-turn timeout (`#3015`) |
 | M23 | done | no export from the dashboard, no bulk delete, no tags/folders (`#3016`) |
-| M26 | done | no lineage dedup, no demotion of automation sources, no bank-memory recall (`#3017`) |
+| M26 | done | no lineage dedup (decided: nothing to dedup, a compaction never forks), no demotion of automation sources, no bank-memory recall (`#3017`) |
 | M24 | done | a malformed state file has no recovery path (`#3019`) |
 
 Deliberately omitted and **not** filed, because the design is right: `shell` has no tool bridge

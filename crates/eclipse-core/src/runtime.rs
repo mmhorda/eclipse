@@ -11098,6 +11098,175 @@ mod tests {
         }
     }
 
+    /// `#3017` criterion 4: a fact written by `memory add` is recalled when
+    /// `[memory] bank_recall = true`.
+    ///
+    /// The bank is one store with two verbs, so the test drives the whole loop through it: a
+    /// `memory` tool call retains the fact into the bank, and the next turn's recall asks that
+    /// same bank for it and puts the answer in the prompt. A bank that answered `retain` with a
+    /// count and `recall` with the retained text is the smallest thing that can express "the
+    /// agent's own write is memory" — and it is the criterion as the issue states it, not a
+    /// shorter one about the client alone.
+    #[tokio::test]
+    async fn a_fact_the_memory_tool_retained_is_recalled_by_the_next_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const FACT: &str = "the house tariff window starts at 03:00";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let writes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recalls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (heard_writes, heard_recalls) = (Arc::clone(&writes), Arc::clone(&recalls));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                // The request line, not the body: a recall's body is `{"query":…}` and carries
+                // no path, so a server that routed on the body would answer a recall with a
+                // retain's shape and the client would call it a bank that lost `results`.
+                let (line, request) = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        let line = text.lines().next().unwrap_or_default().to_string();
+                        break (line, text[idx + 4..].to_string());
+                    }
+                };
+                // One `memory add` and one recall come down this socket, and the bank answers
+                // each in its own shape: a retain reports what it took, a recall ranks facts.
+                let body = if line.contains("memories/recall") {
+                    heard_recalls.lock().unwrap().push(request.clone());
+                    format!(r#"{{"results":[{{"id":"f1","text":"{FACT}","type":"world"}}]}}"#)
+                } else {
+                    heard_writes.lock().unwrap().push(request.clone());
+                    r#"{"items_count":1,"operation_id":"op-1"}"#.to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let bank = crate::memory_bank::Bank {
+            url,
+            bank: "eclipse".into(),
+            budget_tokens: 800,
+            timeout: std::time::Duration::from_secs(5),
+            retain_async: true,
+        };
+        let mut reg = ToolRegistry::default();
+        let memory_tool = crate::tools_memory::MemoryTool::new(crate::memory::Memory::new(
+            dir.path().join("MEMORY.md"),
+            2000,
+        ))
+        .with_bank(bank.clone());
+        reg.register(Arc::new(memory_tool), crate::config::Policy::Allow);
+        // Turn 1 retains the fact; turn 2 is answered without a tool so the run settles and the
+        // prefetch for the *next* turn is what the assertion reads.
+        let p = Scripted::new(vec![
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "m1".into(),
+                    kind: "function".into(),
+                    function: crate::message::FunctionCall {
+                        name: "memory".into(),
+                        arguments: format!(r#"{{"action":"add","text":"{FACT}"}}"#),
+                    },
+                }],
+            ),
+            Message::assistant("kept"),
+            Message::assistant("second run's answer"),
+        ]);
+        let a = Agent::new(
+            Arc::clone(&p) as Arc<dyn ChatProvider>,
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_memory(Some(bank), crate::config::RetainWhen::Off, None)
+        .with_recall(RecallPolicy {
+            per_turn: true,
+            tokens: 800,
+            indicator: true,
+        });
+        let session = seeded(&a, "hello");
+        a.run(
+            Some(&session),
+            "where does the tariff window start?",
+            &DenyAll,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            1,
+            "the memory tool never retained the fact: {:?}",
+            writes.lock().unwrap()
+        );
+        assert!(
+            writes.lock().unwrap()[0].contains(FACT),
+            "the bank was handed something else: {:?}",
+            writes.lock().unwrap()
+        );
+        // The recall is queued at the end of a turn and lands in its own task, so the test waits
+        // for the map rather than for a clock.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while a.prefetched.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the recall of the retained fact never landed; recalls heard: {:?}",
+                recalls.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            recalls.lock().unwrap().iter().any(|r| r.contains("tariff")),
+            "the recall did not ask about the turn's own words: {:?}",
+            recalls.lock().unwrap()
+        );
+
+        // And the answer reaches the prompt the next turn reads, which is the whole claim.
+        a.run(Some(&session), "and when does it end?", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        let third = p.seen.lock().unwrap().last().cloned().unwrap_or_default();
+        let system = third
+            .first()
+            .and_then(|m| m.content.clone())
+            .unwrap_or_default();
+        assert!(
+            system.contains("## Recalled from the memory bank"),
+            "the turn did not open with the recall: {system}"
+        );
+        assert!(
+            system.contains(FACT),
+            "the fact the memory tool wrote never reached the prompt: {system}"
+        );
+    }
+
     /// `#1486`: the recall is paid for at the end of one turn and merged at the start of the next,
     /// so the turn that reads it waits for nothing — and the line it draws describes the previous
     /// message, which is the trade the issue argues for.
@@ -23189,6 +23358,59 @@ memory = {memory:?}
             pinned.windows(2).all(|w| w[1] > w[0]),
             "a pinned request is not growing with the new step — the tail is being dropped \
              again: {pinned:?}"
+        );
+    }
+
+    /// `#3017`'s lineage half, as a guard rather than a feature: compaction does not fork a
+    /// session, so there is nothing for a lineage dedup to group.
+    ///
+    /// The issue asks that "two halves of one compacted conversation appear once". Decided on
+    /// 2026-12-12 for `#1728`, and asserted here so the decision cannot drift: a compaction
+    /// describes the dropped middle into the session's own `memory` row and never forks the
+    /// transcript — so a session compressed twice is one `sessions` row already, and the duplicate
+    /// the issue describes cannot exist in this store. If a future change makes compaction fork,
+    /// this is the test that says so, and the recall hook needs the dedup the issue asked for.
+    #[tokio::test]
+    async fn compacting_a_session_twice_leaves_one_row_and_no_second_history() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two compactions, so two turns, so two replies.
+        let p = Scripted::new(vec![
+            Message::assistant("done"),
+            Message::assistant("done again"),
+        ]);
+        let (a, seeded) = near_rail_agent(Arc::clone(&p) as Arc<dyn ChatProvider>, dir.path(), 300);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for m in &seeded {
+            store.append("s", m).unwrap();
+        }
+        let before = store.list().unwrap();
+        assert_eq!(
+            before.len(),
+            1,
+            "one session before the compaction: {before:?}"
+        );
+
+        // Twice: the second press is the "two halves of one conversation" the issue describes.
+        for _ in 0..2 {
+            a.compress_now("s");
+            let (system, _) = run_and_read(&a, &p).await;
+            assert!(
+                system.contains("[compiled"),
+                "the compaction did not run, so nothing was proved: {system}"
+            );
+        }
+
+        let after = store.list_with_archived().unwrap();
+        assert_eq!(
+            after.len(),
+            1,
+            "a compaction forked a session — the store now holds two histories of one \
+             conversation, and the recall hook needs the lineage dedup `#3017` asked for: {after:?}"
+        );
+        assert_eq!(
+            store.origin("s").unwrap().as_deref(),
+            Some("native"),
+            "and the surviving row is the same conversation, not a new one"
         );
     }
 

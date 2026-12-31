@@ -314,13 +314,18 @@ says, in place of the `judged` that survived `#3045` because the web crate was n
 What is open is the roadmap of enhancements, and none of it is going into a release until it is
 designed: per-turn model selection (`#3000`) — one new `on_model_select` hook event and three rules
 the issue spells out, a pin wins, the switch is per turn and does not stick, and the route that
-answered is recorded — a channel as a plugin manifest (`#3066`), whose acceptance is an inbound
+answered is recorded — and a channel as a plugin manifest (`#3066`), whose acceptance is an inbound
 message answered through the lane machinery with no change to `eclipse-gateway` while Telegram's
-native adapter stays, and the two halves of `#3017` that no column links today (lineage dedup, and
-reading the `memory` tool's own bank). Note for whoever picks up `#3017`: the store has no
-compaction fork — `lineage_root` walks `origin`, and `queue_recall`/`take_recall` in `runtime.rs`
-already wire `[memory] bank_recall` — so both halves want a decision before a patch. Nothing in that
-list is started.
+native adapter stays. Nothing in that list is started.
+
+`#3017` closed with one half decided rather than built. Recalling the `memory` tool's own bank is
+already there — `queue_recall`/`take_recall` in `runtime.rs` wire `[memory] bank_recall`
+(`#1486`), and a fact `memory add` retains is in the next turn's prompt, which
+`a_fact_the_memory_tool_retained_is_recalled_by_the_next_turn` asserts end to end. Lineage dedup
+has nothing to dedup: compaction describes the dropped middle into the session's own `memory` row
+and never forks the transcript (decision 20 below), so "two halves of one compacted conversation"
+is one `sessions` row already — `compacting_a_session_twice_leaves_one_row_and_no_second_history`
+is the guard, and it fails the day a compaction does fork.
 
 **0.42.1 is released**: three of the six issues the 0.41.21 sweep left open, and the gate defect they surfaced — no new setting in any of them, so the config shape does not move and this build ships **41**. `/compress` is per session: the process-wide `AtomicBool` became a per-session map, `eclipse-web` refuses it with no session open, and the TUI and REPL arm their own session so `/new` and `/resume` start disarmed (`#3067`); the forced flag also stopped being permanent — `Forced::Armed` is spent once and `context::plan_pinned` keeps that frontier from then on, so the drop is a fixed point and the prefix cache stays hot. The Tools view joins every dock and per-table selector list its siblings were in, gets a masked-SVG wrench, and colours its word-carrying state cell through a `data-state` attribute `renderTools()` stamps beside the word (`#3068`). The rail's project chip is drawn only when two distinct non-NULL workspaces make it able to hide a row, clears its own filter when it goes, and names the count in its tooltip (`#3069`). And `tui::toollog`'s offload test pins `$ECLIPSE_HOME` as well as `$HOME`, because the documented PC1 gate recipe sets it and `home_root` prefers it (`#3061`).
 
