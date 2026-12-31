@@ -17,6 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.5**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The dashboard's tool card is the phone's
+  card: a phrase line over the tool name, the verdict beside it, the copy glyph on the header row
+  (`#3085`); that glyph copies the raw arguments the row was built from rather than the summary the
+  header drew, and the session menu's copy control is the mark alone (`#3088`); and the risk
+  classifier reads `-delete`/`--delete` as their own token, so `gh pr merge … --delete-branch` no
+  longer parks a turn on the approval card (`#3089`). Config shape unchanged: **41**.
 - **0.42.4**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). Three dashboard defects on the pane a
   browser lands on when it reattaches to a turn in flight. An attach reads the page that ends at
@@ -246,6 +253,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.5** | The dashboard's tool card becomes the phone's card: a phrase line over the tool name, the verdict beside it, and the copy glyph on the header row (`#3085`); the glyph copies the raw arguments the row was built from rather than the summary the header drew, and the session menu's copy control is the mark alone (`#3088`); and `-delete`/`--delete` are read as their own token, so `gh pr merge … --delete-branch` no longer parks a turn on the approval card (`#3089`) — config shape does not move (**41**) |
 | **0.42.4** | Three dashboard defects on the pane a browser lands on when it reattaches to a turn in flight. An attach reads the page that ends at the run's own message rather than the newest page, so a run with fifty rows behind it opens on its history (`#3080`); `loadOlder` gates on ownership rather than idleness, so the `↑ load earlier messages` row pages there (`#3081`); and a turn parked on an approval reports its call as `waiting`, says so in this surface's words naming the `n waiting` press, and refuses a steer (`#3082`) — config shape does not move (**41**) |
 | **0.42.3** | The last three roadmap enhancements, none needing a setting. A policy picks a turn's route through a seventh `LoopHook` event, `on_model_select` — a pin wins, the hop does not stick, and it is not a fallback (`#3000`); a chat lane is a `[[channel]]` plugin manifest answered by `channel::lane_turn` with no change to `eclipse-gateway` (`#3066`); and `#3017`'s last two halves are proved — a `memory add` fact reaches the next turn's prompt, and compaction never forks a session — config shape does not move (**41**) |
 | **0.42.2** | The last two dashboard defects: the tools pane's NAME column gets a `24ch` floor and the shared name rule breaks with `break-word` instead of `anywhere`, so 54 px of column stops shredding every tool name (`#3073`); the approvals pill says `smart`, the one word every terminal surface says (`#3072`) — config shape does not move (**41**) |
@@ -319,6 +327,26 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.42.5 is released**: the dashboard's tool card is the phone's card — a phrase line over the tool
+name, the verdict beside it, the copy glyph on the header row — and the glyph copies the raw
+arguments the row was built from rather than the summary the header drew (`#3085`, `#3088`); the
+risk classifier reads `-delete`/`--delete` as their own token, so `gh pr merge … --delete-branch`
+no longer parks a turn on the approval card (`#3089`). No config key moves, so the config shape
+does not move and this build ships **41**.
+
+What is open is one feature and one design question. The cancel control on every tool call, flare
+and delegate (`#3087`) is started and unfinished: an in-progress per-call cancel registry exists in
+an unmerged worktree and is deliberately out of this release, because a half-wired cancel is worse
+than none — a press that cancels nothing reads as a broken surface. It wants the whole seam: a
+`call_id`-keyed registry, `POST /api/runs/:id/calls/:call_id/cancel`, a card that draws × only
+while the call runs, and the TUI's own key.
+
+The roadmap is otherwise empty: the three enhancements that were open all closed in 0.42.3, and a
+second role wanting its own route (`[provider.roles]`), a config-driven `[[provider.policy]]`
+table, and a native adapter retired in favour of its channel manifest all still wait for a reason —
+the second role to ask, a policy that needs configuration, a channel plugin proven against the
+adapter's own suite. Nothing in that list is started.
 
 **0.42.4 is released**: three dashboard defects on the pane that opens when the browser reattaches
 to a turn in flight, and no config key moves, so the config shape does not move and this build ships
