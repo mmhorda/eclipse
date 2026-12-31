@@ -56,10 +56,6 @@ pub fn danger(command: &str) -> Option<&'static str> {
         ("rm -rf *", "deletes everything here"),
         ("find / -delete", "deletes whatever it finds"),
         ("find / -exec rm", "deletes whatever it finds"),
-        // `#372`: `-delete` is `find`'s own delete and `rsync`'s `--delete`; only the `find /`
-        // spelling was named, so `find . -delete` and `rsync -a --delete` ran unremarked.
-        (" -delete", "deletes whatever it finds"),
-        (" --delete", "deletes whatever it finds"),
         ("docker rm", "removes containers"),
         ("docker rmi", "removes images"),
         ("docker prune", "removes containers and images"),
@@ -98,6 +94,12 @@ pub fn danger(command: &str) -> Option<&'static str> {
     // `#372`: `git push origin +main` forces that refspec with a `+`, which is `-f` spelled another
     // way; the shapes above match flags, so this form slipped through while `--force-with-lease` did not.
     if let Some(why) = forced_refspec(&lower) {
+        return Some(why);
+    }
+
+    // `#3089`: `-delete` and `--delete` are `find`'s and `rsync`'s own flags, and a `find`/`rsync`
+    // shape without the program in it matched `gh pr merge … --delete-branch`.
+    if let Some(why) = delete_flag(&lower) {
         return Some(why);
     }
 
@@ -686,6 +688,30 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
     None
 }
 
+/// `find … -delete` and `rsync … --delete`: the flag is a word of its own, not a prefix.
+///
+/// `#3089`: `#372` added these as bare whole-command substrings so `find . -delete` and
+/// `rsync -a --delete` would stop and ask, and a raw `contains` then matched every other word the
+/// same letters begin — `gh pr merge 3088 --squash --delete-branch` tripped the gate with the
+/// reason "deletes whatever it finds", while the effect was merging one pull request and deleting
+/// one named remote branch. The turn parked on the approval card and the merges never ran.
+///
+/// The words are read the way the shell hands them over — quotes and backslashes come off each
+/// token — but nothing is split further: the `find / -delete` shape above still names the
+/// `bash -c 'find / -delete'` spelling, and only the exact tokens count here. `-delete` and
+/// `--delete` stay gated; `--delete-branch` and `--deleted` do not.
+fn delete_flag(lower: &str) -> Option<&'static str> {
+    for segment in lower.split(|c: char| ";|&()<>`\n".contains(c)) {
+        for token in segment.split_whitespace() {
+            let bare = unescape(token);
+            if matches!(bare.as_str(), "-delete" | "--delete") {
+                return Some("deletes whatever it finds");
+            }
+        }
+    }
+    None
+}
+
 /// `git push <remote> +<refspec>`: a leading `+` on a refspec is `--force` for that refspec.
 ///
 /// Only `push` counts, and only after a `git` in the same segment, so `echo +main` and a `+` in an
@@ -930,6 +956,8 @@ mod tests {
             "find . -delete",
             "find /tmp -name '*.o' -delete",
             "rsync -a --delete from/ to/",
+            "git push origin --delete feature/x",
+            "git push --delete origin feature/x",
             "git push origin +main",
             "git push --force-with-lease origin +main",
         ] {
@@ -946,6 +974,41 @@ mod tests {
             "find . -name '*.rs' -print",
         ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#3089`: `-delete` and `--delete` are matched as whole words, not as a prefix.
+    ///
+    /// `gh pr merge … --delete-branch` is merging a pull request and deleting one named remote
+    /// branch; a raw `contains(" --delete")` shape read it as `find`'s delete, parked the turn on
+    /// the approval card, and the two merges it was asked to do never ran.
+    #[test]
+    fn a_delete_flag_is_a_word_and_not_a_prefix() {
+        for cmd in [
+            "gh pr merge 3088 -R mmhorda/eclipse --squash --delete-branch",
+            "gh pr merge 190 -R mmhorda/eclipse-android --squash --delete-branch",
+            "gh pr merge 3088 --delete-branch --admin",
+            "curl -s https://example.com/api/items --deleted",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+        // The flag the shape was written for is still gated, in every spelling it had before.
+        for cmd in [
+            "find . -delete",
+            "find /tmp -name '*.o' -delete",
+            "find . -name '*.tmp' -delete",
+            "rsync -a --delete from/ to/",
+            "rsync --delete -av from/ to/",
+            "'-delete' find .",
+            "find . '-delete'",
+            "git push origin --delete feature/x",
+            "git branch --delete feature/x",
+        ] {
+            assert_eq!(
+                danger(cmd),
+                Some("deletes whatever it finds"),
+                "this must stop and ask: {cmd}"
+            );
         }
     }
 
