@@ -6,6 +6,48 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.3] — 2026-12-31
+
+The last three enhancements the roadmap had open, none of them needing a setting. No config key
+moves, so the config shape does not move and this build ships **41**.
+
+### A policy picks the turn's route (`#3000`)
+
+`LoopHook` had six events and none of them selected a model, and `RunCtx` held one provider for
+the whole run, so "cheap for the reading turns, big for the writing one" was not expressible.
+There is a seventh event now — `on_model_select`, asked once per turn before the request is
+planned, carrying the session, the turn number, the conversation so far, the route in force and
+the routes the run may name. `SelectAction::Keep` is the default, so no existing hook changed
+behaviour; `SelectAction::Route(name)` re-resolves the provider for that turn only. A name
+outside the offered list is refused with a warning and the turn stays where it was. Three rules
+the issue asked for and the code keeps: a `ChainSource::Pinned` run is never asked, the hop is
+per turn and does not stick (`Router::select`/`restore`), and a policy hop is not a fallback —
+`select` pushes no `Hop`, consults no breaker and consumes no rung, so `route_health` is
+untouched. `turn_routes` gains a nullable `hop_kind` column (`policy` / `fallback`, migrated in
+place) so a reader can tell the two apart.
+
+### A chat lane is a plugin manifest (`#3066`)
+
+`BOT_ADAPTERS = &["telegram"]` and `telegram::spawn_from_config` meant adding a lane was a change
+to `eclipse-gateway`. A `[[channel]]` manifest entry now names a process the way `[[tool]]` does
+— argv, `cwd`, `env`, `timeout_secs` — and `Plugins::ask_channel` runs it through the same
+`run_command`, with the plugin envelope as its stdin: `{event: "message", …}` out, `{ignore}`,
+`{reply}` or `{}` back. `channel::lane_turn` is the lane itself and lives in `eclipse-core`
+because the gateway's turn machinery is Telegram-shaped: the process's word (an ignore runs no
+turn and opens no session), the turn in the lane's own conversation (`bot_session(channel)`),
+and the text back. `eclipse-gateway` is untouched and its 203 tests pass unchanged.
+
+### The two halves `#3017` left, proved (`#3017`)
+
+`2e450e5d` shipped demotion of automation sources and adaptive hydration. Of the issue's other
+two points, one works and now has a proof —
+`a_fact_the_memory_tool_retained_is_recalled_by_the_next_turn` drives a `memory add` through one
+fake bank and reads the fact out of the next turn's prompt. The other has nothing to dedup:
+compaction describes the dropped middle into the session's own `memory` row and never forks the
+transcript, so "two halves of one compacted conversation" is one `sessions` row already.
+`compacting_a_session_twice_leaves_one_row_and_no_second_history` is the guard, and it fails the
+day a compaction does fork.
+
 ## [0.42.2] — 2026-12-31
 
 The last two dashboard defects the 0.42.1 sweep left open. Both are presentation — a column width

@@ -17,6 +17,15 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.3**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). The last three enhancements the roadmap
+  had open, none of them needing a setting. A policy picks the turn's route (`#3000`): a seventh
+  `LoopHook` event, `on_model_select`, asked once per turn, with a pin winning, the hop not
+  sticking, and `turn_routes.hop_kind` saying `policy` rather than `fallback`. A chat lane is a
+  plugin manifest (`#3066`): `[[channel]]` names a process, `channel::lane_turn` runs the turn, and
+  `eclipse-gateway` is untouched. And `#3017`'s two remaining halves are proved rather than built:
+  a `memory add` fact is recalled by the next turn, and compaction never forks a session, so there
+  is no lineage to dedup. Config shape unchanged: **41**.
 - **0.42.2**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). The last two dashboard defects the 0.42.1
   sweep left open, both presentation and neither needing a setting. The tools pane's NAME column
@@ -230,6 +239,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.3** | The last three roadmap enhancements, none needing a setting. A policy picks a turn's route through a seventh `LoopHook` event, `on_model_select` — a pin wins, the hop does not stick, and it is not a fallback (`#3000`); a chat lane is a `[[channel]]` plugin manifest answered by `channel::lane_turn` with no change to `eclipse-gateway` (`#3066`); and `#3017`'s last two halves are proved — a `memory add` fact reaches the next turn's prompt, and compaction never forks a session — config shape does not move (**41**) |
 | **0.42.2** | The last two dashboard defects: the tools pane's NAME column gets a `24ch` floor and the shared name rule breaks with `break-word` instead of `anywhere`, so 54 px of column stops shredding every tool name (`#3073`); the approvals pill says `smart`, the one word every terminal surface says (`#3072`) — config shape does not move (**41**) |
 | **0.42.1** | Three of the six issues the 0.41.21 sweep left open. `/compress` is per session and pins a frontier rather than re-forcing every later turn (`#3067`); the Tools view joins the dock and table rules its siblings have and colours its word-carrying state cell through `data-state` (`#3068`); the project chip is drawn only when two projects make it able to hide a row (`#3069`); the tool-log test pins `$ECLIPSE_HOME` too (`#3061`) — config shape does not move (**41**) |
 | **0.42.0** | The 0.41.21 issue sweep — 59 of 63 fixed on one branch. `doctor --repair <area>` re-probes an area and writes nothing (`#3006`); one registry walker behind `eclipse tools list --json` and the dashboard's tools pane (`#2997`); a turn's own wall clock (`#3015`); the aux spend counted (`#3007`); a skill whose `requires:` cannot be met dropped (`#3012`); a script timeout and subdirectories (`#3013`); a cron job capping its own turns (`#3004`); a shortened tool result becomes its digest (`#3005`); dashboard exports, bulk actions and tags (`#3016`); the redactor on tool arguments and the prompt (`#3011`); a session's own project (`#2994`) — config shape goes to **41** |
@@ -302,6 +312,24 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
+**0.42.3 is released**: the last three enhancements the roadmap had open, and none of them needed
+a setting, so the config shape does not move and this build ships **41**. A policy can pick a
+turn's route (`#3000`) — a seventh `LoopHook` event, `on_model_select`, asked once per turn before
+the request is planned, with a pin winning, the hop not sticking, and `turn_routes.hop_kind`
+saying `policy` rather than `fallback`. A chat lane is a plugin manifest (`#3066`) — a
+`[[channel]]` entry names a process, `channel::lane_turn` runs the turn in the lane's own
+conversation, and `eclipse-gateway` is untouched with its 203 tests passing. `#3017`'s last two
+halves are proved rather than built: a `memory add` fact reaches the next turn's prompt end to
+end, and compaction never forks a session, so there is no lineage to dedup.
+
+What is open is the enhancements the roadmap still lists, and none of them is going into a release
+until it is designed — and the roadmap is empty of them now: the three that were open all closed
+in 0.42.3. A second role wanting its own route (`[provider.roles]` is the shape, and it waits for
+a second role to ask), a config-driven `[[provider.policy]]` table (deliberately out of scope for
+`#3000` — a policy that needs configuration belongs in a plugin hook), and a native adapter
+retired in favour of its channel manifest, which waits for a channel plugin proven against the
+adapter's own suite. Nothing in that list is started.
+
 **0.42.2 is released**: the last two dashboard defects the 0.42.1 sweep left open, and neither
 needed a setting, so the config shape does not move and this build ships **41**. The tools pane's
 NAME column stops collapsing — the shared name rule breaks with `break-word` instead of `anywhere`,
@@ -310,22 +338,6 @@ column to 54 px and hand the width to the description, so all 146 registered nam
 vertical stacks (`#3073`); and the approvals pill says `smart`, the one word every terminal surface
 says, in place of the `judged` that survived `#3045` because the web crate was not in that commit
 (`#3072`).
-
-What is open is the roadmap of enhancements, and none of it is going into a release until it is
-designed: per-turn model selection (`#3000`) — one new `on_model_select` hook event and three rules
-the issue spells out, a pin wins, the switch is per turn and does not stick, and the route that
-answered is recorded — and a channel as a plugin manifest (`#3066`), whose acceptance is an inbound
-message answered through the lane machinery with no change to `eclipse-gateway` while Telegram's
-native adapter stays. Nothing in that list is started.
-
-`#3017` closed with one half decided rather than built. Recalling the `memory` tool's own bank is
-already there — `queue_recall`/`take_recall` in `runtime.rs` wire `[memory] bank_recall`
-(`#1486`), and a fact `memory add` retains is in the next turn's prompt, which
-`a_fact_the_memory_tool_retained_is_recalled_by_the_next_turn` asserts end to end. Lineage dedup
-has nothing to dedup: compaction describes the dropped middle into the session's own `memory` row
-and never forks the transcript (decision 20 below), so "two halves of one compacted conversation"
-is one `sessions` row already — `compacting_a_session_twice_leaves_one_row_and_no_second_history`
-is the guard, and it fails the day a compaction does fork.
 
 **0.42.1 is released**: three of the six issues the 0.41.21 sweep left open, and the gate defect they surfaced — no new setting in any of them, so the config shape does not move and this build ships **41**. `/compress` is per session: the process-wide `AtomicBool` became a per-session map, `eclipse-web` refuses it with no session open, and the TUI and REPL arm their own session so `/new` and `/resume` start disarmed (`#3067`); the forced flag also stopped being permanent — `Forced::Armed` is spent once and `context::plan_pinned` keeps that frontier from then on, so the drop is a fixed point and the prefix cache stays hot. The Tools view joins every dock and per-table selector list its siblings were in, gets a masked-SVG wrench, and colours its word-carrying state cell through a `data-state` attribute `renderTools()` stamps beside the word (`#3068`). The rail's project chip is drawn only when two distinct non-NULL workspaces make it able to hide a row, clears its own filter when it goes, and names the count in its tooltip (`#3069`). And `tui::toollog`'s offload test pins `$ECLIPSE_HOME` as well as `$HOME`, because the documented PC1 gate recipe sets it and `home_root` prefers it (`#3061`).
 
