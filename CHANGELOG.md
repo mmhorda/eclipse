@@ -6,6 +6,49 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.5] — 2026-12-31
+
+The dashboard's tool card now reads the way the phone's does, and the approval gate stops asking
+about a flag that is not a delete. No config key moves, so the config shape does not move and this
+build ships **41**.
+
+### The tool card is one thing to scan, and copy is a glyph (`#3085`)
+
+The card drew two labels side by side — the raw tool name and its subject — with the copy button
+down in the body and the verdict pushed off to the right edge, while the Android card had long
+since become the shape a person reads at a glance. The dashboard now draws that shape: a `titles`
+column beside the state light, the gateway's one-line phrase on the title line and the tool name as
+a smaller second line, the verdict beside it, and the copy control on the header row so it is
+there whether the card is folded or open. The page's own colours, caret and state lights are
+untouched — only the layout moved.
+
+Copy is a glyph on every surface that draws it, not the word: the `copy`, `copy output`, `copy
+path` and `copy id` labels became one icon with the words in `title`/`aria-label`, and the
+session menu's copy row is the mark alone. A landed write shows a check on the accent for the same
+1.2 s the old label said `copied`, and a failure still says why, because that is the one case that
+needs a sentence. The glyph is built from DOM nodes rather than markup — the page never assigns
+`innerHTML`, and the mark is no exception.
+
+### The card's copy control copies the arguments, not the summary (`#3088`)
+
+The audit of that change found the header was a presentation summary and the copy control was
+reading it back: a tool row with no defining argument copied the words it drew rather than the raw
+arguments the row was built from. `copyTarget` now takes `el.dataset.args` when it is present and
+is not `{}`, so the payload is the call itself — the output when there is one, else the argument
+that defines it — and falls back to the displayed text only when there is nothing raw to copy. The
+session menu's copy control loses the trailing noun as well, so it is the glyph and nothing else.
+
+### `--delete` is a word, not a prefix the approval gate matches (`#3089`)
+
+`#372` taught the risk classifier about `find . -delete` and `rsync -a --delete` by adding them as
+bare whole-command substrings, and a raw `contains` then matched every word those letters begin:
+`gh pr merge <n> --delete-branch` tripped the `find`/`rsync` shape with the reason "deletes
+whatever it finds" and the turn parked on the approval card, so the merges it had just been asked
+to do never ran. Both flags are now read as their own token — quotes and backslashes off first, so
+`find . '-delete'` still counts — and `--delete-branch`, `--deleted` and the rest of that family no
+longer stop anything. `find . -delete`, `rsync -a --delete` and `git push origin --delete <ref>`
+are still gated.
+
 ## [0.42.4] — 2026-12-31
 
 Three dashboard defects on one screen — the pane you land on when the browser reattaches to a
