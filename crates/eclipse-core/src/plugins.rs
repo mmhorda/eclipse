@@ -165,6 +165,16 @@ pub struct ProfileDef {
     /// feature; a model with no row is not described and is refused nothing.
     #[serde(default)]
     pub capabilities: BTreeMap<String, CapabilitiesDef>,
+    /// `#3238`: how many flares this backend may serve at once. Absent means nobody said, and the
+    /// route falls back to the profile's name — which is what a config written before this key
+    /// existed keeps doing.
+    ///
+    /// It is a manifest key and not a config key because the number is a fact about the **account**
+    /// the profile serves (Ollama Cloud's plans differ by three, ten and more), so the manifest that
+    /// knows a backend states it and `[[provider.route]] max_parallel` stays the operator's override
+    /// on top. A manifest that leaves it out changes nothing.
+    #[serde(default)]
+    pub max_parallel: Option<usize>,
 }
 
 /// `#3014`: one model's declared capabilities in a manifest, beside `vision` in the profile that
@@ -1272,6 +1282,9 @@ pub fn profile_from_def(def: &ProfileDef) -> ProviderProfile {
                 )
             })
             .collect(),
+        // `#3238`: the lane count the manifest declared, carried into the resolved profile so the
+        // route's parallelism comes from the backend rather than from the profile's spelling.
+        max_parallel: def.max_parallel,
         models: def
             .models
             .iter()

@@ -229,6 +229,14 @@ pub struct ProviderProfile {
     /// it. A missing feature is absent from the row, never `true` by default — an empty table must
     /// not become a claim that every model refuses everything.
     pub capabilities: std::collections::BTreeMap<String, ModelCapabilities>,
+    /// `#3238`: how many flares this backend may serve at once, declared by the profile that serves
+    /// it. `None` means nobody said, and the route falls back to the profile's name.
+    ///
+    /// The number is a fact about the **account**, not the wire: Ollama Cloud's Pay-as-you-go and
+    /// Pro plans allow three concurrent requests and Max/Team ten, and a local server one model at
+    /// a time. A manifest that knows its backend can state it, and `[[provider.route]]
+    /// max_parallel` stays the operator's per-account override on top.
+    pub max_parallel: Option<usize>,
 }
 
 /// `#3014`: one model's declared capabilities, as a manifest writes them.
@@ -385,6 +393,7 @@ impl ProviderProfile {
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         }
     }
 
@@ -395,6 +404,9 @@ impl ProviderProfile {
                 let mut p = Self::make("openai", true, true, json!({}));
                 p.send_reasoning = true;
                 p.reasoning = Some(crate::reasoning::Policy::openai());
+                // `#3238`: an API's limit is rate and spend, not hardware — the four lanes this
+                // profile was already assumed to have, now stated where a manifest can correct it.
+                p.max_parallel = Some(4);
                 Some(p)
             }
             // The conservative dialect every local OpenAI-compatible server speaks — llama.cpp,
@@ -405,6 +417,8 @@ impl ProviderProfile {
                 // Measured on the local builds (see the shipped manifest): a graded dial on some
                 // models, `none` as the off switch, and `minimal` mapping to nothing at all.
                 p.reasoning = Some(crate::reasoning::Policy::custom());
+                // `#3238`: one box, one model at a time — llama-swap swaps rather than multiplying.
+                p.max_parallel = Some(1);
                 Some(p)
             }
             // Ollama Cloud: the cloud's OpenAI-compatible wire. `xhigh` is `max`, `minimal` is
@@ -414,6 +428,10 @@ impl ProviderProfile {
             "ollama-cloud" => {
                 let mut p = Self::make("ollama-cloud", true, true, json!({}));
                 p.reasoning = Some(crate::reasoning::Policy::ollama_cloud());
+                // `#3238`: Pay-as-you-go and Pro allow three concurrent requests, Max and Team ten
+                // (`ollama.com/pricing`, read 2026-12-31). Three is the honest default for an
+                // account nobody described, and `[[provider.route]] max_parallel` overrides it.
+                p.max_parallel = Some(3);
                 Some(p)
             }
             _ => None,
@@ -4397,6 +4415,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -4433,6 +4452,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -4468,6 +4488,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let patch = crate::hooks::RequestPatch {
@@ -5323,6 +5344,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         plugin.capabilities.insert(
             "m".into(),
@@ -5386,6 +5408,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         // A row for *another* model, and a row for this one that permits the feature: neither may
         // refuse anything, and the second is what stops the check from becoming "has a row at all".
@@ -5439,6 +5462,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         bare.capabilities.clear();
         let (base2, sent2) = serve_once("200 OK", r#"{"choices":[]}"#).await;
@@ -5471,6 +5495,7 @@ response_format = false
             request: RequestPolicy::default(),
             vision: None,
             capabilities: std::collections::BTreeMap::new(),
+            max_parallel: None,
         };
         plugin.capabilities.insert(
             "m".into(),

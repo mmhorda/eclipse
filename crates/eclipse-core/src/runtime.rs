@@ -1216,7 +1216,10 @@ fn registry_sharing_model(
         // `#800`: the slot table is the pool a fan-out may use, so `[flares] routes` and a pin
         // are applied here — once, before the tool that resolves jobs against them is built.
         let slots = crate::flares::pool(
-            routes.iter().map(crate::flares::RouteSlot::of).collect(),
+            routes
+                .iter()
+                .map(|r| crate::flares::RouteSlot::of_with(r, &loaded.provider_profiles()))
+                .collect(),
             cfg.flares.routes.as_deref().filter(|r| !r.is_empty()),
             pinned.as_deref(),
         );

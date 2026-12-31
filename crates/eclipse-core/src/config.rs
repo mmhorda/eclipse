@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 41;
+pub const CONFIG_VERSION: u32 = 42;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -560,6 +560,15 @@ pub struct ProviderConfig {
     /// `auto`, `none`, `required`, or a tool name. Overrides the profile's default; unset
     /// leaves the profile's own value (`auto` where the backend understands the field).
     pub tool_choice: Option<crate::hooks::ToolChoice>,
+    /// `#3238`: how many flares this route may run at once, overriding the profile's own capacity.
+    ///
+    /// `[[provider.route]] max_parallel` (`#171`) was the only place a lane count could be stated,
+    /// so a stock install — whose whole route table is `[provider]` — had no way to say one at
+    /// all: `declared_routes` built the `default` route without a shape and never read the key.
+    /// Here it is the same setting one level up, so the `[provider]` route carries one too.
+    /// Unset takes the profile's declared capacity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
     /// JSON merged into every request body, after the config's own fields and before a
     /// per-turn patch. The escape hatch for `chat_template_kwargs` and backend quirks this
     /// build does not model.
@@ -754,10 +763,40 @@ pub struct NamedRoute {
 impl NamedRoute {
     /// What a flare run may assume about this route when the config says nothing: a local server
     /// serves one model at a time (llama-swap swaps rather than multiplying), and an API's limit
-    /// is rate and spend. The profile name is the only signal the config gives, so it is the one
-    /// used — guessing from a port would be a rule nobody could read out of the file.
+    /// is rate and spend.
+    ///
+    /// `#3238`: the capacity is declared on the **profile** that serves the backend, because the
+    /// number is a fact about an account and a manifest can state it — asking "is the profile
+    /// literally named `openai`?" landed every case wrong: `ollama-cloud` (the wizard's cloud
+    /// preset) got one lane and a serialized fan-out, while the same `openai` profile pointed at a
+    /// local Ollama got four lanes for one box. So:
+    ///
+    ///   1. a route whose address is this machine or the LAN gets one lane, whatever its profile
+    ///      says — a single box serves one model at a time and no manifest can overrule that;
+    ///   2. otherwise the profile's own [`ProviderProfile::max_parallel`], which `#3238` added to
+    ///      the built-ins (`openai` 4, `ollama-cloud` 3, `custom`/`llamacpp` 1) and which a plugin
+    ///      manifest may state for a backend whose account differs;
+    ///   3. otherwise the name test this method was, kept only as the fallback for a profile nobody
+    ///      describes.
     pub fn default_parallel(&self) -> usize {
+        self.default_parallel_from(&[])
+    }
+
+    /// [`default_parallel`](Self::default_parallel) with the plugin profiles the caller has in
+    /// scope (`#3238`). A manifest that declares `max_parallel` wins here; the built-ins and the
+    /// name fallback are the same either way, so a caller with no profiles gets a sane answer.
+    pub fn default_parallel_from(&self, profiles: &[crate::provider::ProviderProfile]) -> usize {
+        // A local server cannot multiply: one model at a time is what the box holds, and a
+        // profile that says four does not make a second GPU appear.
+        if crate::vision::is_local_url(&self.config.base_url) {
+            return 1;
+        }
         let profile = self.config.profile.as_deref().unwrap_or("openai");
+        if let Ok(resolved) = crate::provider::ProviderProfile::resolve(profile, profiles) {
+            if let Some(lanes) = resolved.max_parallel {
+                return lanes.max(1);
+            }
+        }
         if profile.eq_ignore_ascii_case("openai") {
             4
         } else {
@@ -767,8 +806,13 @@ impl NamedRoute {
 
     /// How many flares this route may run at once, with `0` read as `1`.
     pub fn parallel(&self) -> usize {
+        self.parallel_from(&[])
+    }
+
+    /// [`parallel`](Self::parallel) with the resolved profiles in reach (`#3238`).
+    pub fn parallel_from(&self, profiles: &[crate::provider::ProviderProfile]) -> usize {
         self.max_parallel
-            .unwrap_or_else(|| self.default_parallel())
+            .unwrap_or_else(|| self.default_parallel_from(profiles))
             .max(1)
     }
 
@@ -932,6 +976,7 @@ impl Default for ProviderConfig {
             parallel_tool_calls: None,
             vision: None,
             tool_choice: None,
+            max_parallel: None,
             extra_body: None,
             fallback: None,
             aux: None,
@@ -3829,7 +3874,12 @@ impl Config {
     pub fn declared_routes(&self) -> Vec<NamedRoute> {
         let mut out = Vec::new();
         if self.provider.route.is_empty() || self.provider.declares_connection() {
-            out.push(NamedRoute::new(DEFAULT_ROUTE, &self.provider));
+            // `#3238`: the `default` route is a route like any other, and `[provider] max_parallel`
+            // is where a stock install states its lane count — it was the one route with no way to.
+            out.push(
+                NamedRoute::new(DEFAULT_ROUTE, &self.provider)
+                    .with_flare_shape(self.provider.max_parallel, None),
+            );
         }
         out.extend(self.provider.route.iter().map(|r| {
             NamedRoute::new(&r.name, &r.config).with_flare_shape(r.max_parallel, r.group.clone())
@@ -9004,6 +9054,156 @@ max_parallel = "two"
         .to_string();
         assert!(bad.contains("route `local`"), "{bad}");
         assert!(bad.contains("max_parallel"), "{bad}");
+    }
+
+    /// `#3238`: the lane count comes from the profile that serves the backend, not from the
+    /// profile's *name* — asking "is it literally `openai`?" gave a cloud route one lane and a
+    /// local Ollama four. One assertion per row of the issue's table.
+    #[test]
+    fn a_routes_lane_count_comes_from_the_profile_that_serves_it() {
+        let lanes = |body: &str| -> (usize, usize) {
+            let cfg = Config::from_toml_str(body).unwrap();
+            let route = cfg.declared_routes().into_iter().next().unwrap();
+            (route.parallel(), route.default_parallel())
+        };
+
+        // The stock starter: a blank `profile` is the `openai` wire, four lanes — a remote API,
+        // which is the only thing that profile describes.
+        assert_eq!(
+            lanes("[provider]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n"),
+            (4, 4),
+            "an unset profile is the openai wire and an API's limit is rate and spend"
+        );
+
+        // `eclipse setup` → Ollama Cloud writes `profile = "ollama-cloud"`. It used to get one
+        // lane — measured in session 1798734526107-509032-0, seven flares ran strictly one at a
+        // time — because the name is not `openai`. Ollama Cloud allows three concurrent requests
+        // on Pay-as-you-go and Pro (`ollama.com/pricing`, read 2026-12-31).
+        assert_eq!(
+            lanes(
+                "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"m\"\n\
+                 profile = \"ollama-cloud\"\n"
+            ),
+            (3, 3),
+            "a cloud route is not serialized"
+        );
+
+        // `eclipse setup` → a local Ollama writes `profile = "openai"`, and that same four would
+        // have put four flares on one box: llama-swap swaps rather than multiplying.
+        assert_eq!(
+            lanes(
+                "[provider]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\n\
+                 profile = \"openai\"\n"
+            ),
+            (1, 1),
+            "a local address is one box whatever profile names it"
+        );
+
+        // llama-swap over the LAN, the `custom` wire: one, which it was and stays.
+        assert_eq!(
+            lanes(
+                "[provider]\nbase_url = \"https://llama.mhnets.com/v1\"\nmodel = \"m\"\n\
+                 profile = \"custom\"\n"
+            ),
+            (1, 1),
+            "the custom wire serves one model at a time"
+        );
+
+        // A LAN address is local too — the same server, named rather than loopback.
+        assert_eq!(
+            lanes(
+                "[provider]\nbase_url = \"http://192.168.3.100:8080/v1\"\nmodel = \"m\"\n\
+                 profile = \"openai\"\n"
+            ),
+            (1, 1),
+            "a LAN address is this fleet's box, not an API"
+        );
+    }
+
+    /// `#3238`: `[[provider.route]] max_parallel` stays the operator's per-account override, and
+    /// `[provider] max_parallel` is the same setting for a stock install — which had no way to
+    /// state one at all, because `declared_routes` built the `default` route without a shape.
+    #[test]
+    fn a_stock_install_can_state_how_many_flares_its_route_holds() {
+        // A fresh install: one `[provider]` table and nothing else, now with a lane count on it.
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"m\"\n\
+             profile = \"ollama-cloud\"\nmax_parallel = 10\n",
+        )
+        .unwrap();
+        let default = cfg.declared_routes().into_iter().next().unwrap();
+        assert_eq!(default.name, DEFAULT_ROUTE);
+        assert_eq!(
+            default.max_parallel,
+            Some(10),
+            "the [provider] route carries the lane count a stock install wrote"
+        );
+        assert_eq!(default.parallel(), 10, "Max and Team allow ten");
+
+        // The key is settable, which is what "no escape hatch for a stock install" was about:
+        // `config explain` answers about it rather than "not a setting this build reads".
+        let row = Config::default()
+            .setting("provider.max_parallel")
+            .expect("provider.max_parallel is a setting now");
+        assert_eq!(row.kind, settings::Kind::Integer);
+
+        // And a route's own `max_parallel` still wins over the profile's declared capacity.
+        let routed = Config::from_toml_str(
+            "[provider]\nmax_parallel = 2\nfallback = [\"cloud\"]\n\n\
+             [[provider.route]]\nname = \"cloud\"\nbase_url = \"https://ollama.com/v1\"\n\
+             model = \"m\"\nprofile = \"ollama-cloud\"\nmax_parallel = 7\n",
+        )
+        .unwrap();
+        let cloud = routed
+            .declared_routes()
+            .into_iter()
+            .find(|r| r.name == "cloud")
+            .unwrap();
+        assert_eq!(cloud.parallel(), 7, "the route's own key is the override");
+
+        // `0` reads as `1` here as everywhere: a route with no slot is a route flares cannot use.
+        let zero = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"m\"\nmax_parallel = 0\n",
+        )
+        .unwrap();
+        assert_eq!(zero.declared_routes()[0].parallel(), 1);
+    }
+
+    /// `#3238`: a plugin manifest may state the capacity, because the number is a fact about the
+    /// **account** a backend serves and a manifest that knows its backend is where that belongs.
+    #[test]
+    fn a_plugin_profile_can_declare_its_own_lane_count() {
+        let mut profile = crate::provider::ProviderProfile::builtin("custom").unwrap();
+        assert_eq!(profile.max_parallel, Some(1), "the built-in serves one box");
+        profile.max_parallel = Some(9);
+
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://api.example.com/v1\"\nmodel = \"m\"\n\
+             profile = \"custom\"\n",
+        )
+        .unwrap();
+        let route = cfg.declared_routes().into_iter().next().unwrap();
+        assert_eq!(
+            route.default_parallel(),
+            1,
+            "with no profiles in reach, the built-in's own capacity is the answer"
+        );
+        assert_eq!(
+            route.default_parallel_from(&[profile]),
+            9,
+            "the manifest's declared capacity beats the built-in it replaces"
+        );
+        // The operator's key still wins over a manifest.
+        let pinned = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://api.example.com/v1\"\nmodel = \"m\"\n\
+             profile = \"custom\"\nmax_parallel = 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.declared_routes()[0].parallel_from(&[]),
+            2,
+            "max_parallel is the override, and no manifest overrules it"
+        );
     }
 
     #[test]
