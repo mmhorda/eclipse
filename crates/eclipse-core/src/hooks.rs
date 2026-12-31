@@ -1,12 +1,19 @@
 //! In-process hooks into the agent loop: the extension point the loop did not have.
 //!
-//! The loop has exactly one turn shape and six places where policy could differ: the start of
-//! a run, the request for a turn, the model's answer, a tool about to run, a tool's result,
-//! and the end of a run. A [`LoopHook`] sees all six and may change what happens next.
+//! The loop has exactly one turn shape and seven places where policy could differ: the start
+//! of a run, which route a turn goes to, the request for a turn, the model's answer, a tool
+//! about to run, a tool's result, and the end of a run. A [`LoopHook`] sees all seven and may
+//! change what happens next.
 //!
 //! ```text
-//! run_start ─▶ [ completion_call ─▶ model ─▶ model_turn_finished ─▶ dispatch ─▶ tool ─▶ outcome ]* ─▶ run_settled
+//! run_start ─▶ [ model_select ─▶ completion_call ─▶ model ─▶ model_turn_finished ─▶ dispatch ─▶ tool ─▶ outcome ]* ─▶ run_settled
 //! ```
+//!
+//! `model_select` is the one event that can move the run's route (`#3000`). It fires once per
+//! turn, before the request is built; returning a route name re-resolves the provider for that
+//! turn only, and the next turn is back on the run's own unless the hook says so again. A run
+//! whose chain is [`Pinned`](crate::config::ChainSource::Pinned) is never hopped — a pin is
+//! where the caller said text may go, and a policy is not a waiver.
 //!
 //! # Three rules, because a hook is control flow and control flow is easy to regret
 //!
@@ -233,6 +240,37 @@ pub struct RunStart<'a> {
     pub prompt: &'a str,
 }
 
+/// A turn about to start, and the route it would go to (`#3000`).
+///
+/// Asked once per turn, before the request is built. A hook answers with a route name to run
+/// *this* turn on it, or [`SelectAction::Keep`] (the default) to leave the run's own route
+/// alone. Everything a policy needs to decide without a second lookup is here: the turn number,
+/// the conversation so far, the route in force, and the routes the run may name.
+pub struct Select<'a> {
+    pub session: &'a str,
+    /// 1 for the first model call of the run.
+    pub turn: usize,
+    /// The conversation as it stands: what the turn is about to send, minus the system prompt
+    /// and the plan the loop adds afterwards. Read it; you cannot edit it here.
+    pub messages: &'a [Message],
+    /// The route this turn would go to if the hook said nothing.
+    pub route: &'a str,
+    /// Every route this run may name, chain first then the declared ones outside it. A name
+    /// that is not in this list is refused — the run stays on its route and nothing is recorded,
+    /// rather than a turn that silently went nowhere.
+    pub routes: &'a [crate::router::RouteInfo],
+}
+
+/// What a hook asked for the turn's route: nothing, or a named route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectAction {
+    /// Carry on with the route the run is already on.
+    Keep,
+    /// Run *this* turn on the named route. The next turn is asked again, so a hook that wants a
+    /// route for every turn has to say so every time.
+    Route(String),
+}
+
 /// A turn about to request the model.
 pub struct CallEvent<'a> {
     pub session: &'a str,
@@ -366,6 +404,13 @@ pub trait LoopHook: Send + Sync {
         RunStartAction::Proceed
     }
 
+    /// `#3000`: asked once per turn, before the request is built. Returning
+    /// [`SelectAction::Route`] re-resolves the provider for **this turn only**; the event fires
+    /// again next turn, so a policy that wants a route every time must say so every time.
+    async fn on_model_select(&self, _ev: Select<'_>) -> SelectAction {
+        SelectAction::Keep
+    }
+
     async fn on_completion_call(&self, _ev: CallEvent<'_>) -> CallAction {
         CallAction::Proceed
     }
@@ -427,6 +472,49 @@ impl LoopHooks {
         for hook in &self.hooks {
             if let RunStartAction::Stop(reason) = hook.on_run_start(ev_clone(&ev)).await {
                 return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// `#3000`: the route this turn should run on, when a hook named one.
+    ///
+    /// Asked once per turn. The first hook that names a route wins and the rest are not asked —
+    /// two hooks naming two routes is a bug in the hooks, and the earliest is the most specific,
+    /// the same rule `model_turn_finished` follows. A name that is not one of `routes` is refused
+    /// here rather than at the provider: a turn sent to a route nobody declared is a turn that
+    /// went nowhere, and nothing about it would be recorded.
+    pub async fn model_select(
+        &self,
+        session: &str,
+        turn: usize,
+        messages: &[Message],
+        route: &str,
+        routes: &[crate::router::RouteInfo],
+    ) -> Option<String> {
+        for hook in &self.hooks {
+            let action = hook
+                .on_model_select(Select {
+                    session,
+                    turn,
+                    messages,
+                    route,
+                    routes,
+                })
+                .await;
+            match action {
+                SelectAction::Keep => {}
+                SelectAction::Route(name) => {
+                    if routes.iter().any(|r| r.name == name) {
+                        return Some(name);
+                    }
+                    tracing::warn!(
+                        session = %session,
+                        turn,
+                        route = %name,
+                        "a hook selected a route this run cannot reach; the turn stays on its own"
+                    );
+                }
             }
         }
         None

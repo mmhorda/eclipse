@@ -94,6 +94,12 @@ pub struct TurnRoute {
     /// The reasoning effort the request actually went out with (`#2697`).
     #[serde(default)]
     pub effort: Option<String>,
+    /// Why this turn ran somewhere other than the run's own route (`#3000`): `policy` when an
+    /// `on_model_select` hook chose it, `fallback` when the router moved after a failure, `None`
+    /// when the run's own route answered. A policy hop is not a fallback — the route that was
+    /// left did not break and nothing was benched — so the two cannot share one word.
+    #[serde(default)]
+    pub hop_kind: Option<String>,
 }
 
 /// Per-session reasoning effort override stored beside `session_pins` (`#2697`).
@@ -3439,8 +3445,9 @@ impl SessionStore {
         self.with_db(|db| {
             db.conn.execute(
                 "INSERT INTO turn_routes (session_id, turn, at_ms, route, model, served_by,
-                    prompt_tokens, completion_tokens, cached_tokens, window_tokens, effort)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    prompt_tokens, completion_tokens, cached_tokens, window_tokens, effort,
+                    hop_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     row.turn as i64,
@@ -3453,6 +3460,7 @@ impl SessionStore {
                     row.cached_tokens.map(|n| n as i64),
                     row.window_tokens.map(|n| n as i64),
                     &row.effort,
+                    &row.hop_kind,
                 ],
             )?;
             Ok(())
@@ -3466,7 +3474,8 @@ impl SessionStore {
             let row = db
                 .conn
                 .query_row(
-                    "SELECT turn, at_ms, route, model, served_by, effort FROM turn_routes
+                    "SELECT turn, at_ms, route, model, served_by, effort, hop_kind
+                     FROM turn_routes
                      WHERE session_id = ?1 ORDER BY at_ms DESC, turn DESC LIMIT 1",
                     params![id],
                     |r| {
@@ -3477,6 +3486,7 @@ impl SessionStore {
                             model: r.get(3)?,
                             served_by: r.get(4)?,
                             effort: r.get(5)?,
+                            hop_kind: r.get(6)?,
                             ..TurnRoute::default()
                         })
                     },
@@ -3495,7 +3505,8 @@ impl SessionStore {
     pub fn last_turn_routes(&self) -> Result<std::collections::HashMap<String, TurnRoute>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT session_id, turn, at_ms, route, model, served_by, effort FROM turn_routes
+                "SELECT session_id, turn, at_ms, route, model, served_by, effort, hop_kind
+                 FROM turn_routes
                  ORDER BY at_ms DESC, turn DESC",
             )?;
             let mut rows = stmt.query([])?;
@@ -3509,6 +3520,7 @@ impl SessionStore {
                     model: r.get(4)?,
                     served_by: r.get(5)?,
                     effort: r.get(6)?,
+                    hop_kind: r.get(7)?,
                     ..TurnRoute::default()
                 });
             }
@@ -3528,7 +3540,7 @@ impl SessionStore {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT turn, at_ms, route, model, served_by, prompt_tokens, completion_tokens,
-                        cached_tokens, window_tokens, effort
+                        cached_tokens, window_tokens, effort, hop_kind
                  FROM turn_routes WHERE session_id = ?1 ORDER BY at_ms, turn",
             )?;
             let rows = stmt
@@ -3544,6 +3556,7 @@ impl SessionStore {
                         cached_tokens: r.get::<_, Option<i64>>(7)?.map(|n| n as u64),
                         window_tokens: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
                         effort: r.get(9)?,
+                        hop_kind: r.get(10)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5178,6 +5191,14 @@ impl Db {
                 tx.execute_batch("ALTER TABLE turn_routes ADD COLUMN effort TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#3000`: why a turn ran off the run's own route — `policy` for an `on_model_select`
+            // hook, `fallback` for the router's own hop. Nullable: a row written before this
+            // existed has no hop recorded, which is not the same thing as "it stayed put" for a
+            // turn the reader cannot re-derive.
+            if !has_column(&tx, "turn_routes", "hop_kind").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE turn_routes ADD COLUMN hop_kind TEXT")
+                    .map_err(db_err(&path))?;
+            }
             // `#2701`: how the session's newest turn ended, as one JSON snapshot — the same shape
             // and the same reason as `last_cost`: the verdict's fields will move, and a column per
             // counter is a migration per counter. Nullable on purpose, and absent reads as "no
@@ -5606,6 +5627,7 @@ CREATE TABLE IF NOT EXISTS turn_routes (
   cached_tokens     INTEGER,
   window_tokens     INTEGER,
   effort            TEXT,
+  hop_kind          TEXT,
   PRIMARY KEY (session_id, turn, at_ms)
 );
 CREATE INDEX IF NOT EXISTS turn_routes_by_session ON turn_routes(session_id, turn);
@@ -9937,6 +9959,7 @@ mod tests {
             cached_tokens: Some(200),
             window_tokens: Some(327_680),
             effort: Some("medium".into()),
+            hop_kind: None,
         };
         store
             .record_turn_route(id, &row(1, "default", "primary", 100))

@@ -438,6 +438,42 @@ impl Router {
         self.state().hops.clone()
     }
 
+    /// `#3000`: the route names this router can start a turn on, in chain order.
+    ///
+    /// What a policy hook is offered, and what [`select`](Self::select) accepts: a name outside
+    /// this list is one this run has no entry for, so a hook naming it would be asking for a
+    /// turn that could not be sent.
+    pub fn route_names(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
+    /// `#3000`: start the next attempt on `name` — a *policy* hop, not a fallback.
+    ///
+    /// Deliberately not `dispatch`'s hop path: nothing failed, so no `Hop` is pushed into the
+    /// trail, the breaker is not asked, and no rung is consumed or written. A route a hook chose
+    /// is not a route that broke. Returns whether the name is an entry this chain has.
+    pub fn select(&self, name: &str) -> bool {
+        let Some(index) = self.entries.iter().position(|e| e.name == name) else {
+            return false;
+        };
+        self.state().next = index;
+        true
+    }
+
+    /// `#3000`: where the next attempt would start, as an index, so a one-turn selection can be
+    /// put back.
+    pub fn next_index(&self) -> usize {
+        self.state().next
+    }
+
+    /// `#3000`: put [`next_index`](Self::next_index) back where it was. A policy hop governs the
+    /// turn it was decided for and does not move the run.
+    pub fn restore(&self, index: usize) {
+        if index < self.entries.len() {
+            self.state().next = index;
+        }
+    }
+
     /// The route the next turn will start on: the one that answered last.
     pub fn current(&self) -> &str {
         let idx = self.state().next;
