@@ -21594,6 +21594,130 @@ mod tests {
         );
     }
 
+    /// `#3092`: the pill and the picker must name the same route for one session. The pill paints
+    /// from `GET /api/sessions`'s row `target` — resolved out of the **bulk** store maps
+    /// (`all_session_pins`, `last_turn_routes`, `all_session_efforts`) — and the picker marks
+    /// `current` from `GET /api/providers?session=`, which resolves out of the **per-session**
+    /// reads (`session_pin`, `last_turn_route`, `session_effort`). Two paths, one answer or the
+    /// page shows a pill naming one route and a picker marking another on a session that is open.
+    ///
+    /// Seeded the way the screenshot's session was: a newest turn on an off-chain route, and **no**
+    /// `session_pins` row, so the target falls through to the turn.
+    #[tokio::test]
+    async fn the_sessions_row_target_and_the_providers_current_name_one_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None)]).await;
+        let off = serve_models(&[("deepseek-v4.1-flash:1214", None)]).await;
+        let cfg = |url: &str, model: &str| eclipse_core::config::ProviderConfig {
+            base_url: url.to_string(),
+            model: model.to_string(),
+            ..Default::default()
+        };
+        let main = cfg(&base, "small");
+        let off_cfg = cfg(&off, "deepseek-v4.1-flash:1214");
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let id = "1798714866125-4121563-5";
+        store.append(id, &Message::user("hi")).unwrap();
+        store
+            .record_turn_route(
+                id,
+                &eclipse_core::session::TurnRoute {
+                    turn: 58,
+                    at_ms: 1_000,
+                    route: "ollama-cloud".into(),
+                    model: "deepseek-v4.1-flash:1214".into(),
+                    served_by: "primary".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store.session_pin(id).unwrap().is_none(),
+            "the screenshot's session was never pinned"
+        );
+
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![eclipse_core::runtime::AgentRoute {
+                    name: "default".to_string(),
+                    label: "default".to_string(),
+                    config: main.clone(),
+                    provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&main).unwrap()),
+                }],
+                eclipse_core::config::ChainSource::Pinned,
+            )
+            .with_off_chain(vec![eclipse_core::config::NamedRoute {
+                name: "ollama-cloud".to_string(),
+                label: "ollama-cloud".to_string(),
+                max_parallel: None,
+                group: None,
+                config: off_cfg.clone(),
+            }]),
+        );
+        let app = router(Arc::new(authed(Some(agent.clone()), store, "small", None)));
+
+        let sessions = json_body(
+            app.clone()
+                .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = sessions
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == json!(id)))
+            .unwrap_or_else(|| panic!("the session is on the list: {sessions}"));
+        let target = &row["target"];
+
+        let providers = json_body(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/providers?session={id}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(
+            target["route"], providers["current"],
+            "the pill's target route and the picker's current are one answer: \
+             sessions={target} providers={providers}"
+        );
+        assert_eq!(
+            target["route"],
+            json!("ollama-cloud"),
+            "and it is the route the newest turn ran on, not the chain head: {target}"
+        );
+        assert_eq!(
+            target["model"],
+            json!("deepseek-v4.1-flash:1214"),
+            "the model the pill names is the one that answered: {target}"
+        );
+
+        // The blank-pane half: with no session, the providers read names the chain head.
+        let providers = json_body(
+            app.clone()
+                .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            providers["current"],
+            json!("default"),
+            "nothing open, nothing pinned: the chain head is the answer: {providers}"
+        );
+    }
+
     /// `#959`: the page offers what the terminal offers. A route declared beside `fallback` is a
     /// provider row here — probed and listed — and pinning it is what `current` then names.
     #[tokio::test]
@@ -24372,6 +24496,53 @@ mod tests {
         }
     }
 
+    /// `#3092`: `paintModel` leaves the button holding the string the session just left on screen
+    /// when there is nothing open — `row` is null so `target` is null, and `routeData` is null
+    /// until the settings window has been opened, so the routes branch did not run either. The
+    /// blank pane now states its own answer instead of keeping the last one.
+    #[test]
+    fn a_blank_pane_does_not_keep_the_previous_sessions_model() {
+        let paint = function_body(INDEX_HTML, "paintModel").expect("the pill painter");
+        // Every exit of the blank-pane path writes a label; none of them returns with the old one.
+        assert!(
+            paint.contains("const blank = !sessionId;"),
+            "the blank pane is a case of its own: {paint}"
+        );
+        assert!(
+            paint.contains("modelLabel.textContent = MODEL_SERVED || modelText(null, null);"),
+            "and it ends on a stated answer, not on whatever was on the button: {paint}"
+        );
+        assert!(
+            paint.contains("if (blank && blankTarget) {"),
+            "a pick made while nothing was open is the blank pane's target: {paint}"
+        );
+        // The server's own label is captured before any session repaints the button.
+        assert!(
+            INDEX_HTML.contains("const MODEL_SERVED = modelLabel.textContent;"),
+            "the label the server rendered is kept"
+        );
+        // A pick with no session open is the lane's, so it survives the next repaint.
+        let set = function_body(INDEX_HTML, "setModelTarget").expect("the pick painter");
+        assert!(
+            set.contains(
+                "if (!sessionId) blankTarget = { route: route || 'default', model: model || '' };"
+            ),
+            "a blank-pane pick is remembered: {set}"
+        );
+        // `+ New session`, `/clear` and a deleted session all land on `clearStats` -> `paintModel`,
+        // which is what makes the blank answer reach the button on every one of those paths.
+        let clear = function_body(INDEX_HTML, "clearStats").expect("the pane clearer");
+        assert!(
+            clear.contains("paintModel();"),
+            "the pane-clearing path repaints the pill: {clear}"
+        );
+        // The routes branch paints and returns now — it used to set the text and fall through.
+        assert!(
+            paint.contains("modelLabel.textContent = modelText(first.model, first.is_default ? null : first.name);\n        return;"),
+            "the chain-head branch ends the function: {paint}"
+        );
+    }
+
     /// A call card is the tool's own name and the one argument it touched, chosen by the server:
     /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
     ///
@@ -24410,6 +24581,69 @@ mod tests {
             1,
             "the replayed row's subject reaches the card"
         );
+    }
+
+    /// `#3093`: the tool-call card renders square because a legacy `.msg.tool` rule (two classes,
+    /// 0,2,0) outranked `details.tool` (0,1,1) and its `border-radius:0` + left rule won on every
+    /// card. Nothing renders `.msg.tool` without a `<details>` — `addCall()` is the only producer
+    /// and it always builds one — so the rule is gone rather than beaten with `!important`, and the
+    /// card's folded geometry is the phone's: 7px of vertical padding, a radius between Thinking's
+    /// 12px and the composer's 18px, and rounded inner blocks.
+    #[test]
+    fn a_tool_card_is_the_only_rule_that_shapes_it() {
+        // The legacy line, not its comment: a comment naming the rule is fine, the rule is not.
+        let css = INDEX_HTML
+            .split("<style>")
+            .nth(1)
+            .and_then(|rest| rest.split("</style>").next())
+            .expect("the page carries its stylesheet");
+        let mut bare = String::new();
+        let mut rest = css;
+        while let Some(before) = rest.split("/*").next() {
+            bare.push_str(before);
+            match rest[before.len()..].split_once("*/") {
+                Some((_, after)) => rest = after,
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        bare.push_str(rest);
+        // A `.msg.tool` selector of its own (not the shared margin list `.msg.tool, details.msg.tool`)
+        // is the legacy line: nothing draws a tool row without a `<details>`.
+        let standalone = bare.lines().find(|l| {
+            let sel = l.split('{').next().unwrap_or("").trim();
+            sel == ".msg.tool"
+        });
+        assert!(
+            standalone.is_none(),
+            "a rule of its own still shapes `.msg.tool`: {standalone:?}"
+        );
+        assert!(
+            !bare.contains("border-left:3px solid var(--line)"),
+            "no rule down a tool card's left edge"
+        );
+        for rule in [
+            // the card's own shape
+            "border-radius:14px;",
+            "details.tool > summary { display:flex; align-items:center; gap:10px; padding:7px 12px; }",
+            // the inner blocks join the rounded family
+            "details.tool pre.block { margin:2px 12px 4px 22px; padding:6px 9px; border-radius:6px;",
+            "border:1px solid var(--line); border-radius:6px; background:color-mix(in srgb, var(--panel) 70%, transparent);",
+            // collapsed rows sit tighter than they did
+            "padding:0; margin:0 0 6px;",
+            ".msg.tool, details.msg.tool { margin:0 0 6px; }",
+        ] {
+            assert!(bare.contains(rule), "the page keeps {rule}");
+        }
+        // The neighbours the issue puts out of scope are untouched.
+        for keep in [
+            "details.reasoning > summary { font-style:normal; padding:8px 13px; }",
+            "border-radius:12px;",
+        ] {
+            assert!(css.contains(keep), "the page still styles {keep}");
+        }
     }
 
     /// The header's pills are read-outs: the live tick re-reads the gateway and the effort, so the
