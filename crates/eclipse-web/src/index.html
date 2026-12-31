@@ -1288,7 +1288,7 @@
      colour the phone client paints its working line — not in the dim body text.
      `#2563`: it is a field of the controls row now, not a row of its own. `#2552` gave it a row
      of its own between the controls and the composer, so `thinking…` sat on the line under
-     `JUDGED effort model` — a separate line from the controls it reports on, where the phone
+     `SMART effort model` — a separate line from the controls it reports on, where the phone
      client has them in one row. `flex:0 1 auto` is what keeps the reserved height without
      reserving a column: an empty line is zero wide and the `.grow` spacer still puts the
      controls against the right edge, and a long notice shrinks (`min-width:0`) into an ellipsis
@@ -1544,8 +1544,19 @@
   #taskstable tbody tr:hover td {
     background:color-mix(in srgb, var(--fg) 3%, transparent); }
   /* per-table fields */
+  /* `#3073`: `overflow-wrap:anywhere` lets a long word break **and** makes the cell's min-content
+     width one character, so a `table-layout:auto` table is free to shrink the name column to a
+     single character and hand the freed width to the prose beside it. The tools pane's NAME
+     column landed at 54 px and `audio_understand` drew as six stacked fragments. `break-word`
+     still breaks a name that genuinely cannot fit, without contributing to min-content sizing,
+     which is the half that was wanted. */
   #crontable td.name, #mcptable td.name, #toolstable td.name, #botstable td.name {
-    font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
+    font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:break-word; }
+  /* The floor and the ceiling on the tools name column, so the description keeps its room: the
+     longest tool name in the registry is 35 characters, and the prose beside it can wrap. */
+  #toolstable td.name { min-width:24ch; max-width:24ch; }
+  /* ...which is why the description is the column that absorbs the squeeze. */
+  #toolstable td.prompt { overflow-wrap:anywhere; }
   #crontable td.when, #mcptable td.when, #flaretable td.age, #flaretable td.jobs,
   #flaretable td.cost { color:var(--dim); white-space:nowrap; }
   #mcptable td.cmd { font-family:ui-monospace, monospace; overflow-wrap:anywhere; color:var(--dim); }
@@ -1977,12 +1988,12 @@
     <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
     <!-- `#340`: the aux route decides `ask`-policy calls in `smart` mode, so some run without a
          card. Same row, same rule as `yolo`: a mode that decides without asking says so. -->
-    <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">judged</span>
+    <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">smart</span>
     <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
          back down when they are not, and it says how much is waiting there. It hangs from this row
          (already `position:relative`) and stays out of flow. -->
     <!-- `#2717`: the model and the effort are the most-changed two settings in the app, and this
-         is the row that already answers "what is this doing" — after `judged` and before the
+         is the row that already answers "what is this doing" — after `smart` and before the
          shell. The pane hide rules hide `#statsrow`, so with the pills here they go with the pane.
          Each wrapper is what its menu hangs from: the pill's own right edge, whatever follows. -->
     <span id="modelwrap">

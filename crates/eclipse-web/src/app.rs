@@ -18102,7 +18102,7 @@ mod tests {
             !aside.contains("id=\"model\""),
             "the sidebar no longer carries a model control: {aside:.0}"
         );
-        // `#2717`: the pill is back on the controls row, after `judged` and before the shell —
+        // `#2717`: the pill is back on the controls row, after `smart` and before the shell —
         // it is the row that already answers "what is this doing", and the pane hide rules hide
         // `#statsrow`, so a pill there goes with the pane.
         let row = html
@@ -23121,6 +23121,79 @@ mod tests {
             INDEX_HTML.contains("#toolsfind:focus-visible {"),
             "the filter input has no keyboard-focus ring"
         );
+        // `#3073`: `overflow-wrap:anywhere` on the name breaks a long word **and** makes the
+        // cell's min-content one character, so a `table-layout:auto` table shrank the NAME column
+        // to 54 px and drew `audio_understand` as six stacked fragments. The shared rule breaks
+        // with `break-word` (which costs no min-content), the tools column gets a floor and a
+        // ceiling, and the prose beside it is the column that absorbs the squeeze.
+        assert!(
+            INDEX_HTML.contains("color:var(--accent); overflow-wrap:break-word; }"),
+            "the name rule still breaks with `anywhere`, which collapses the column"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolstable td.name { min-width:24ch; max-width:24ch; }"),
+            "the tools name column has no floor, so the description takes its width"
+        );
+        assert!(
+            INDEX_HTML.contains("#toolstable td.prompt { overflow-wrap:anywhere; }"),
+            "the description column is not the one that wraps anywhere"
+        );
+    }
+
+    /// `#3072`: `#3045` gave the smart approval mode one word on every terminal surface and the
+    /// dashboard was not in the commit, so the pill still read `judged` — a second name for the
+    /// mode nobody else used. The word is `smart` on the pill too, and what shows it is still the
+    /// agent's own flag, so a reload reports what is really in force.
+    #[tokio::test]
+    async fn the_smart_approval_pill_says_smart_and_follows_the_agents_own_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        for (judging, hidden) in [(true, false), (false, true)] {
+            let store = SessionStore::new(dir.path().join("sessions"));
+            let agent = Arc::new(
+                Agent::new(
+                    Arc::new(Canned),
+                    Arc::new(ToolRegistry::default()),
+                    store.clone(),
+                    "sys".into(),
+                    3,
+                )
+                .with_approval_judge(judging),
+            );
+            assert_eq!(
+                agent.approval_judge(),
+                judging,
+                "the flag the page reads is the one set here"
+            );
+            let st = Arc::new(authed(Some(agent), store, "m", None));
+            let Html(html) = index(
+                State(st),
+                HeaderMap::new(),
+                Query(BootQuery { session: None }),
+            )
+            .await;
+            let at = html
+                .find("id=\"judge\"")
+                .expect("the smart-approval pill is on the controls row");
+            let rest = &html[at..];
+            let open = rest.find('>').expect("the pill's start tag closes");
+            let close = rest.find("</span>").expect("the pill closes");
+            assert_eq!(
+                &rest[open + 1..close],
+                "smart",
+                "the pill says the one word every other surface says"
+            );
+            assert!(
+                !rest[..close].contains("judged"),
+                "the old word is on the pill again: {:?}",
+                &rest[..close]
+            );
+            assert_eq!(
+                rest[..open].contains("hidden"),
+                hidden,
+                "the pill is shown exactly while the agent is judging: {:?}",
+                &rest[..open]
+            );
+        }
     }
 
     fn reasoning_req(body: serde_json::Value) -> HttpRequest<Body> {
@@ -23881,7 +23954,9 @@ mod tests {
         let row_at = INDEX_HTML
             .find("id=\"statsrow\"")
             .expect("the controls row");
-        let judge_at = INDEX_HTML.find("id=\"judge\"").expect("the judged pill");
+        let judge_at = INDEX_HTML
+            .find("id=\"judge\"")
+            .expect("the smart-approval pill");
         let model_at = INDEX_HTML.find("id=\"model\"").expect("the model pill");
         let effort_at = INDEX_HTML.find("id=\"effort\"").expect("the effort pill");
         let jump_at = INDEX_HTML.find("id=\"jump\"").expect("the jump button");
@@ -23891,7 +23966,7 @@ mod tests {
         );
         assert!(
             judge_at < model_at && model_at < effort_at && effort_at < jump_at,
-            "JUDGED, then model, then effort, then the jump button"
+            "SMART, then model, then effort, then the jump button"
         );
         assert!(
             !(model_at > bar_at && model_at < row_at),
@@ -24143,7 +24218,7 @@ mod tests {
                 "{id} is in the controls row as well as the header"
             );
         }
-        // `#2717`: the model and the effort are on the controls row, after `judged` and before
+        // `#2717`: the model and the effort are on the controls row, after `smart` and before
         // the shell, and the header carries only the gateway dot and the workspace toggle.
         for id in ["id=\"effort\"", "id=\"model\""] {
             assert!(row.contains(id), "{id} is not on the controls row");
@@ -24153,7 +24228,7 @@ mod tests {
             row.find("id=\"judge\"").unwrap() < row.find("id=\"model\"").unwrap()
                 && row.find("id=\"model\"").unwrap() < row.find("id=\"effort\"").unwrap()
                 && row.find("id=\"effort\"").unwrap() < row.find("id=\"jump\"").unwrap(),
-            "JUDGED, then the model, then the effort, then the jump button"
+            "SMART, then the model, then the effort, then the jump button"
         );
         for id in ["id=\"judge\"", "id=\"termbtn\""] {
             assert!(row.contains(id), "{id} left the controls row");
@@ -24228,7 +24303,7 @@ mod tests {
     /// `#2552`, `#2563`: the run's line is a field of the controls row, above the composer.
     ///
     /// `#2552` gave it a row of its own between the controls and the message box, so `thinking…`
-    /// sat under `JUDGED effort model` on a separate line. `#2563`: the phone client has the
+    /// sat under `SMART effort model` on a separate line. `#2563`: the phone client has the
     /// working line and the controls in one row, and a person reading "thinking…" wants the model
     /// and the effort that is thinking beside it. The line is still above the composer, and the
     /// row still reserves the height, so nothing moves when it comes and goes.
