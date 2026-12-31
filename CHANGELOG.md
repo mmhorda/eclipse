@@ -4,7 +4,9 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
-## [Unreleased]
+## [0.42.10] — 2027-01-01
+
+A route's flare lane count now comes from the profile that serves the backend rather than from the profile's name (`#3238`), and `[provider]` can state one of its own. Six defects around `[provider.roles]` (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`) are fixed with it. No shape step above is repeated here; the release ships **42**.
 
 ### The shipped flare budget now holds the job list the tool advertises (`#3237`)
 
@@ -48,7 +50,16 @@ Now it does, `[provider]` carries one, and the dashboard's route form writes it 
 refusing the key as one only a named route may hold. `starter-v42.keys` freezes the shape and
 `runtime.rs` passes the resolved profiles into the slot table.
 
-### A route is not reported as unreachable, hidden, or un-detachable when the roles table names it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`)
+### A named route carries no roles table of its own (`#3137`)
+
+`NamedRoute::new` cleared `approver`, `title` and `judge` (`#2785`) but not the
+`[provider.roles]` map `#3007` put beside them, so every route — `default` included — carried
+the whole table and the doc comment's "what is left is exactly one provider's settings" was
+still not true. It clears the table now; role resolution reads `self.provider.roles`, and
+`a_named_route_carries_no_roles_table_of_its_own` asserts the table is empty on every
+declared route while the role still resolves off `[provider]`.
+
+### A route is not reported as unreachable, hidden or pickable-hidden when the roles table names it (`#3138`, `#3139`, `#3140`, `#3141`, `#3142`)
 
 `[provider.roles]` (`#3007`) names a route per role — `approver`, `title`, `judgement`, `delegate`
 — and four places in `config.rs` read the top-level role keys and forgot the table, each with the
@@ -65,11 +76,6 @@ own read-back refused the file; `route_detach_and_remove` then used `split_once(
 entry out even once it knew to — it is `rsplit_once` now. `aux_is_shadowed` (`#3142`) checked the
 three top-level keys only, so a config whose three housekeeping roles all live in the table had a
 dead `[provider] aux` and was told nothing about it.
-
-One more, in the same constructor: `NamedRoute::new` (`#3137`) cleared `approver`, `title` and
-`judge` (`#2785`) but not the table beside them, so every route — `default` included — carried
-the whole `[provider.roles]` map and the doc comment's "what is left is exactly one provider's
-settings" was still not true. It clears the table now.
 
 `validate_route` (`#3140`) gained the `!route.config.roles.is_empty()` check `validate_routes`
 already had, so a route carrying its own table is refused with a message naming `roles` rather
