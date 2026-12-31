@@ -15502,6 +15502,16 @@ mod tests {
                 && page.contains("paintMark(btn, copiedMark);"),
             "the helper paints the glyph, not a label"
         );
+        assert!(
+            page.contains("const raw = el.dataset.args || '';")
+                && page.contains("if (raw.trim() && raw.trim() !== '{}') return { label: 'copy arguments', text: raw };"),
+            "a tool row without a defining argument copies its raw arguments, not display text"
+        );
+        assert!(
+            page.contains("copyRow.append(copyGlyph());")
+                && !page.contains("copyRow.append(copyGlyph(), document.createTextNode('id'))"),
+            "the session menu's copy control is only the glyph"
+        );
         for gone in [
             "copy.textContent = 'copy'",
             "copyVerb.textContent = 'copy'",
@@ -24295,9 +24305,9 @@ mod tests {
     /// A call card is the tool's own name and the one argument it touched, chosen by the server:
     /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
     ///
-    /// The shape is the phone's card: the gateway's one-line phrase on the title line, and a
-    /// smaller second line naming the tool or the argument (`cmd`) only when it says something the
-    /// phrase does not. The copy glyph rides the header row.
+    /// The shape follows the current phone card: the gateway's phrase on one line, with the tool
+    /// name only as a fallback second line when no phrase was supplied. The copy glyph rides the
+    /// header row, and raw arguments remain the fallback payload rather than display text.
     #[test]
     fn a_call_card_names_the_tool_and_its_argument() {
         assert!(
@@ -24305,14 +24315,16 @@ mod tests {
             "the card's row is the light, the title block, the count and the copy glyph"
         );
         assert!(
-            INDEX_HTML.contains("const label = (c.phrase || c.name || 'tool').trim() || 'tool';")
-                && INDEX_HTML.contains("toolname.textContent = label;"),
+            INDEX_HTML.contains("const hasPhrase = typeof c.phrase === 'string'")
+                && INDEX_HTML
+                    .contains("const label = hasPhrase ? c.phrase.trim() : (c.name || 'tool');"),
             "the title line is the gateway's phrase, falling back to the tool name"
         );
         assert!(
-            INDEX_HTML.contains("const subject = (c.subject || '').trim();")
-                && INDEX_HTML.contains("if (subject && !label.includes(subject)"),
-            "the argument comes from the server and is not repeated when the phrase names it"
+            INDEX_HTML.contains(
+                "cmd.textContent = !hasPhrase && c.name && c.name !== label ? c.name : '';"
+            ),
+            "the tool name is a fallback second line only when the phrase is absent"
         );
         assert!(
             !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),
