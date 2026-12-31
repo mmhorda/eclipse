@@ -475,27 +475,20 @@ pub async fn gate(
     // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
     let may_run = match consent {
         Consent::Granted => Ok(()),
-        Consent::Ask => approved(approver, &loaded.recipe, &at).await,
+        Consent::Ask => approved(approver, &loaded.recipe, &at, &loaded.path).await,
         Consent::Refused => Err(
             "this run may not execute shell commands (`tools.shell` is not `allow`), so it was \
              left for you: run `eclipse verify` in that directory"
                 .to_string(),
         ),
     };
+    // `#3195`: what the budget is held to, computed while the recipe file is still readable and
+    // committed only once the recipe really ran (`#1518`) — before the blocking job was even
+    // spawned, a refused spawn left the run held to a recipe that had never executed.
+    let loaded_path = loaded.path.clone();
+    let held_project = verify::recipe_project(&loaded.path).unwrap_or_else(|| at.clone());
     let report = match may_run {
         Ok(()) => {
-            // `#1518`: the run is held to a promise from the moment a promise is *kept*, not from
-            // the moment one was found. A run whose `tools.shell` refused the recipe — or whose card
-            // was declined — never ran it, so a recipe it writes afterwards is a new promise rather
-            // than a replaced check, and diagnosing it as a rewrite is a sentence about something
-            // that never happened (and, in `block`, a retry spent on a promise nobody made).
-            budget.held = true;
-            budget.held_path = Some(loaded.path.clone());
-            // `#2657`/`#2658`: the project this recipe is about, recorded while the file is still
-            // readable — a run that breaks or deletes it must still be held to it.
-            budget.held_project =
-                Some(verify::recipe_project(&loaded.path).unwrap_or_else(|| at.clone()));
-            budget.promise = loaded_digest;
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
             // `select!`'s cancel arm could not win, Stop looked ignored for the length of a
@@ -512,13 +505,34 @@ pub async fn gate(
             // The same promise the pre-run check used: `inspect` asks the same question after the
             // recipe has run, and answering it from the mtime alone would report the run as having
             // written a recipe it restored (`#1514`).
-            let promise = budget.promise;
+            let promise = loaded_digest;
             match tokio::task::spawn_blocking(move || {
                 inspect(&at, &loaded, &wrote, run_started, promise, stop.as_ref())
             })
             .await
             {
-                Ok(report) => report,
+                Ok(report) => {
+                    // `#1518`: the run is held to a promise from the moment a promise is *kept*,
+                    // not from the moment one was found. A run whose `tools.shell` refused the
+                    // recipe — or whose card was declined — never ran it, so a recipe it writes
+                    // afterwards is a new promise rather than a replaced check, and diagnosing it
+                    // as a rewrite is a sentence about something that never happened (and, in
+                    // `block`, a retry spent on a promise nobody made).
+                    //
+                    // `#3195`: the four fields were committed *before* the blocking job was even
+                    // spawned, so when the pool refused the job (or the runner panicked) the gate
+                    // said "the recipe did not run" while the run was already marked held to a
+                    // recipe and digest that had never executed — every later write was then
+                    // reported as rewriting a check that never ran. They go in here, where the
+                    // recipe really did run.
+                    budget.held = true;
+                    budget.held_path = Some(loaded_path.clone());
+                    // `#2657`/`#2658`: the project this recipe is about, recorded while the file
+                    // is still readable — a run that breaks or deletes it must still be held to it.
+                    budget.held_project = Some(held_project.clone());
+                    budget.promise = loaded_digest;
+                    report
+                }
                 // The pool refused the job, or the recipe runner panicked. Nothing was proven, and
                 // saying so is the honest answer: a silent gate would read as a pass.
                 Err(error) => {
@@ -883,11 +897,13 @@ async fn approved(
     approver: &dyn Approver,
     recipe: &verify::Recipe,
     at: &Path,
+    recipe_path: &Path,
 ) -> Result<(), String> {
     ask(
         approver,
         recipe,
         at,
+        recipe_path,
         card_commands(recipe, &verify::Phase::all()),
     )
     .await
@@ -902,11 +918,13 @@ pub(crate) async fn approved_build(
     approver: &dyn Approver,
     recipe: &verify::Recipe,
     at: &Path,
+    recipe_path: &Path,
 ) -> Result<(), String> {
     ask(
         approver,
         recipe,
         at,
+        recipe_path,
         card_commands(recipe, &[verify::Phase::Build]),
     )
     .await
@@ -962,10 +980,16 @@ fn card_commands(recipe: &verify::Recipe, phases: &[verify::Phase]) -> Vec<Strin
 }
 
 /// Put `commands` on the run's own gate as one card, and run them only if it is allowed.
+///
+/// `#3197`: the payload named `<project>/.eclipse/environment.json` whatever the recipe had been
+/// loaded from, so a recipe kept in the store (`$ECLIPSE_HOME/recipes/<hash>.json`) was approved
+/// under a path that does not exist and does not hold the commands on the card. The path the
+/// recipe was really read from is the one the person is consenting to.
 async fn ask(
     approver: &dyn Approver,
     recipe: &verify::Recipe,
     at: &Path,
+    recipe_path: &Path,
     commands: Vec<String>,
 ) -> Result<(), String> {
     let listing = card_listing(&commands)?;
@@ -977,8 +1001,7 @@ async fn ask(
             recipe.name,
             at.display()
         ),
-        serde_json::json!({ "recipe": at.join(verify::RECIPE_FILE), "commands": commands })
-            .to_string(),
+        serde_json::json!({ "recipe": recipe_path, "commands": commands }).to_string(),
     );
     match approver.decide(&pending).await {
         crate::approvals::Decision::Allow => Ok(()),
@@ -1188,12 +1211,185 @@ mod tests {
     use super::*;
     use crate::tools::{AllowAll, DenyAll};
 
+    /// The tests that point `ECLIPSE_HOME` at a scratch recipe store take this in turn: the
+    /// variable is process-wide, and a stored-recipe lookup that lands in another test's store is
+    /// a test that passes or fails by scheduling. A `tokio` mutex because the one test that needs
+    /// it is a `#[tokio::test]` and holds it across an `await`.
+    static ENV_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Restores an environment variable when it goes out of scope.
+    ///
+    /// `Drop` is what makes the test safe on a panic: a `set_var` with no restore leaves the next
+    /// test in the binary reading somebody else's store.
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self(name, previous)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("eclipse-gate-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `#3197`: the `Pending` payload named `<project>/.eclipse/environment.json` whatever the
+    /// recipe had really been loaded from, so a recipe kept in the store was put up for approval
+    /// under a path that does not exist and does not hold the commands on the card.
+    ///
+    /// The whole `gate` path is gone through, because the bug was in the argument the call site
+    /// passed — a test on `ask` alone would only have asserted the parameter it was handed.
+    #[tokio::test]
+    async fn a_card_for_a_stored_recipe_names_the_file_the_recipe_came_from() {
+        struct Shown(std::sync::Mutex<Option<String>>);
+        #[async_trait::async_trait]
+        impl Approver for Shown {
+            async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+                *self.0.lock().unwrap() = Some(call.args.clone());
+                crate::approvals::Decision::Allow
+            }
+        }
+        let _env = ENV_SERIAL.lock().await;
+        let root = scratch("stored-recipe-card");
+        // A project with no `.eclipse/environment.json` of its own: the store is where its recipe
+        // lives, and a workspace here gets emptied and rebuilt often enough that this is the
+        // ordinary case, not an exotic one.
+        let store = root.join("recipes");
+        std::fs::create_dir_all(&store).unwrap();
+        let stored = verify::save_in(
+            &root,
+            &verify::Recipe {
+                name: "stored".into(),
+                build: vec!["true".into()],
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+        let _home = EnvGuard::set("ECLIPSE_HOME", &root);
+        // `store_dir()` is `$ECLIPSE_HOME/recipes`, which is where `save_in` just wrote.
+        assert_eq!(verify::store_dir().as_deref(), Some(store.as_path()));
+        assert!(
+            !root.join(verify::RECIPE_FILE).exists(),
+            "the fixture has to be a stored recipe, not the project's own"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let card = Shown(std::sync::Mutex::new(None));
+        let mut budget = Budget::default();
+        let wrote = vec![root.join("main.c")];
+        gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
+            &mut budget,
+            Consent::Ask,
+            &card,
+            None,
+        )
+        .await;
+        let args = card.0.lock().unwrap().clone().expect("a card was put up");
+        let named: PathBuf = serde_json::from_str::<serde_json::Value>(&args)
+            .ok()
+            .and_then(|v| v.get("recipe").and_then(|r| r.as_str()).map(PathBuf::from))
+            .unwrap_or_default();
+        assert_eq!(
+            named, stored,
+            "the card names the file the commands came from: {args}"
+        );
+        assert!(
+            !named.ends_with(Path::new(".eclipse").join(verify::RECIPE_FILE)),
+            "and not the project's own path, which does not exist here: {args}"
+        );
+    }
+
+    /// `#3195`: the four budget fields were committed *before* the blocking job was even spawned,
+    /// so when the pool refused it — or the runner panicked — the gate said "the recipe did not
+    /// run" while the run was already marked held to a recipe and digest that had never executed.
+    /// Every later write was then reported as rewriting a check that never ran, and in `block` a
+    /// retry was spent on a promise nobody made.
+    ///
+    /// A refused spawn cannot be forced from a test, so this pins the invariant the fix rests on
+    /// in the shape the gate does produce: a recipe that did not run leaves the budget unheld, and
+    /// the `spawn_blocking` `Ok` arm is the only place the fields are written.
+    ///
+    /// What it does **not** prove: that an `Err` from `spawn_blocking` reaches that arm's absence.
+    /// That is the code fact — `budget.held` is assigned inside `Ok(report)` only — and the
+    /// refusal it pins here is the same one (`#1518`) through the other door.
+    #[tokio::test]
+    async fn a_recipe_that_did_not_run_leaves_the_run_held_to_nothing() {
+        let root = scratch("held-after-run");
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "true".into(),
+                build: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("main.c")];
+        let mut budget = Budget::default();
+        gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Refused,
+            &AllowAll,
+            None,
+        )
+        .await;
+        assert!(
+            !budget.held,
+            "nothing ran, so nothing is held: {:?}",
+            budget.held_path
+        );
+        assert!(budget.promise.is_none() && budget.held_path.is_none());
+
+        // And once it really runs, the same four fields are committed.
+        let mut budget = Budget::default();
+        gate(
+            Gate::Warn,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        assert!(budget.held, "a recipe that ran is what the run is held to");
+        assert_eq!(
+            budget.held_path.as_deref(),
+            Some(root.join(verify::RECIPE_FILE).as_path())
+        );
     }
 
     /// `#1675`: a card naming no command at all is not a menu. `ask` still put one up — a summary

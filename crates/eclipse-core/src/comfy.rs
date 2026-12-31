@@ -876,6 +876,90 @@ pub struct MusicRequest {
     pub quality: String,
 }
 
+/// `#3202`: cancels a queued ComfyUI job when the future that queued it is dropped without ever
+/// reaching its own `cancel`.
+///
+/// `run_job` awaits `wait_for`, and a caller's per-call cancel (`#3087`) drops that future rather
+/// than letting it return: the job stayed queued and the GPU went on rendering it. `Drop` cannot
+/// await, so the guard hands the two requests to a detached task. Disarmed the moment the job ends
+/// by itself, so a finished render is never interrupted.
+struct JobCancelGuard<'a> {
+    renderer: &'a Renderer,
+    /// Owned, not borrowed: the guard lives until the `Rendered` this call returns, which carries
+    /// the id out with it.
+    prompt_id: String,
+    armed: bool,
+}
+
+impl<'a> JobCancelGuard<'a> {
+    fn new(renderer: &'a Renderer, prompt_id: &str) -> Self {
+        Self {
+            renderer,
+            prompt_id: prompt_id.to_string(),
+            armed: true,
+        }
+    }
+
+    /// The job reached an answer of its own: nothing here may interrupt it any more.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for JobCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.renderer.cancel_detached(&self.prompt_id);
+        }
+    }
+}
+
+/// `#3202`: the same hand-off for the post-render hook.
+///
+/// `after_render` is what puts the resident writer back on its cards (`#1853`). A generation future
+/// dropped mid-render never reached the line that awaits it, so the hook was skipped and the next
+/// run found the cards still held. Armed before the job is queued and disarmed once the hook has
+/// run for real; `Drop` gives it to a detached task with `ok = false`, which is the truth about a
+/// render nobody waited for.
+struct HookGuard {
+    hook: Option<Arc<dyn RenderHook>>,
+    lane: &'static str,
+    armed: bool,
+}
+
+impl HookGuard {
+    fn new(hook: &Option<Arc<dyn RenderHook>>, lane: &'static str) -> Self {
+        Self {
+            hook: hook.clone(),
+            lane,
+            armed: hook.is_some(),
+        }
+    }
+
+    /// The render reached its own ending: the hook ran, or the caller is about to run it.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(hook) = self.hook.clone() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let lane = self.lane;
+        tokio::spawn(async move {
+            let _ = hook.after_render(lane, false).await;
+        });
+    }
+}
+
 /// The ComfyUI client: plain HTTP against the root, no OpenAI dialect.
 #[derive(Debug, Clone)]
 pub struct Renderer {
@@ -1300,9 +1384,13 @@ impl Renderer {
             hook.before_render("image").await?;
         }
         let started = SystemTime::now();
+        // `#3202`: armed for the length of the render, so a dropped future still hands the card
+        // back (`HookGuard`).
+        let mut handback = HookGuard::new(&hook, "image");
         let result = self
             .run_job(&graph, &bucket, started, self.route.timeout)
             .await;
+        handback.disarm();
         let warning = match (&hook, &result) {
             (Some(hook), _) => hook.after_render("image", result.is_ok()).await,
             (None, _) => None,
@@ -1425,7 +1513,9 @@ impl Renderer {
         }
         let started = SystemTime::now();
         let timeout = Duration::from_secs(self.video.timeout_secs.max(1));
+        let mut handback = HookGuard::new(&hook, "video");
         let result = self.run_job(&graph, &bucket, started, timeout).await;
+        handback.disarm();
         let warning = match &hook {
             Some(hook) => hook.after_render("video", result.is_ok()).await,
             None => None,
@@ -1530,7 +1620,9 @@ impl Renderer {
             native: (0, 0),
             final_dims: (0, 0),
         };
+        let mut handback = HookGuard::new(&hook, "music");
         let result = self.run_job(&graph, &bucket, started, timeout).await;
+        handback.disarm();
         let warning = match &hook {
             Some(hook) => hook.after_render("music", result.is_ok()).await,
             None => None,
@@ -1617,10 +1709,19 @@ impl Renderer {
             .map(str::to_string);
         let graph = strip_marker(graph);
         let prompt_id = self.submit(&graph).await?;
+        // `#3202`: the job is queued from here on, and this future may be dropped — a caller's
+        // cancel (`#3087`) drops the whole `generate_image` future. The `Err` arm below never ran,
+        // so `/interrupt` + `/queue delete` were never sent and the GPU went on rendering a job
+        // nobody wanted. The guard cancels it from `Drop`, where an `await` is not available.
+        let mut queued = JobCancelGuard::new(self, &prompt_id);
         let entry = match self.wait_for(&prompt_id, timeout).await {
-            Ok(entry) => entry,
+            Ok(entry) => {
+                queued.disarm();
+                entry
+            }
             Err(e) => {
                 // The GPU is not left rendering a job nobody wants.
+                queued.disarm();
                 self.cancel(&prompt_id).await;
                 return Err(e);
             }
@@ -1775,6 +1876,37 @@ impl Renderer {
             .json(&serde_json::json!({"delete": [prompt_id]}))
             .send()
             .await;
+    }
+
+    /// [`Self::cancel`] in a shape `Drop` can call (`#3202`).
+    ///
+    /// A dropped future cannot `await`, and this one is dropped routinely: the per-call cancel of
+    /// `#3087` drops the whole generation future while `wait_for` is polling `/history`. So the
+    /// request is built here and handed to a detached task — best-effort, like the awaited one, and
+    /// never more than the two requests that stop a job nobody is waiting for.
+    fn cancel_detached(&self, prompt_id: &str) {
+        let interrupt = self
+            .request(reqwest::Method::POST, "/interrupt")
+            .json(&serde_json::json!({"prompt_id": prompt_id}))
+            .build();
+        let delete = self
+            .request(reqwest::Method::POST, "/queue")
+            .json(&serde_json::json!({"delete": [prompt_id]}))
+            .build();
+        let (Ok(interrupt), Ok(delete)) = (interrupt, delete) else {
+            return;
+        };
+        let client = self.client.clone();
+        // `tokio::spawn` needs a runtime. A `Drop` that runs while the runtime is already shutting
+        // down has nothing to hand the request to and nothing to keep alive; there is no job to
+        // stop that matters more than the shutdown itself.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        tokio::spawn(async move {
+            let _ = client.execute(interrupt).await;
+            let _ = client.execute(delete).await;
+        });
     }
 
     /// Take the saved file out of a finished entry: the host output directory when the operator
@@ -3630,6 +3762,144 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("max_bytes"), "{err}");
         assert!(err.contains("out.png"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#3202`: a generation future dropped mid-render never reached its own `cancel` or its
+    /// `after_render` — the per-call cancel of `#3087` drops the whole future — so the job stayed
+    /// queued on the GPU and the resident writer's card was never handed back.
+    ///
+    /// Both halves are asserted against a real socket: the `/interrupt` + `/queue delete` the
+    /// guard sends, and the hook call it makes.
+    #[tokio::test]
+    async fn a_render_future_dropped_mid_job_still_cancels_and_hands_the_card_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = TEST_SERIAL.lock().await;
+
+        struct Recording {
+            after: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl RenderHook for Recording {
+            async fn before_render(&self, _lane: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn after_render(&self, _lane: &str, ok: bool) -> Option<String> {
+                // A dropped future did not succeed at anything.
+                assert!(
+                    !ok,
+                    "a render nobody waited for is not a render that worked"
+                );
+                self.after.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-comfy-drop-{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(dir.join("image")).unwrap();
+        std::fs::write(dir.join("image/trivial.json"), MOCK_TEMPLATE).unwrap();
+
+        // `/history` answers a job that is still running, so `wait_for` keeps polling and the
+        // future never ends on its own — exactly the shape a cancel lands in.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorder = recorder.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let head_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(at);
+                        }
+                    };
+                    let Some(head_end) = head_end else { return };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    recorder.lock().unwrap().push(path.clone());
+                    let body = if path.starts_with("/object_info") {
+                        r#"{"PrimitiveString":{"input":{"required":{}}},"SaveImage":{"input":{"required":{}}}}"#
+                            .to_string()
+                    } else if path.starts_with("/prompt") {
+                        r#"{"prompt_id":"p1"}"#.to_string()
+                    } else if path.starts_with("/history") {
+                        // Still running: no `status_str`, so `wait_for` polls on.
+                        r#"{"p1":{"status":{"completed":false},"outputs":{}}}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let renderer = mock_renderer(&base, dir.clone());
+        let hook = Arc::new(Recording {
+            after: AtomicUsize::new(0),
+        });
+        // The cancel a caller's Stop performs: poll the render a moment, then drop it. Boxed so
+        // the future is really dropped — `tokio::pin!` gives a reference, and dropping that leaves
+        // the future alive on the stack, which is the one thing this test must not do.
+        let request = ImageRequest::new("a barn", "landscape", 7).with_model(Some("trivial"));
+        {
+            let mut running = Box::pin(renderer.render_image(&request, Some(hook.clone())));
+            let _ = tokio::time::timeout(Duration::from_millis(1200), &mut running).await;
+        }
+
+        // The guard's two requests go out on a detached task; give it a moment to land.
+        let already_cancelled = || {
+            let paths = seen.lock().unwrap();
+            paths.iter().any(|p| p.starts_with("/interrupt"))
+                && paths.iter().any(|p| p.starts_with("/queue"))
+        };
+        for _ in 0..50 {
+            if already_cancelled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let paths = seen.lock().unwrap().clone();
+        assert!(
+            paths.iter().any(|p| p.starts_with("/interrupt")),
+            "the dropped render must stop the job on the server: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.starts_with("/queue")),
+            "and take it out of the queue: {paths:?}"
+        );
+        assert_eq!(
+            hook.after.load(Ordering::SeqCst),
+            1,
+            "the post-render hand-back ran exactly once for the dropped render"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

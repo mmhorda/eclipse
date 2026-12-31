@@ -1060,8 +1060,13 @@ impl Diagnostics {
                              to ask",
                         ));
                     };
-                    if let Err(why) =
-                        crate::verify_gate::approved_build(approver, &loaded.recipe, at).await
+                    if let Err(why) = crate::verify_gate::approved_build(
+                        approver,
+                        &loaded.recipe,
+                        at,
+                        &loaded.path,
+                    )
+                    .await
                     {
                         return Ok(unproven(&format!(
                             "the project's build command was not approved, so nothing was \

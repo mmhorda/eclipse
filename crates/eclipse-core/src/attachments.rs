@@ -11,8 +11,10 @@
 //!   `<root>/<session>/<sha256[:16]>-<name>.<ext>`. Never rewritten; the hash in the name means a
 //!   re-sent picture costs nothing and two sessions' copies stay distinct. A later turn can crop it
 //!   at full resolution, hand it to a render as a reference, or send it as a file.
-//! - **The working copy**, at or under [`COPY_TARGET_BYTES`], sent to the model. Shrunk to
-//!   [`MAX_EDGE`] and then by quality, in that order, because resolution is what a model reads.
+//! - **The working copy**, at or under [`COPY_TARGET_BYTES`], sent to the model. JPEG steps its
+//!   quality down at [`MAX_EDGE`] first (`shrink` tries q88, q78 there) and only then lowers the
+//!   edge, because resolution is what a model reads: a 2048 px copy at q70 still has the text in
+//!   it and a 1024 px copy at q95 does not.
 //!   PNG stays PNG (a screenshot re-encoded as JPEG rings around text, which is exactly what the
 //!   model was asked about); JPEG stays JPEG at q88.
 //!
@@ -631,6 +633,8 @@ impl Helper {
 fn shrink(helper: Helper, from: &Path, to: &Path, ext: &str) -> Result<u32, String> {
     let jpeg = ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg");
     let steps = if jpeg {
+        // Quality first, at the full edge: a 2048 px copy at q78 still has the text in it, and a
+        // 1024 px copy at q95 does not.
         vec![(MAX_EDGE, 88), (MAX_EDGE, 78), (1536, 82), (1024, 80)]
     } else {
         // PNG is lossless: the only step that works is fewer pixels.
@@ -2220,5 +2224,37 @@ pub(crate) mod tests {
             .unwrap_or_else(|why| panic!("the empty copy was trusted: {why}"));
         assert!(again.resized);
         assert_eq!(std::fs::read(&again.working).unwrap(), copy);
+    }
+
+    /// `#3206`: the module docs and [`shrink`] disagreed about the order a working copy is shrunk
+    /// in — the header said "shrunk to [`MAX_EDGE`] and then by quality", and `shrink` steps JPEG
+    /// quality down at `MAX_EDGE` first. A doc that contradicts the code it describes sends the
+    /// reader to the wrong place, so this pins both halves against the same text.
+    #[test]
+    fn the_module_doc_and_shrink_agree_on_the_order_a_working_copy_is_shrunk_in() {
+        let source = include_str!("attachments.rs");
+        // What the code attempts, read off the step list as written.
+        let steps_at = source
+            .find("vec![(MAX_EDGE, 88)")
+            .expect("`shrink` still lists its JPEG steps inline");
+        let steps = &source[steps_at..];
+        assert!(
+            steps.starts_with("vec![(MAX_EDGE, 88), (MAX_EDGE, 78), (1536, 82), (1024, 80)]"),
+            "two qualities at MAX_EDGE come before any lower edge: {steps}"
+        );
+        // And the module header has to describe that order, not the reverse.
+        let doc = source
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            doc.contains("quality down at [`MAX_EDGE`] first"),
+            "the header states the order the code takes: {doc}"
+        );
+        assert!(
+            !doc.contains("Shrunk to"),
+            "the header must not claim resolution goes first any more: {doc}"
+        );
     }
 }
