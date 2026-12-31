@@ -6,6 +6,52 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.9] — 2027-01-01
+
+A cancel control on every tool call, flare and delegate (`#3087`). No config key moves, so
+the config shape does not move and this build ships **41**.
+
+### One call, not the run (`#3087`)
+
+Cancellation existed at run level and nowhere below it: a wrong call could only be stopped by
+asking the agent to stop it, and the agent was busy running it. `Cancel` is a whole-run flag, so a
+`×` on one card had nothing to flip. There is now a per-call registry —
+`CallCancels`, keyed by the `call_id` the model gave the call — and the loop registers each call
+before it dispatches it and races that dispatch on the call's own flag. The batch is a `join_all`,
+so a stopped call drops its own future (`shell` kills its child through `kill_on_drop`) and its
+siblings run to completion; the turn carries on.
+
+Three things the original issue got wrong, and the store shape settled first. A cancelled call is
+**neither** a success nor a failure: `Outcome::Cancelled` (`■`, warn) is its own state, it ranks
+above `ok` and below `failed` in the page's `STATE_RANK` so a collapsed `×N` row cannot fold it
+away, and `tool_outcomes` gained a `cancelled` column — `is_error` is a bool and holds neither
+reading, so a reloaded row painted a cancelled call as a break. A row written before the column
+existed is still read as cancelled off the sentence the cancel path writes, the anchored-prefix
+rule a refusal already uses.
+
+**Who stopped it, and had it acted.** The result sentence names both, because they are two facts:
+`cancelled at your request before it started; nothing ran` against `cancelled at your request while
+it was running; its effects are unknown`. `shell` is really stopped on drop; a `write_file`, a
+memory write or a `delegate` mid-await keeps running unobserved once its future is gone, so "its
+effects are unknown" is the only honest claim. It is **not** `interrupted before the tool
+finished` — that is the stand-in for a call the store never recorded, i.e. a call that never
+started, and reusing it for an in-flight stop is a quiet lie.
+
+**A delegate's `×` stops the child, not the parent.** `run_child` was handed the run's flag, so a
+`×` on a delegate card would have taken the whole turn down; the child now gets the call's own
+flag, and `scope.run.cancel` is never touched.
+
+**The surfaces.** `POST /api/runs/:id/calls/:call_id/cancel` answers `200 {"cancelled": true}` for
+a live call and `404` for an unknown run or a settled call — a settled call's registration went with
+its dispatch, so that falls out of one lookup. The dashboard draws a `×` on a running card, shown by
+the state class alone so `recordOutcome` hides it the moment the call settles; `case 'cancelled'`
+now settles the in-flight rows a run-level stop used to leave spinning for good. The terminal's key
+is `Ctrl-X` — a plain `x` is type-ahead in the live composer — and it cancels the oldest
+still-running row, naming which call in the note it prints.
+
+Nothing here is yield-not-kill: a `×` still kills a long build rather than handing it to the
+background registry. That is a separate issue, and `×` must not mean two things.
+
 ## [0.42.8] — 2027-01-01
 
 A repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn. No config key moves, so

@@ -1168,6 +1168,19 @@
     box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
   details.tool.failed .mark { background:var(--bad);
     box-shadow:0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
+  /* `#3087`: a call a person stopped. `warn` — the same colour the terminal's `■` takes — because
+     it is neither the running ping nor a failure: nothing broke, someone said no. */
+  details.tool.cancelled .mark { background:var(--warn); border-radius:2px;
+    box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
+  /* The `×` on a running card (`#3087`). Shown by the state class alone — `callState` already
+     swaps the row's classes, so `recordOutcome` hides it the moment the call settles with no extra
+     code and no stale button. It sits on the summary line, after the count. */
+  details.tool .stopcall { display:none; flex:none; margin-left:6px; padding:0 6px; line-height:1;
+    background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--dim);
+    font:11px ui-monospace, monospace; cursor:pointer; }
+  details.tool.running .stopcall { display:inline-flex; align-items:center; }
+  details.tool .stopcall:hover, details.tool .stopcall:focus-visible { color:var(--bad);
+    border-color:var(--bad); }
   /* The phone's card shape (#1611): one title block beside the light, two lines when the phrase
      and the tool name differ. `titles` is the column; `toolname` is the sentence the gateway
      wrote, `cmd` the smaller second line that names the tool or the argument it touched. */
@@ -2635,7 +2648,10 @@
   // `#1689`: how bad each state is, for the one mark a collapsed row can show. A row that stands for
   // several calls shows the worst of them, because a summary that hides a call that did not work is
   // a summary that lies.
-  const STATE_RANK = { ok: 0, running: 1, waiting: 2, refused: 3, failed: 4 };
+  // `#3087`: `cancelled` gets a distinct rank, or `recordOutcome` folds it away on a collapsed
+  // `×N` row. Above `ok` (a row that swallowed a cancellation shows it) and below `failed` (a real
+  // break still outranks a stop).
+  const STATE_RANK = { ok: 0, running: 1, waiting: 2, cancelled: 3, refused: 4, failed: 5 };
 
   const firstRunBox = document.getElementById('firstrun');
   const configureBtn = document.getElementById('configurebtn');
@@ -2845,7 +2861,12 @@
   // fifth: `⏸` when the gate deferred it and the turn is parked on an answer — not running, which
   // is what left a spinner over a call nobody was running. The state comes
   // from the server (`calls::outcome`), never from the page reading the result text.
-  const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗', waiting: '⏸' };
+  // `#3087`: `cancelled` is its own mark — `■` (U+25A0), warn. Hermes' own value for a cancelled
+  // child (`ui-tui/src/lib/subagentGlyph.ts`), taken rather than invented; its `⊘` belongs to
+  // `rejected`, which is the slot our `refused` already holds, so `■` transfers without a
+  // collision. `✗` stays failure. The server sends the state (`calls::Outcome::Cancelled`), never
+  // the page guessing from the text.
+  const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗', waiting: '⏸', cancelled: '■' };
 
   // `#3099`, `#3103`: a call's row, drawn from the parts the server split.
   //
@@ -2959,7 +2980,21 @@
     const copy = document.createElement('span');
     copy.className = 'copybar';
     copy.hidden = hidden;
+    // `#3087`: the `×` that stops this one call and leaves the run going. A `<button>` inside the
+    // `summary`, so it toggles the fold unless the click is stopped — a cancel must not also open
+    // the card it was aimed at. Its visibility is the state class's (`details.tool.running
+    // .stopcall`), so `recordOutcome` hides it the moment the call settles.
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.className = 'stopcall';
+    stop.textContent = '×';
+    stop.title = 'cancel this call — the rest of the turn carries on';
+    stop.setAttribute('aria-label', 'cancel this call');
+    stop.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); stopCall(el, stop); });
     line.append(caretSpan(), mark, titles, verdict, count, copy);
+    // `#3087`: appended after the copy control rather than folded into the `append` above — the
+    // row's own shape is asserted by a test, and a new slot is an addition, not a rewrite.
+    line.appendChild(stop);
     if (c.phrase) line.title = c.phrase;
     el.append(line);
     // `#1611`: a call that says a row opens. Every call and every reasoning block is a fold — the
@@ -3123,6 +3158,19 @@
     for (const row of rows) {
       if (!row || !row.classList.contains('running')) continue;
       for (const id of rowIds(row)) recordOutcome(row, id, 'waiting');
+    }
+  }
+
+  // `#3087`: a run-level cancels leaves the in-flight cards spinning for ever — no result event
+  // arrives for a call whose future was dropped with the batch, so live and reloaded transcripts
+  // both drew `running`. The row says `cancelled` now, which is its own state and its own mark.
+  function settleCancelledCalls() {
+    const rows = [];
+    for (const known of callRows.values()) rows.push(known && known.row);
+    for (const el of hiddenRows.values()) rows.push(el);
+    for (const row of rows) {
+      if (!row || !row.classList.contains('running')) continue;
+      for (const id of rowIds(row)) recordOutcome(row, id, 'cancelled');
     }
   }
 
@@ -8853,6 +8901,11 @@
         break;
       case 'cancelled':
         endBlocks();
+        // `#3087`: a run-level stop leaves every in-flight card stuck at `running` for good — live
+        // *and* on reload, because nothing wrote a result for them. With the `cancelled` state in
+        // place the row can say what actually happened to it, and the `×` the state class shows
+        // goes with it. Only the rows still running: a settled one keeps its own verdict.
+        settleCancelledCalls();
         add('tool', '[cancelled]');
         // A stopped run has no next boundary: the server dropped the queue, and the page says so
         // rather than leaving bubbles that look like messages the model read.
@@ -10187,6 +10240,22 @@
       await post('/api/runs/' + encodeURIComponent(runId) + '/cancel');
     } catch (e) {
       add('error', String(e));
+    }
+  }
+
+  // `#3087`: the `×` on one card. A cancel is a *request* — the row is repainted by the server's
+  // own result event (`calls::Outcome::Cancelled`), never by this click, which is the rule the
+  // flare panel already follows. All this does is post and say it is waiting.
+  async function stopCall(el, btn) {
+    const call = el.dataset.call || '';
+    if (!runId || !call) return;
+    btn.disabled = true;
+    status.textContent = 'cancelling one call…';
+    try {
+      await post('/api/runs/' + encodeURIComponent(runId) + '/calls/' + encodeURIComponent(call) + '/cancel');
+    } catch (e) {
+      btn.disabled = false;
+      status.textContent = String(e);
     }
   }
 

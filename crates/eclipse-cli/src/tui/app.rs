@@ -60,6 +60,9 @@ pub enum ToolState {
     Running,
     Ok,
     Failed,
+    /// `#3087`: a call a person stopped with `Ctrl-X`. Its own state because it is neither a
+    /// success nor a break — the glyph is `■` (warn), the one Hermes uses for a cancelled child.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +376,10 @@ pub enum Action {
     },
     /// Stop the run in flight; the prompt stays in the session.
     CancelRun,
+    /// `#3087`: stop **one** running call and let the turn carry on — `Ctrl-X`. The loop picks
+    /// which call (the oldest still-running row) and the note it prints says which, because "the
+    /// running call" is ambiguous in a batch.
+    CancelCall,
     Quit,
     /// A slash command the loop handles; carries the command word.
     Command(String),
@@ -2146,7 +2153,12 @@ impl App {
                         ..
                     } = &mut self.blocks[i]
                     {
-                        *state = if is_error {
+                        // `#3087`: a call a person stopped is its own state — not `Failed`, which
+                        // draws a break on the terminal for a call nothing broke — and the sentence
+                        // the loop wrote is what says so (`ToolOutcome::cancelled`).
+                        *state = if eclipse_core::cancel::is_cancelled_sentence(&output) {
+                            ToolState::Cancelled
+                        } else if is_error {
                             ToolState::Failed
                         } else {
                             ToolState::Ok

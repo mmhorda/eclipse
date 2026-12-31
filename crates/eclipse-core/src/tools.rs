@@ -110,6 +110,12 @@ pub struct RunScope {
     /// The run's cancellation flag, so a tool that starts *another agent* can give it the same one.
     /// A work that outlives the run that asked for it is exactly what cancellation is about.
     pub cancel: crate::cancel::Cancel,
+    /// `#3087`: the per-call cancel registry. The loop registers a call before dispatching it and
+    /// races that dispatch on the call's own flag, so a front holding this (the dashboard's
+    /// `LiveRun`, the terminal's running flight) stops one call and the rest of the batch runs on.
+    /// One registry per run, for the reason `cancel` is one per run: a second run must never see
+    /// another run's flags.
+    pub calls: crate::cancel::CallCancels,
     /// Tool results observed during this run, read by [`MemoryTool`](crate::tools_memory::MemoryTool)
     /// so a write overlapping one of them asks first (`#482`). One buffer per run, not one per
     /// agent: two runs on the same agent used to clear each other's observations, which approved
@@ -225,6 +231,7 @@ impl RunScope {
             session: session.to_string(),
             children: crate::tools_delegate::ChildLedger::default(),
             cancel: crate::cancel::Cancel::new(),
+            calls: crate::cancel::CallCancels::new(),
             turn_results: Arc::default(),
             writes: RunWrites::new(),
             steer: None,
@@ -234,6 +241,16 @@ impl RunScope {
     /// The same scope, carrying the run's cancellation flag.
     pub fn cancellable(mut self, cancel: &crate::cancel::Cancel) -> Self {
         self.cancel = cancel.clone();
+        self
+    }
+
+    /// `#3087`: the same scope, carrying the per-call cancel registry the run was given.
+    ///
+    /// The handle the run is handed and the registry a surface keeps a row of have to be the same
+    /// one — `#2374`'s lesson for `steer`, and it holds here for the same reason: a registry built
+    /// inside the run is a map no `×` can ever reach.
+    pub fn with_calls(mut self, calls: &crate::cancel::CallCancels) -> Self {
+        self.calls = calls.clone();
         self
     }
 
@@ -621,6 +638,10 @@ pub struct ToolOutcome {
     /// it had. The loop stops the turn and keeps the call as pending; a caller that ignores this
     /// would show the model a result for work that never happened.
     pub deferred: bool,
+    /// `#3087`: a person stopped this call with the `×` while the rest of the batch kept running.
+    /// Not a failure — nothing broke — and not a success either; the store keeps it in its own
+    /// column so a reloaded row draws the same mark the live one did.
+    pub cancelled: bool,
     /// Pictures the answer carries (`#1190`). Empty for every text-only tool, which is all of them
     /// until one has something to show.
     pub images: Vec<crate::message::ImagePart>,
@@ -633,6 +654,7 @@ impl ToolOutcome {
             is_error: false,
             malformed: false,
             deferred: false,
+            cancelled: false,
             images,
         }
     }
@@ -642,6 +664,7 @@ impl ToolOutcome {
             is_error: true,
             malformed: false,
             deferred: false,
+            cancelled: false,
             images: Vec::new(),
         }
     }
@@ -652,6 +675,7 @@ impl ToolOutcome {
             is_error: true,
             malformed: true,
             deferred: false,
+            cancelled: false,
             images: Vec::new(),
         }
     }
@@ -662,6 +686,22 @@ impl ToolOutcome {
             is_error: true,
             malformed: false,
             deferred: true,
+            cancelled: false,
+            images: Vec::new(),
+        }
+    }
+    /// `#3087`: a call a person stopped. It did not fail and it did not answer — the sentence says
+    /// which issuer stopped it and whether it had already started, so the model knows whether it
+    /// has effects to account for.
+    pub(crate) fn cancelled(who: crate::cancel::Who, phase: crate::cancel::Phase) -> Self {
+        Self {
+            output: crate::cancel::cancelled_sentence(who, phase),
+            // Not an error: nothing broke, someone said no to *this* call. `is_error` is still what
+            // an older reader has, and the store keeps the real verdict beside it (`#3087`).
+            is_error: false,
+            malformed: false,
+            deferred: false,
+            cancelled: true,
             images: Vec::new(),
         }
     }

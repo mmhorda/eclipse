@@ -281,6 +281,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.9** | A cancel control on every tool call, flare and delegate (`#3087`): a per-call `CallCancels` registry on the run, raced per dispatch, so a `×` on one card drops that call and the batch carries on; the cancelled call is its own state (`■` warn) kept in a `tool_outcomes.cancelled` column, a delegate's `×` stops the child and not the parent, and `POST /api/runs/:id/calls/:call_id/cancel` plus the terminal's `Ctrl-X` are the two doors — config shape does not move (**41**) |
 | **0.42.8** | A repair to 0.42.7: `drawCallLabel` overwrote the coloured spans it had just drawn whenever `phrase !== verb + target + tail`, which is every `shell` row, so the folded card went back to a bare `Ran` (`#3099`, `#3103`) — config shape does not move (**41**) |
 | **0.42.7** | Five defects in the call row. Core records the phrase's argument as `present::Target`, so a folded card names its command again (`#3099`) and the dashboard styles a muted verb beside a coloured target with no prefix table of its own (`#3103`); a settled call reads in the past tense on the page, in the chat and in the card (`#3102`); reasoning is counted in characters once in core, `thinking` then `thought` (`#3101`); and `process`, `web_search` and the three `generate_*` tools have a phrase instead of their bare id (`#3100`) — config shape does not move (**41**) |
 | **0.42.6** | Three dashboard fixes. A legacy `.msg.tool` rule outranked `details.tool` and its `border-radius:0` plus left rule won on every tool card — the rule is gone and the card takes the phone's folded geometry (`#3093`); the model pill stops naming the session you just left on a blank pane (`#3092`); and the sign-in page wears the dashboard's and Android's login theme (`#3094`) — config shape does not move (**41**) |
@@ -359,6 +360,15 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
+**0.42.9 is released**: the cancel control on every tool call, flare and delegate (`#3087`). A
+per-call registry — `CallCancels`, keyed by the model's `call_id` — sits on the run, the loop
+registers a call before dispatching it and races that dispatch on the call's own flag, so a `×` on
+one card drops that call and the rest of the batch runs on. A cancelled call is its own state
+(`Outcome::Cancelled`, `■` warn) rather than a failure, kept in a `tool_outcomes.cancelled` column
+because `is_error` is a bool and holds neither reading; a delegate's `×` stops the child and leaves
+the parent run going; `POST /api/runs/:id/calls/:call_id/cancel` and the terminal's `Ctrl-X` are
+the two doors. No config key moves, so the config shape does not move and this build ships **41**.
+
 **0.42.8 is released**: a repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn
 — `drawCallLabel` appended the muted verb, the coloured target and the tail and then rewrote
 `host.textContent = phrase` whenever `phrase !== verb + target + tail`, which is the normal case for
@@ -375,12 +385,11 @@ with `thinking` and `thought` as the verb (`#3101`); and `process`, `web_search`
 `generate_*` tools have a phrase instead of their bare id (`#3100`). No config key moves, so the
 config shape does not move and this build ships **41**.
 
-What is open is one feature and one design question. The cancel control on every tool call, flare
-and delegate (`#3087`) is started and unfinished: an in-progress per-call cancel registry exists in
-an unmerged worktree and is deliberately out of this release, because a half-wired cancel is worse
-than none — a press that cancels nothing reads as a broken surface. It wants the whole seam: a
-`call_id`-keyed registry, `POST /api/runs/:id/calls/:call_id/cancel`, a card that draws × only
-while the call runs, and the TUI's own key.
+What is open is one design question. The cancel control on every tool call, flare and delegate
+(`#3087`) shipped the whole seam in 0.42.9: a `call_id`-keyed registry, the per-call route, a card
+that draws × only while the call runs, and the terminal's own key. What it deliberately did not do
+is yield-not-kill — a `×` still kills a long command rather than handing it to the background
+registry, which is a separate issue and must not be folded into the same press.
 
 The roadmap is otherwise empty: the three enhancements that were open all closed in 0.42.3, and a
 second role wanting its own route (`[provider.roles]`), a config-driven `[[provider.policy]]`
@@ -395,12 +404,11 @@ risk classifier reads `-delete`/`--delete` as their own token, so `gh pr merge �
 no longer parks a turn on the approval card (`#3089`). No config key moves, so the config shape
 does not move and this build ships **41**.
 
-What is open is one feature and one design question. The cancel control on every tool call, flare
-and delegate (`#3087`) is started and unfinished: an in-progress per-call cancel registry exists in
-an unmerged worktree and is deliberately out of this release, because a half-wired cancel is worse
-than none — a press that cancels nothing reads as a broken surface. It wants the whole seam: a
-`call_id`-keyed registry, `POST /api/runs/:id/calls/:call_id/cancel`, a card that draws × only
-while the call runs, and the TUI's own key.
+What is open is one design question. The cancel control on every tool call, flare and delegate
+(`#3087`) shipped the whole seam in 0.42.9: a `call_id`-keyed registry, the per-call route, a card
+that draws × only while the call runs, and the terminal's own key. What it deliberately did not do
+is yield-not-kill — a `×` still kills a long command rather than handing it to the background
+registry, which is a separate issue and must not be folded into the same press.
 
 The roadmap is otherwise empty: the three enhancements that were open all closed in 0.42.3, and a
 second role wanting its own route (`[provider.roles]`), a config-driven `[[provider.policy]]`

@@ -1411,6 +1411,12 @@ fn build_lines_from(
                 let (glyph, colour) = match state {
                     ToolState::Running => ("⏺", WARN),
                     ToolState::Ok => ("✓", OK),
+                    // `#3087`: `■` (U+25A0), warn — Hermes' own value for a cancelled child
+                    // (`ui-tui/src/lib/subagentGlyph.ts`), taken rather than invented. Its `⊘`
+                    // belongs to `rejected`, which is the slot our refusal already holds, so `■`
+                    // is the one that transfers without a collision. Never falls through to
+                    // `Failed`: a cancelled call is not a break.
+                    ToolState::Cancelled => ("■", WARN),
                     ToolState::Failed if refused => ("⊘", WARN),
                     ToolState::Failed => ("✗", BAD),
                 };
@@ -8846,6 +8852,29 @@ mod tool_row_tests {
             output: output.into(),
             diff: Vec::new(),
         }
+    }
+
+    /// `#3087`: a call a person stopped draws `■` — its own state and its own mark, never the
+    /// `✗` a break gets. Proven on the rendered row, not on the match arm: the arm is what the
+    /// test would be quoting back.
+    #[test]
+    fn a_cancelled_call_draws_the_square_and_not_the_break() {
+        let said = eclipse_core::cancel::cancelled_sentence(
+            eclipse_core::cancel::Who::User,
+            eclipse_core::cancel::Phase::InFlight,
+        );
+        let app = app_with(vec![shell(&said, ToolState::Cancelled)]);
+        let lines = super::tests::rendered(&app);
+        let row = lines
+            .iter()
+            .find(|l| l.contains("Ran"))
+            .unwrap_or_else(|| panic!("no call row drawn: {lines:#?}"));
+        assert!(
+            row.contains('\u{25a0}'),
+            "the cancelled glyph is U+25A0: {row}"
+        );
+        assert!(!row.contains('\u{2717}'), "a stop is not a break: {row}");
+        assert!(!row.contains('\u{2298}'), "and not a refusal either: {row}");
     }
 
     /// `#3038`: a folded row with a diff badge appended the badge *after* the head had already
