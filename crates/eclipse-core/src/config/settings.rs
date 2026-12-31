@@ -217,6 +217,8 @@ pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     ("provider", "judge", Kind::Str),
     ("provider", "delegate", Kind::Str),
     ("provider", "fallback", Kind::List),
+    // `#3238`: the lane count a stock install had no way to state.
+    ("provider", "max_parallel", Kind::Integer),
     ("provider", "temperature", Kind::Float),
     ("provider", "max_tokens", Kind::Integer),
     ("provider", "profile", Kind::Str),
@@ -990,6 +992,7 @@ pub fn about(path: &str) -> &'static str {
         ("provider.window_tokens", "This route's model window in tokens (skips the endpoint probe for this route only); 0 = ask the endpoint for the model that answers"),
         ("provider.delegate", "Route for `delegate` child agents unless the call names one; unset falls back to the run's route; unknown name refused at load"),
         ("provider.fallback", "Ordered route chain on transient failures; unset = `default` alone; empty or unknown route refused at load; unlisted routes need `--route`"),
+        ("provider.max_parallel", "How many flares this route may run at once; unset takes the profile's declared capacity (`openai` 4, `ollama-cloud` 3, `custom` 1, and 1 for any local address)"),
         ("provider.max_retries", "Extra attempts after a request fails with 408, 429 or 5xx, or could not be sent (0 = never)"),
         ("provider.max_tokens", "Max tokens per reply; unset = do not send a cap (server default)"),
         ("provider.model", "The model every request asks for"),

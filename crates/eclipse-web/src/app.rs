@@ -8499,6 +8499,9 @@ fn edit_default_provider_text(
                 "vision" => cfg.provider.vision.is_some(),
                 "max_tokens" => cfg.provider.max_tokens.is_some(),
                 "temperature" => cfg.provider.temperature.is_some(),
+                // `#3238`: `provider.max_parallel` is a typed scalar like those three, so an
+                // overlay cannot clear a base value with `null`.
+                "max_parallel" => cfg.provider.max_parallel.is_some(),
                 _ => false,
             })
     };
@@ -8608,6 +8611,20 @@ fn edit_default_provider_text(
             &budget.to_string(),
         );
     }
+    // `#3238`: the `[provider]` route states its own lane count now, so the form's `max_parallel`
+    // is written under `[provider]` rather than refused. `null` clears it, by the same rule
+    // `vision`/`max_tokens`/`temperature` keep above.
+    if let Some(max_parallel) = body.max_parallel {
+        edited = match max_parallel {
+            Some(n) => eclipse_core::config::toml_set_value(
+                &edited,
+                "provider",
+                "max_parallel",
+                &n.to_string(),
+            ),
+            None => clear(edited, "max_parallel")?,
+        };
+    }
     Ok(edited)
 }
 
@@ -8643,17 +8660,16 @@ async fn update_route(
     }
     let is_default = name == eclipse_core::config::DEFAULT_ROUTE;
     if is_default
-        && (body.max_parallel.flatten().is_some()
-            || body
-                .group
-                .as_ref()
-                .and_then(|g| g.as_deref())
-                .is_some_and(|g| !g.trim().is_empty()))
+        && body
+            .group
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .is_some_and(|g| !g.trim().is_empty())
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "`max_parallel` and `group` belong on a named `[[provider.route]]`, not under \
-             `[provider]`",
+            "`group` belongs on a named `[[provider.route]]`, not under `[provider]`: a group is \
+             routes that share one server, and `[provider]` is one route",
         )
         .into_response();
     }
@@ -32165,6 +32181,40 @@ model = \"small\"
                 .ok()
                 .expect("setting a value is never refused");
         assert!(set.contains("max_tokens = 2048"), "{set}");
+    }
+
+    /// `#3238`: `provider.max_parallel` is a setting now, so the route form's `max_parallel` is
+    /// written under `[provider]` for the `default` route instead of being refused as a key that
+    /// only a named route may carry.
+    #[test]
+    fn the_default_route_form_writes_a_lane_count_under_provider() {
+        let base_text = "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"m\"\n";
+        let body = |json: &str| -> RouteWrite {
+            serde_json::from_str(json).expect("the form's own JSON shape")
+        };
+        let set = edit_default_provider_text(base_text, &body(r#"{"max_parallel":10}"#), None)
+            .ok()
+            .expect("the [provider] route states its own lane count");
+        assert!(set.contains("max_parallel = 10"), "{set}");
+        let cfg = eclipse_core::config::Config::from_toml_str(&set).expect("still valid TOML");
+        assert_eq!(
+            cfg.provider.max_parallel,
+            Some(10),
+            "the key lands on [provider], which is the route it configures"
+        );
+        // Clearing it is a comment, by the same rule the other typed scalars keep.
+        let cleared = edit_default_provider_text(&set, &body(r#"{"max_parallel":null}"#), None)
+            .ok()
+            .expect("a key the base itself set can be cleared there");
+        assert!(cleared.contains("# max_parallel = 10"), "{cleared}");
+        assert!(
+            eclipse_core::config::Config::from_toml_str(&cleared)
+                .expect("still valid TOML")
+                .provider
+                .max_parallel
+                .is_none(),
+            "the key is gone"
+        );
     }
 
     /// `#1962`: clearing `provider.fallback` or `flares.routes` under a profile overlay writes

@@ -17,6 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.10**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from the tag (crates.io is the record of what is published). A route's flare lane count comes from the profile that serves the backend (`#3238`) — `openai` 4, `ollama-cloud` 3, `custom` 1, and one lane for any local address, with the capacity declared on `ProviderProfile` and a manifest allowed to state its own; `[provider] max_parallel` is a setting at last, so a stock install can state one. Six `[provider.roles]` defects land with it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`). Config shape moves: **42**.
 - **0.42.9**, dated **2027-01-01** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). A cancel control on every tool call,
   flare and delegate (`#3087`): a per-call `CallCancels` registry keyed by the model's `call_id`,
@@ -289,6 +290,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.10** | A route's flare lane count comes from the profile that serves the backend (`#3238`) — `ollama-cloud` 3, `openai` 4, `custom` 1, and one lane for any local address — with the capacity declared on `ProviderProfile` and `[[provider.route]] max_parallel` still the override; `[provider] max_parallel` is a setting at last, so a stock install can state one. Six `[provider.roles]` defects with it: a named route no longer carries the role table (`#3137`), and a route the table names is reached (`#3138`), stays in the picker (`#3141`), is referenced and detached (`#3139`), makes `aux` shadowed (`#3142`), and is refused inside a route (`#3140`) — config shape goes to **42** |
 | **0.42.9** | A cancel control on every tool call, flare and delegate (`#3087`): a per-call `CallCancels` registry on the run, raced per dispatch, so a `×` on one card drops that call and the batch carries on; the cancelled call is its own state (`■` warn) kept in a `tool_outcomes.cancelled` column, a delegate's `×` stops the child and not the parent, and `POST /api/runs/:id/calls/:call_id/cancel` plus the terminal's `Ctrl-X` are the two doors. Plus the rail's selection (`#3107`): a `Set` of ids that survives the list refresh, a select-all on every date heading with a real tri-state, and active/selected as two distinguishable states — config shape does not move (**41**) |
 | **0.42.8** | A repair to 0.42.7: `drawCallLabel` overwrote the coloured spans it had just drawn whenever `phrase !== verb + target + tail`, which is every `shell` row, so the folded card went back to a bare `Ran` (`#3099`, `#3103`) — config shape does not move (**41**) |
 | **0.42.7** | Five defects in the call row. Core records the phrase's argument as `present::Target`, so a folded card names its command again (`#3099`) and the dashboard styles a muted verb beside a coloured target with no prefix table of its own (`#3103`); a settled call reads in the past tense on the page, in the chat and in the card (`#3102`); reasoning is counted in characters once in core, `thinking` then `thought` (`#3101`); and `process`, `web_search` and the three `generate_*` tools have a phrase instead of their bare id (`#3100`) — config shape does not move (**41**) |
@@ -368,8 +370,7 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.42.9 is released**: the cancel control on every tool call, flare and delegate (`#3087`), and
-the dashboard's session selection (`#3107`).
+**0.42.10 is released**: a route's flare lane count comes from the profile that serves the backend (`#3238`), and six `[provider.roles]` defects go with it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`). The config shape goes to **42**.
 
 `#3087`: a per-call registry — `CallCancels`, keyed by the model's `call_id` — sits on the run, the
 loop registers a call before dispatching it and races that dispatch on the call's own flag, so a
@@ -385,7 +386,7 @@ are selectable too; each date heading carries its own select-all with a real tri
 sentence for a name; and **active** (the title's weight) and **selected** (the accent fill) are two
 treatments, with the tick keeping its column and the live ember moving aside for it.
 
-No config key moves, so the config shape does not move and this build ships **41**.
+`provider.max_parallel` is a new key, so the config shape moves and this build ships **42**.
 
 What is open is one issue, and it is filed: **yield-not-kill** (`#3109`). The `×` that 0.42.9 put
 on every card and on `Ctrl-X` **kills** the call — a stopped 20-minute build is gone, not parked —

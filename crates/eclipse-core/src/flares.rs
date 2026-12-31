@@ -189,9 +189,19 @@ pub struct RouteSlot {
 
 impl RouteSlot {
     pub fn of(route: &crate::config::NamedRoute) -> Self {
+        Self::of_with(route, &[])
+    }
+
+    /// `#3238`: [`of`](Self::of) with the plugin profiles the caller resolved, so a manifest's
+    /// `max_parallel` reaches the pool. `runtime.rs` builds the slot table with
+    /// `loaded.provider_profiles()` already in scope, which is why this seam exists.
+    pub fn of_with(
+        route: &crate::config::NamedRoute,
+        profiles: &[crate::provider::ProviderProfile],
+    ) -> Self {
         Self {
             name: route.name.clone(),
-            parallel: route.parallel(),
+            parallel: route.parallel_from(profiles),
             group: route.group.clone(),
         }
     }

@@ -4,9 +4,11 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
-## [Unreleased]
+## [0.42.10] — 2027-01-01
 
-### The shipped flare budget now holds the job list the tool advertises
+A route's flare lane count now comes from the profile that serves the backend rather than from the profile's name (`#3238`), and `[provider]` can state one of its own. Six defects around `[provider.roles]` (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`) are fixed with it. No shape step above is repeated here; the release ships **42**.
+
+### The shipped flare budget now holds the job list the tool advertises (`#3237`)
 
 `flares` takes a job's whole iteration reservation up front and refunds only the part it did not
 use (`#755`), so `[flares] total_iterations` is a ceiling on the whole run and not on one job.
@@ -20,7 +22,65 @@ The default is now `16 x 6 = 96`, computed from `MAX_FLARES_PER_RUN` and
 `DEFAULT_CHILD_ITERATIONS` rather than typed as a number, and `flares_default_to_three_on_one_local_slot`
 asserts the invariant instead of the old literal. A config that wants shorter runs sets a smaller
 `total_iterations` — that is a decision about how long one run may be, which is what the key is
-for. No key is added or renamed, so the config shape stays **41**.
+for. That change added no key; the shape moves in the section below.
+
+### A route's lane count comes from the profile that serves it (`#3238`)
+
+`NamedRoute::default_parallel()` asked whether the profile was *literally named* `openai`, which
+is a different question from the one its own doc comment states — and every case landed wrong.
+Ollama Cloud, the profile `eclipse setup` writes for the cloud preset, is not called `openai`, so
+it got **one** lane: measured in session `1798734526107-509032-0` on 2026-12-31, seven flares ran
+strictly one at a time while `[flares] max_concurrent = 4` sat dead. The local Ollama preset
+writes `profile = "openai"` and got **four**, on one box.
+
+The capacity is now declared where the backend is: `ProviderProfile` (and a manifest's
+`ProviderProfile` def, so a plugin that knows an account can state a number — an additive manifest
+key, the plugin api stays 1) carries `max_parallel`, and the built-ins declare `openai` 4,
+`ollama-cloud` 3 and `custom`/`llamacpp` 1. Three is Ollama Cloud's Pay-as-you-go and Pro
+concurrency, ten on Max and Team (`ollama.com/pricing`, read 2026-12-31) — a fact about the
+account, which is why `max_parallel` on the route stays the operator's override. A route whose
+address is this machine or the LAN gets one lane whatever its profile says: one box swaps models
+rather than multiplying. The old name test survives only as the fallback for a profile nobody
+describes.
+
+`[provider] max_parallel` is the same setting one level up, so `config shape goes to **42**`: a
+stock install's whole route table is `[provider]`, `declared_routes()` built that route without a
+flare shape, and `config explain provider.max_parallel` answered "not a setting this build reads".
+Now it does, `[provider]` carries one, and the dashboard's route form writes it there instead of
+refusing the key as one only a named route may hold. `starter-v42.keys` freezes the shape and
+`runtime.rs` passes the resolved profiles into the slot table.
+
+### A named route carries no roles table of its own (`#3137`)
+
+`NamedRoute::new` cleared `approver`, `title` and `judge` (`#2785`) but not the
+`[provider.roles]` map `#3007` put beside them, so every route — `default` included — carried
+the whole table and the doc comment's "what is left is exactly one provider's settings" was
+still not true. It clears the table now; role resolution reads `self.provider.roles`, and
+`a_named_route_carries_no_roles_table_of_its_own` asserts the table is empty on every
+declared route while the role still resolves off `[provider]`.
+
+### A route is not reported as unreachable, hidden or pickable-hidden when the roles table names it (`#3138`, `#3139`, `#3140`, `#3141`, `#3142`)
+
+`[provider.roles]` (`#3007`) names a route per role — `approver`, `title`, `judgement`, `delegate`
+— and four places in `config.rs` read the top-level role keys and forgot the table, each with the
+same root cause: a route that only the table names looked unused.
+
+`named_as_role` (`#3138`) did not count it, so `routes_outside_chain()` called a live role route
+unreached and `doctor` advised adding it to `[provider] fallback` — which would send ordinary
+turns to a housekeeping route. `media_only_route` (`#3141`) did not either, so a route that
+transcribes *and* takes a role disappeared from `/model` and the dashboard picker, which is
+exactly what that function's doc comment promised not to do. `route_references` (`#3139`) named
+every key `validate_routes` checks except this one, so a removal left the reference behind and its
+own read-back refused the file; `route_detach_and_remove` then used `split_once('.')`, which read
+`provider.roles.approver` as section `provider`, key `roles.approver`, so it could not comment the
+entry out even once it knew to — it is `rsplit_once` now. `aux_is_shadowed` (`#3142`) checked the
+three top-level keys only, so a config whose three housekeeping roles all live in the table had a
+dead `[provider] aux` and was told nothing about it.
+
+`validate_route` (`#3140`) gained the `!route.config.roles.is_empty()` check `validate_routes`
+already had, so a route carrying its own table is refused with a message naming `roles` rather
+than passing the direct call, being written without the table, and failing the read-back as a
+mismatch.
 
 ## [0.42.9] — 2027-01-01
 
