@@ -10,6 +10,7 @@ pub mod cancel;
 pub mod cassette;
 pub mod cgroup;
 pub mod changes;
+pub mod channel;
 pub mod checkpoints;
 pub mod childenv;
 pub mod comfy;

@@ -6507,6 +6507,42 @@ timeout_secs = 5
 Unknown keys are an error, not silence: a typo in a manifest is reported instead of being
 ignored.
 
+### Chat lanes: `[[channel]]`
+
+A channel is a chat service answered by a process, the same way a tool is — the manifest names
+it, and the gateway does not have to have heard of it (`#3066`). Telegram keeps its own adapter;
+a channel is what a *second* lane is.
+
+```toml
+[[channel]]
+name = "signal"                       # the lane's name, in [bots] and the status report
+command = ["sh", "channel.sh"]        # argv, no shell
+cwd = "plugin"
+timeout_secs = 30
+env = ["SIGNAL_TOKEN"]                # names copied from your environment; nothing else is
+```
+
+The process is handed one JSON object on stdin and answers with one on stdout:
+
+```json
+{"event":"message","channel":"signal","plugin":"my-plugin",
+ "message":{"chat":"c1","from":"u1","text":"hello","message_id":"m1","thread":null}}
+```
+
+```json
+{"ignore":true}
+{"reply":"answered without a model"}
+{}
+```
+
+- `ignore` — not for this lane. No turn runs and no session is opened.
+- `reply` — the channel answered it itself (a `/help`, a menu). That text is the answer.
+- `{}` or nothing — this is a conversation, so the turn runs in the lane's own session and the
+  run's reply goes back.
+
+The process decides who may talk to it: only that service knows what a chat id looks like, so
+the `allowed_chats`-shaped rule lives there rather than in Eclipse.
+
 A hook is the one plugin shape with no card of its own — it runs *around* a call somebody else
 made, so there is no moment to put a question in front of you — and that is why `policy` cannot
 turn one on. `deny` keeps it off; `ask` (the default) and `allow` both mean *runs only where

@@ -16,6 +16,7 @@
 //! | `[[provider_profile]]` | an OpenAI-compatible wire profile, overriding a built-in of the same name |
 //! | `[[hook]]` | `before_tool` (may refuse a tool call) or `after_tool` (may rewrite its output) |
 //! | `[[mcp]]` | every tool an MCP server offers, from one stdio JSON-RPC process (see [`crate::mcp`]) |
+//! | `[[channel]]` | a chat lane answered by a process, not by an adapter compiled into the gateway (`#3066`, see [`crate::channel`]) |
 //!
 //! What it deliberately cannot do: replace a built-in tool without saying `override = true`
 //! on that tool, and run without being listed in `[plugins] enabled`. An MCP server is declared
@@ -321,6 +322,32 @@ pub struct Manifest {
     /// [`crate::mcp`]); unlike `[[tool]]`, one entry can contribute many tools.
     #[serde(default, rename = "mcp")]
     pub mcp: Vec<crate::mcp::Spec>,
+    /// `#3066`: a chat lane this plugin answers, as a process rather than an adapter compiled
+    /// into `eclipse-gateway`. See [`crate::channel`] for the envelope.
+    #[serde(default, rename = "channel")]
+    pub channels: Vec<ChannelDef>,
+}
+
+/// `#3066`: one chat lane, answered by a process this manifest names.
+///
+/// The same three things a `[[tool]]` has — a name, a command, a policy — because a channel is
+/// not a new kind of extension, it is the same one with a different question attached: the tool
+/// answers "what may the model call", the channel answers "who may the model hear".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelDef {
+    /// The lane's name, as `[bots]` and the status report use it.
+    pub name: String,
+    /// argv, run without a shell, one message at a time.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub cwd: Cwd,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Names copied from the agent's environment into the process's (nothing else is).
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 fn current_api() -> u32 {
@@ -1368,6 +1395,28 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                         kept.push(def.clone());
                     }
                     plugin.manifest.hooks = kept;
+                    // `#3066`: a channel with no command is the same silent no-op a hook without
+                    // one is — the lane would load, be registered, and answer nothing — so it is
+                    // refused here and named, rather than discovered when a message arrives.
+                    let mut kept_channels = Vec::with_capacity(plugin.manifest.channels.len());
+                    for def in &plugin.manifest.channels {
+                        if def.command.iter().all(|part| part.trim().is_empty()) {
+                            out.problems.push(format!(
+                                "plugin `{}`: channel {:?}: no `command` given",
+                                plugin.name, def.name
+                            ));
+                            continue;
+                        }
+                        if def.name.trim().is_empty() {
+                            out.problems.push(format!(
+                                "plugin `{}`: a [[channel]] entry has an empty `name`",
+                                plugin.name
+                            ));
+                            continue;
+                        }
+                        kept_channels.push(def.clone());
+                    }
+                    plugin.manifest.channels = kept_channels;
                     out.plugins.push(plugin);
                 }
                 Err(why) => {
@@ -1904,6 +1953,104 @@ impl Plugins {
             stdout_cut: out.stdout_cut,
         })
     }
+
+    /// `#3066`: every channel this build loaded, in declaration order.
+    ///
+    /// What a gateway asks to know which lanes exist, rather than reading `[bots]` and knowing
+    /// the name `telegram`: a channel's *name* is its manifest's, and the gateway does not have
+    /// to have heard of it.
+    pub fn channels(&self) -> Vec<ChannelRef<'_>> {
+        let mut out = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for def in &plugin.manifest.channels {
+                out.push(ChannelRef {
+                    name: def.name.clone(),
+                    plugin: plugin.name.clone(),
+                    dir: plugin.dir.clone(),
+                    def,
+                });
+            }
+        }
+        out
+    }
+
+    /// `#3066`: ask the channel named `channel` about one inbound message.
+    ///
+    /// The same `run_command` a plugin tool goes through — same argv-not-a-shell, same scrubbed
+    /// environment, same timeout clamp, same `kill_on_drop` — with the channel's envelope on
+    /// stdin and one JSON object read back off stdout. A channel that is not loaded, or whose
+    /// process failed, answers [`Outbound::ignore`] with the reason in the `Err`: a lane that
+    /// cannot answer a message must not fail a turn the person is waiting on, and the ordinary
+    /// case (this message is not for us) is not an error at all.
+    pub async fn ask_channel(
+        &self,
+        channel: &str,
+        inbound: &crate::channel::Inbound,
+        workspace: &Path,
+        max_bytes: usize,
+    ) -> Result<crate::channel::Outbound, String> {
+        let lanes = self.channels();
+        let lane = lanes.iter().find(|c| c.name == channel).ok_or_else(|| {
+            let known: Vec<&str> = lanes.iter().map(|c| c.name.as_str()).collect();
+            let available = if known.is_empty() {
+                "no enabled plugin declares a [[channel]]".to_string()
+            } else {
+                format!("available: {}", known.join(", "))
+            };
+            format!("no channel named `{channel}`; {available}")
+        })?;
+        if lane.def.command.is_empty() {
+            return Err(format!(
+                "channel `{channel}` in plugin `{}` has no `command`",
+                lane.plugin
+            ));
+        }
+        let cwd = match lane.def.cwd {
+            Cwd::Workspace => workspace.to_path_buf(),
+            Cwd::Plugin => lane.dir.clone(),
+        };
+        let payload = crate::channel::message_payload(channel, &lane.plugin, inbound);
+        let out = run_command(
+            &lane.def.command,
+            &cwd,
+            clamp_timeout(lane.def.timeout_secs),
+            Context {
+                plugin_dir: &lane.dir,
+                workspace,
+                extra_env: &lane.def.env,
+                scripts_dir: self.scripts_dir.as_deref(),
+                max_bytes,
+            },
+            payload,
+        )
+        .await?;
+        // A non-zero exit is the process saying it could not answer, which is the same thing to
+        // this lane as an ignored message: the person gets no reply, and the reason is in `Err`.
+        // `code` is `None` when the process was killed rather than exiting, which is also a
+        // channel that did not answer.
+        match out.code {
+            Some(0) => {}
+            other => {
+                return Err(format!(
+                    "channel `{channel}` exited with {}: {}",
+                    other.map_or_else(|| "no status".to_string(), |c| c.to_string()),
+                    out.stderr.trim()
+                ));
+            }
+        }
+        Ok(crate::channel::Outbound::from_stdout(&out.stdout))
+    }
+}
+
+/// `#3066`: one loaded channel, as the gateway sees it: the name it goes by and where it lives.
+pub struct ChannelRef<'a> {
+    pub name: String,
+    pub plugin: String,
+    pub dir: PathBuf,
+    pub def: &'a ChannelDef,
 }
 
 /// A tool implemented by a plugin command.
@@ -2465,6 +2612,133 @@ mod tests {
             .expect("the entry the registry serves is the one to test");
         assert_eq!(run.plugin, "second");
         assert!(run.stdout.contains("second"), "{:?}", run.stdout);
+    }
+
+    /// `#3066`: a channel is a manifest entry, and the gateway reaches it by the name the
+    /// manifest gives — not by a name `eclipse-gateway` was compiled with.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_channel_manifest_answers_a_message_by_the_name_it_declares() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("lane");
+        // A channel process: reads the envelope on stdin, answers in its own shape.
+        write(
+            &dir,
+            "chan.sh",
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"reply\":\"answered by the lane\"}'\n",
+        );
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"lane\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"signal\"\ncommand = [\"sh\", \"chan.sh\"]\n\
+             cwd = \"plugin\"\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &["lane".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let lanes = loaded.channels();
+        assert_eq!(lanes.len(), 1, "one channel, named by its manifest");
+        assert_eq!(lanes[0].name, "signal");
+        assert_eq!(lanes[0].plugin, "lane");
+
+        let inbound = crate::channel::Inbound {
+            chat: "c1".into(),
+            from: "u1".into(),
+            text: "hello".into(),
+            message_id: Some("m1".into()),
+            thread: None,
+        };
+        let out = loaded
+            .ask_channel("signal", &inbound, tmp.path(), 4096)
+            .await
+            .expect("the lane answered");
+        assert_eq!(out.reply.as_deref(), Some("answered by the lane"));
+        assert!(!out.ignore, "a reply is an answer");
+    }
+
+    /// `#3066`: a channel that says nothing is an ignore, not a failure — and a name no plugin
+    /// declares is refused with the list of what exists.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_channel_that_says_nothing_ignores_and_an_unknown_one_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("quiet");
+        write(&dir, "quiet.sh", "#!/bin/sh\ncat > /dev/null\nexit 0\n");
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"quiet\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"quietlane\"\ncommand = [\"sh\", \"quiet.sh\"]\n\
+             cwd = \"plugin\"\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &["quiet".into()]);
+        let inbound = crate::channel::Inbound {
+            chat: "c1".into(),
+            from: "u1".into(),
+            text: "hello".into(),
+            message_id: None,
+            thread: None,
+        };
+        let out = loaded
+            .ask_channel("quietlane", &inbound, tmp.path(), 4096)
+            .await
+            .expect("an empty answer is not a failure");
+        assert!(out.ignore, "a channel that said nothing is an ignore");
+        assert_eq!(out.reply, None);
+
+        let err = loaded
+            .ask_channel("no-such-lane", &inbound, tmp.path(), 4096)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no-such-lane") && err.contains("quietlane"),
+            "the refusal names the lane asked for and the one that exists: {err}"
+        );
+    }
+
+    /// `#3066`: a channel with no command is refused at load, not discovered when a message
+    /// arrives and the lane answers nothing.
+    #[test]
+    fn a_channel_with_no_command_is_refused_at_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("empty");
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"empty\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"silent\"\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &["empty".into()]);
+        assert!(
+            loaded
+                .problems
+                .iter()
+                .any(|p| p.contains("silent") && p.contains("no `command`")),
+            "a channel with no command loaded quietly: {:?}",
+            loaded.problems
+        );
+    }
+
+    /// `#3066`: a channel is only reachable when its plugin is enabled — an unenabled manifest
+    /// cannot put a lane on the air.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disabled_plugin_offers_no_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("off");
+        write(&dir, "c.sh", "#!/bin/sh\ncat > /dev/null\nprintf '{}'\n");
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"off\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[channel]]\nname = \"offlane\"\ncommand = [\"sh\", \"c.sh\"]\n\
+             cwd = \"plugin\"\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &[]);
+        assert!(
+            loaded.channels().is_empty(),
+            "an unenabled plugin put a lane on the air"
+        );
     }
 
     fn write(dir: &Path, rel: &str, text: &str) {
