@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.42.6`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.42.7`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -6297,8 +6297,12 @@ scrollback. `view::clamp_chars` turns a character budget into whole wrapped line
 The display is also the file's answer, at the per-surface default the process starts with: `[cli]
 reasoning_display` for the terminal and `[web] reasoning_display` for the page, folded by default,
 with `full` drawing every block open and `hidden` drawing none. `folded` is one summary row —
-`💭 reasoning · N line(s) · ^T shows it all` — with no body line (`#2569`), which is what the
-word means on the page too, so the two surfaces cannot be read as disagreeing about it; the
+`💭 thought · 4210 chars · ^T shows it all` — with no body line (`#2569`), which is what the
+word means on the page too, so the two surfaces cannot be read as disagreeing about it. The count
+is **characters**, and the sentence comes from `eclipse_core::present::reasoning_summary` (`#3101`),
+because the three surfaces had three units for one thought: the terminal counted wrapped lines
+(so the number moved with the window), the page counted newlines, the phone counted characters. The
+verb is `thinking` while the block is still arriving and `thought` once it has finished; the
 terminal's `^T` opens the block in place while it is still on screen and echoes a printed one
 below. The key is read once at startup and lives in the front end; a
 `/reasoning` display change is a session override that never writes the file — a keypress is still
@@ -6660,17 +6664,38 @@ in `#log`, because re-adding a cap looks like a tidy-up. The person's turn is a 
 squared right corner; the model's turn is unframed; `details.tool` and `details.reasoning` are
 glass cards (hairline frame, the row radius).
 
-**A call's card is its name and one argument, chosen by the server (`calls::subject`).** The row
-reads `shell cargo check -p eclipse-web` / `read_file crates/x` — a state light (a 7 px dot in the
-state colour, ember with a ping while running), the tool's own name in `--fg`, the argument, and
-the count the tool reported at the right (`exit 0 · 37 lines`, clipped at 46ch). The face glyph
-and the 3 px left rule are gone: at 24 px the emoji was decoration and the column of rules read as
-a table. Which argument is printed is decided in `crates/eclipse-web/src/calls.rs` beside
-`deliverable()` — the page never parses an argument — and it travels as `subject` on both the live
-`tool_call` frame and the replayed row; a tool with nothing of its own to say (`plan`, `process`)
-falls back to `present::call`'s phrase, which is also the row's `title` and the whole command's
-home in `pre`. `present::call`'s sentence is still the one vocabulary the CLI, the terminal and
-Telegram print — the card does not replace it, it names the same call more compactly.
+**A call's card is its phrase, split into a muted verb and a coloured argument (`#3099`, `#3103`).**
+The row reads `● Ran cargo check -p eclipse-web` / `✓ Edited crates/x · +4 −4` — a state light (a 7 px dot
+in the state colour, ember with a ping while running), the verb in `--dim`, the argument in the
+colour of its kind, and the count the tool reported at the right (`exit 0 · 37 lines`, clipped at
+46ch). The face glyph and the 3 px left rule are gone: at 24 px the emoji was decoration and the
+column of rules read as a table.
+
+The split is `eclipse_core::present::Target` — `verb`, `text`, `tail`, `kind` — the arm that wrote
+the phrase records it, and it travels as `verb` / `target` / `tail` / `target_kind` beside `phrase`
+on both the live `tool_call` frame and the replayed row. `calls::parts` reads it and the page
+styles it; **the page keeps no table of verb prefixes**, which is what the phone did
+(`ChatStyle.VERB_PREFIXES`, seventeen prefixes against core's forty-two phrases, silently unmatched
+for the rest). `kind` is a vocabulary (`path` / `str` / `url` / `plain`), not a colour: `t-path`
+takes `--kind-code`, `t-str` `--k-string`, `t-url` `--user`, and `plain` — a command, a job id —
+keeps the row's own text, because a colour that means nothing is worse than none.
+
+**A folded row names its argument (`#3099`).** A shell call's phrase is the single word `Running`,
+so the argument is not in the sentence at all — it is the first line of `block`, whitespace-collapsed,
+the rule the terminal clips by (`COMMAND_FLOOR`). The page drew only the phrase, so six finished
+shell rows read `● Running` with the command nowhere but behind the fold; core now puts the
+command head in `Target` too, so every surface has it without parsing an argument.
+
+**A call that has returned reads in the past tense (`#2919`, `#3102`).** `Call::settled` is
+applied wherever the surface knows the call is over — the terminal's `ToolState::Running` test,
+the page's `state != running`, the chat's result event — so a finished row says `Ran`, `Read`,
+`Wrote`, `Edited` instead of contradicting its own `✓ exit 0`. The page re-words a live card from
+`phrase`/`verb`/`target`/`tail` on the `tool_result` frame (the renderer keeps each call's `Call` by
+id, because the result event carries no arguments) and the chat rewrites its `Piece::Call` words
+through `present::settled_words`.
+
+`present::call`'s sentence is still the one vocabulary the CLI, the terminal, Telegram and the page
+print — the card splits it, it does not replace it.
 
 **The served route is on the list (`#2425`).** `turn_routes` has recorded which route and model
 answered every turn since 0.37.12, but nothing read it: the pill printed `target` (what the next
@@ -6773,7 +6798,9 @@ on the next render, not only in the tab that made it. The picker's rows are buil
 **Thinking and calls on the page** (`crates/eclipse-web/src/calls.rs`, `index.html`). Two things
 the dashboard used to print in full are folds now, and neither touches what is stored or sent.
 
-- Reasoning is a `<details>` with the text in the body and `💭 Thinking · N lines` in the summary,
+- Reasoning is a `<details>` with the text in the body and `thought · 4210 chars` in the summary
+  (`#3101`: characters, counted once in core and carried on the `reasoning` frame — the page counts
+  no newlines of its own),
   built by one function used by both paths — the `reasoning` event while it streams, and
   `m.reasoning_content` when a stored session is replayed — so a reload cannot unfold what the
   stream folded. `<details>`/`<summary>` is what makes it a key as well as a click. `#thinkall`

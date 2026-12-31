@@ -1292,32 +1292,28 @@ fn build_lines_from(
                     "^T shows it all"
                 };
                 if shown.is_empty() {
-                    // Folded, and no preview asked for: the glyph, the word and the count on one
-                    // row, and nothing under it.
-                    let mut tail = String::new();
-                    if !wrapped.is_empty() {
-                        tail.push_str(&format!("{} line(s)", wrapped.len()));
+                    // Folded, and no preview asked for: the glyph, the summary and how to open it
+                    // on one row, and nothing under it — and nothing at all for a block with no
+                    // text, which is what a model that thought and said nothing leaves behind.
+                    if text.trim().is_empty() {
+                        out.push(Line::from(""));
+                        continue;
                     }
-                    if !*done {
-                        if !tail.is_empty() {
-                            tail.push_str(" · ");
-                        }
-                        tail.push_str("thinking");
-                    }
-                    if !open && !wrapped.is_empty() {
-                        if !tail.is_empty() {
-                            tail.push_str(" · ");
-                        }
+                    // `#3101`: the count is core's, in characters, and says `thinking` while the
+                    // block is still growing — the same sentence the page and the phone draw. It
+                    // used to be `wrapped.len()`, so the same thought was `12 line(s)` here, `1
+                    // line` on the page and `4210 chars` on the phone, and the terminal's number
+                    // moved whenever the window was resized.
+                    let mut tail = eclipse_core::present::reasoning_summary(text, !*done);
+                    if !open {
+                        tail.push_str(" · ");
                         tail.push_str(hint);
                     }
-                    if !tail.is_empty() {
-                        let colour = if *done { FAINT } else { ACCENT };
-                        out.push(Line::from(vec![
-                            Span::styled(format!("{indent}💭 "), Style::default().fg(FAINT)),
-                            Span::styled("reasoning", Style::default().fg(FAINT)),
-                            Span::styled(format!(" · {tail}"), Style::default().fg(colour)),
-                        ]));
-                    }
+                    let colour = if *done { FAINT } else { ACCENT };
+                    out.push(Line::from(vec![
+                        Span::styled(format!("{indent}💭 "), Style::default().fg(FAINT)),
+                        Span::styled(tail, Style::default().fg(colour)),
+                    ]));
                     out.push(Line::from(""));
                     continue;
                 }
@@ -5194,9 +5190,11 @@ mod tests {
         a.freeze_printed(finished_blocks(&a));
 
         let on_screen = text_of(&transcript_lines(&a, 80, 24));
+        // `#3101`: the count is in characters now — the same unit the page and the phone use —
+        // so the row reads `thought · 321 chars`, and the promise beside it is unchanged.
         assert!(
-            on_screen.contains("line(s) · ^T prints it below"),
-            "the hidden count and the promise survive: {on_screen}"
+            on_screen.contains("chars · ^T prints it below"),
+            "the count and the promise survive: {on_screen}"
         );
         assert!(
             on_screen.contains("^T prints it below"),
@@ -5996,11 +5994,14 @@ mod tests {
             2,
             "the summary row and the blank line under it: {folded:#?}"
         );
+        // `#3101`: `12 line(s)` is gone. The row counts characters and says `thought` for a block
+        // that has finished — the same sentence the page and the phone draw.
         assert!(
-            folded[0].contains("reasoning")
-                && folded[0].contains("12 line(s)")
-                && folded[0].contains("^T shows it all"),
-            "the summary says what it is, how long, and how to open it: {}",
+            folded[0].contains("thought · ")
+                && folded[0].contains(" chars")
+                && folded[0].contains("^T shows it all")
+                && !folded[0].contains("line(s)"),
+            "the summary says how long, in chars, and how to open it: {}",
             folded[0]
         );
         assert!(
@@ -6192,9 +6193,11 @@ mod tests {
             "the call, its capped rows and the count: {:#?}",
             text_of(&lines)
         );
+        // `#3102`: a row that carries a result is settled, so its verb is the past one — `Edited`.
         assert!(
-            lines[0].spans[1].content.contains("Editing src/x.rs"),
-            "the call is still one line, in `present`'s words"
+            lines[0].spans[1].content.contains("Edited src/x.rs"),
+            "the call is still one line, in `present`'s settled words: {:?}",
+            lines[0].spans[1].content
         );
         // The row under the call is the hunk header, kept as it was written.
         assert_eq!(lines[1].spans[1].content, "@@ -1,10 +1,10 @@");
@@ -6325,8 +6328,10 @@ mod tests {
             "folded draws no body line: {folded}"
         );
         assert!(
-            folded.contains("reasoning") && folded.contains("line(s)"),
-            "the summary names the block and its count: {folded}"
+            folded.contains("thought · ")
+                && folded.contains(" chars")
+                && !folded.contains("line(s)"),
+            "the summary names its count in chars, and not in lines: {folded}"
         );
         assert!(
             folded.contains("^T shows it all"),
@@ -6393,8 +6398,10 @@ mod tests {
             "folded is a summary row, not a preview: {folded}"
         );
         assert!(
-            folded.contains("reasoning") && folded.contains("line(s)"),
-            "and it names the block and its count: {folded}"
+            folded.contains("thought · ")
+                && folded.contains(" chars")
+                && !folded.contains("line(s)"),
+            "and it names its count in chars: {folded}"
         );
 
         // Hidden: no block at all, and nothing the transcript holds changes.

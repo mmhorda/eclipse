@@ -33,6 +33,88 @@ pub struct Call {
     /// lines of somebody's HTML into a chat. A text-only lane draws the sentence and the count and
     /// never reads this field.
     pub preview: Option<String>,
+    /// `#3099`: the one thing the call touched, and what kind of thing it is.
+    ///
+    /// The phrase says it in words (`Reading notes.md`, and for a shell call the words are only
+    /// `Running` while the command sits in `block`); this says *which part of the sentence is the
+    /// argument* so a surface can draw the verb muted and the argument coloured without a table of
+    /// its own. Three surfaces had three tables and they had already drifted — the terminal clipped
+    /// one line of the block, the page searched the arguments again, the phone kept seventeen verb
+    /// prefixes — so the arm that writes the phrase says it here, once, and nobody guesses.
+    pub target: Option<Target>,
+}
+
+/// `#3099`: the part of a call's phrase that names what it touched.
+///
+/// `kind` is a vocabulary, not a colour: the palette and the theme decide what a path looks like,
+/// and both surfaces already own one (`crate::palette`). A surface that has no colour for a kind
+/// draws the text as it is rather than inventing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// What precedes it in the phrase: `Reading `, `Editing `. Empty when the phrase *is* the
+    /// argument, and a whole sentence of its own for a `shell` call, whose words are only the
+    /// verb and whose argument lives in [`Call::block`].
+    pub verb: String,
+    /// The text itself, exactly as it appears in [`Call::words`] — or, for a call whose words carry
+    /// no argument, the first line of the `block` that does, whitespace-collapsed.
+    pub text: String,
+    /// What follows it: ` from line 40`, `, every match`, ` in *.rs`.
+    pub tail: String,
+    /// What kind of thing it is.
+    pub kind: TargetKind,
+}
+
+/// `#3099`: what a call's argument *is*, so a surface can colour it without reading it.
+///
+/// The three the phone distinguishes (`ChatStyle.splitToolPhrase`) and the plain case everything
+/// else falls into: a path on disk, a quoted string, a URL, or nothing in particular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A file or a directory: `crates/x/src/main.rs`, `out/reply.mp3`.
+    Path,
+    /// A quoted string the call searched for or printed: `"voice"`.
+    Str,
+    /// A URL with its scheme stripped.
+    Url,
+    /// A command, a name, a count — a target with no colour of its own.
+    Plain,
+}
+
+impl TargetKind {
+    /// The word a client reads it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetKind::Path => "path",
+            TargetKind::Str => "str",
+            TargetKind::Url => "url",
+            TargetKind::Plain => "plain",
+        }
+    }
+}
+
+/// `#3099`: which kind of target a phrase's argument is.
+///
+/// One rule, in core, because three surfaces had three (`ChatStyle.VERB_PREFIXES` on the phone,
+/// the terminal's block clip, the page's own reading of the arguments) and they had already drifted.
+fn target_kind(text: &str) -> TargetKind {
+    let trimmed = text.trim();
+    let head = trimmed.split_whitespace().next().unwrap_or("");
+    if head.starts_with('"') || head.starts_with('\'') {
+        return TargetKind::Str;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return TargetKind::Url;
+    }
+    if head.contains('/') || head.contains(std::path::MAIN_SEPARATOR) {
+        return TargetKind::Path;
+    }
+    // A bare file name: `notes.md` has an extension, `cargo` does not.
+    let stem = head.trim_end_matches([')', ',', ';']);
+    let name = stem.rsplit(['/', '\\']).next().unwrap_or(stem);
+    match name.rsplit_once('.') {
+        Some((before, after)) if !before.is_empty() && !after.is_empty() => TargetKind::Path,
+        _ => TargetKind::Plain,
+    }
 }
 
 impl Call {
@@ -42,6 +124,7 @@ impl Call {
             words: words.into(),
             block: None,
             preview: None,
+            target: None,
         }
     }
 
@@ -53,6 +136,31 @@ impl Call {
     /// [`preview_of`]'s answer, attached to the call it describes.
     fn with_preview(mut self, preview: Option<String>) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// `#3099`: the argument, recorded beside the sentence it is already in.
+    ///
+    /// An empty argument records nothing: a row that said `Reading ` with nothing after it would
+    /// be a target made of a space.
+    fn with_target(mut self, verb: &str, text: &str, tail: &str) -> Self {
+        if !text.trim().is_empty() {
+            self.target = Some(Target {
+                verb: verb.to_string(),
+                text: text.to_string(),
+                tail: tail.to_string(),
+                kind: target_kind(text),
+            });
+        }
+        self
+    }
+
+    /// `#3099`: the kind of thing the target is, where the phrase itself cannot say
+    /// (`fetch` draws a bare host, which reads like a path, and it is a URL).
+    fn with_kind(mut self, kind: TargetKind) -> Self {
+        if let Some(target) = self.target.as_mut() {
+            target.kind = kind;
+        }
         self
     }
 
@@ -70,11 +178,26 @@ impl Call {
     /// finished call reads with is the past one; every other tool's phrase is a noun (`Reading
     /// notes.md`, `Searching for …`) and is left exactly as it is.
     pub fn settled(&self) -> Call {
+        let target = self.target.as_ref().map(|target| Target {
+            verb: past_tense(&target.verb),
+            ..target.clone()
+        });
         Call {
             words: past_tense(&self.words),
+            target,
             ..self.clone()
         }
     }
+}
+
+/// `#3102`: the past-tense spelling of a phrase a surface has already stored.
+///
+/// A surface that keeps its own copy of the row — the chat's piece list, the page's card — cannot
+/// call [`Call::settled`] when the result arrives, because the result event carries no arguments to
+/// build a [`Call`] from. This is the same rule [`Call::settled`] uses, exposed on the words alone:
+/// `Running` → `Ran`, and a phrase that opens with no verb unchanged.
+pub fn settled_words(words: &str) -> String {
+    past_tense(words)
 }
 
 /// The past-tense spelling of a call phrase (`#2919`).
@@ -87,11 +210,28 @@ fn past_tense(words: &str) -> String {
         ("Running", "Ran"),
         ("Reading", "Read"),
         ("Searching", "Searched"),
+        ("Looking", "Looked"),
         ("Writing", "Wrote"),
         ("Updating", "Updated"),
         ("Listing", "Listed"),
         ("Fetching", "Fetched"),
         ("Calling", "Called"),
+        ("Editing", "Edited"),
+        ("Asking", "Asked"),
+        ("Speaking", "Spoke"),
+        ("Transcribing", "Transcribed"),
+        ("Recalling", "Recalled"),
+        ("Reflecting", "Reflected"),
+        ("Noting", "Noted"),
+        ("Planning", "Planned"),
+        ("Delegating", "Delegated"),
+        ("Scheduling", "Scheduled"),
+        ("Checking", "Checked"),
+        ("Waiting", "Waited"),
+        ("Stopping", "Stopped"),
+        ("Managing", "Managed"),
+        ("Generating", "Generated"),
+        ("Diagnosing", "Diagnosed"),
     ] {
         if let Some(rest) = words.strip_prefix(now) {
             // Only a whole word: `Runner` is not `Running`.
@@ -144,6 +284,29 @@ pub fn preview_of(text: Option<&str>) -> Option<String> {
     Some(out)
 }
 
+/// `#3099`: a phrase built from its three parts, so the sentence and the parts it is drawn
+/// from cannot disagree — the target is a slice of the words, never a second derivation.
+fn phrase(icon: &'static str, verb: &str, text: &str, tail: &str) -> Call {
+    let words = format!("{verb}{text}{tail}");
+    Call::new(icon, words.trim_end().to_string()).with_target(verb, text, tail)
+}
+
+/// `#3100`: one of the three `generate_*` calls, worded from the sentence the tool's own
+/// `describe_call` writes: the scope, a colon and the head of the prompt.
+///
+/// The prompt is the target — it is the one thing the row is about — and the scope stays in the
+/// words, so a call with no prompt (`generate_music` may be given only its config's
+/// `default_tags`) still says what it is generating.
+fn generation_call(icon: &'static str, scope: &str, args: &Value) -> Call {
+    let head = flatten(arg(args, "prompt").unwrap_or(""));
+    if head.is_empty() {
+        return Call::new(icon, scope);
+    }
+    let prompt = clip(head, 80);
+    let verb = format!("{scope}: ");
+    phrase(icon, &verb, &prompt, "")
+}
+
 /// One call, in the phrase this build uses for it.
 ///
 /// `described` is the tool's own one-liner when a registry is at hand
@@ -157,11 +320,21 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
     let icon = crate::tools::face(name);
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
     match name {
-        // The command is the call: it goes under the words as a block, whole.
-        "shell" => Call::new(icon, "Running")
-            .with_block(arg(&args, "command").map(|c| c.trim().to_string())),
+        // The command is the call: it goes under the words as a block, whole — and `#3099` the
+        // first line of it is the row's target, which is what the dashboard's folded card was
+        // missing (`● Running` and nothing about what ran).
+        "shell" => {
+            let command = arg(&args, "command").map(|c| c.trim().to_string());
+            let head = command
+                .as_deref()
+                .map(|c| flatten(first_non_empty(c)))
+                .unwrap_or_default();
+            Call::new(icon, "Running")
+                .with_block(command)
+                .with_target("Running ", &head, "")
+        }
         "script" => match arg(&args, "name") {
-            Some(script) => Call::new(icon, format!("Running script {script}")),
+            Some(script) => phrase(icon, "Running script ", script, ""),
             // `{"list": true}` and an empty call both read as the listing.
             None => Call::new(icon, "Listing scripts"),
         },
@@ -189,24 +362,21 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
         "read_file" => {
             let path = arg(&args, "path").unwrap_or("a file");
             match number(&args, "offset") {
-                Some(from) => Call::new(icon, format!("Reading {path} from line {from}")),
-                None => Call::new(icon, format!("Reading {path}")),
+                Some(from) => phrase(icon, "Reading ", path, &format!(" from line {from}")),
+                None => phrase(icon, "Reading ", path, ""),
             }
         }
         // `#1300`: registered beside `read_file`, and it had no arm here — a turn that looked at a
         // picture drew the bare name and a clip of its JSON, while the tool's own one-liner already
         // said "look at shot.png".
         "view_image" => match arg(&args, "path") {
-            Some(path) => Call::new(icon, format!("Looking at {path}")),
+            Some(path) => phrase(icon, "Looking at ", path, ""),
             None => Call::new(icon, "Looking at a picture"),
         },
-        "write_file" => Call::new(
-            icon,
-            format!("Writing {}", arg(&args, "path").unwrap_or("a file")),
-        )
-        // `#1611`: the file itself, clipped, for a screen. The count on the row is the diff's own
-        // (`· +421 −0`), never a number invented here.
-        .with_preview(preview_of(arg(&args, "content"))),
+        "write_file" => phrase(icon, "Writing ", arg(&args, "path").unwrap_or("a file"), "")
+            // `#1611`: the file itself, clipped, for a screen. The count on the row is the diff's own
+            // (`· +421 −0`), never a number invented here.
+            .with_preview(preview_of(arg(&args, "content"))),
         "patch" => {
             let path = arg(&args, "path").unwrap_or("a file");
             // `#1461`: this is a presentation path, so there is no call to refuse — but the line has
@@ -214,9 +384,11 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
             // (a transcript row, a recorded call), never the coerced value, so it reads the
             // argument the way the dispatch pass does.
             let every = crate::argtypes::as_bool(&args["replace_all"]) == Some(true);
-            Call::new(
+            phrase(
                 icon,
-                format!("Editing {path}{}", if every { ", every match" } else { "" }),
+                "Editing ",
+                path,
+                if every { ", every match" } else { "" },
             )
         }
         // `#1620`: the call says what it is asking about, and never prints the arguments as JSON.
@@ -234,51 +406,50 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
         "search_files" => {
             let pattern = arg(&args, "pattern").unwrap_or("");
             let named = args["target"].as_str() == Some("files");
-            let mut words = if named {
-                format!("Looking for files named \"{pattern}\"")
+            let verb = if named {
+                "Looking for files named "
             } else {
-                format!("Searching for \"{pattern}\"")
+                "Searching for "
             };
-            if let Some(glob) = arg(&args, "file_glob") {
-                words.push_str(&format!(" in {glob}"));
-            }
-            Call::new(icon, words)
+            let tail = match arg(&args, "file_glob") {
+                Some(glob) => format!(" in {glob}"),
+                None => String::new(),
+            };
+            phrase(icon, verb, &format!("\"{pattern}\""), &tail).trimmed()
         }
         "fetch" => match arg(&args, "url") {
-            Some(url) => Call::new(icon, format!("Fetching {}", bare_url(url))),
+            // The scheme is stripped for the row, and the kind is said here because a bare host
+            // reads like a path to every rule that guesses.
+            Some(url) => phrase(icon, "Fetching ", bare_url(url), "").with_kind(TargetKind::Url),
             None => Call::new(icon, "Fetching a URL"),
         },
         "session_search" => match arg(&args, "query") {
-            Some(query) => Call::new(icon, format!("Searching past sessions for \"{query}\"")),
+            Some(query) => phrase(
+                icon,
+                "Searching past sessions for ",
+                &format!("\"{query}\""),
+                "",
+            ),
             None => Call::new(icon, "Reading past sessions"),
         },
-        "skill_view" => Call::new(
+        "skill_view" => phrase(icon, "Reading skill ", arg(&args, "name").unwrap_or(""), ""),
+        "skill_search" => phrase(
             icon,
-            format!("Reading skill {}", arg(&args, "name").unwrap_or("")),
-        )
-        .trimmed(),
-        "skill_search" => Call::new(
+            "Looking for a skill: ",
+            &format!("\"{}\"", arg(&args, "query").unwrap_or("")),
+            "",
+        ),
+        "skill_manage" => phrase(
             icon,
-            format!(
-                "Looking for a skill: \"{}\"",
-                arg(&args, "query").unwrap_or("")
-            ),
-        )
-        .trimmed(),
-        "skill_manage" => Call::new(
-            icon,
-            format!(
-                "Updating skill {} ({})",
-                arg(&args, "name").unwrap_or(""),
-                arg(&args, "action").unwrap_or("patch")
-            ),
-        )
-        .trimmed(),
+            "Updating skill ",
+            arg(&args, "name").unwrap_or(""),
+            &format!(" ({})", arg(&args, "action").unwrap_or("patch")),
+        ),
         // Only one of the four verbs writes (`#1484`): a recall and a reflect that both claimed to
         // be "Updating memory" told every front that a search had changed the bank.
         "memory" => match arg(&args, "action") {
             Some("recall") => match arg(&args, "query") {
-                Some(query) => Call::new(icon, format!("Recalling facts: \"{query}\"")).trimmed(),
+                Some(query) => phrase(icon, "Recalling facts: ", &format!("\"{query}\""), ""),
                 None => Call::new(icon, "Recalling facts"),
             },
             Some("reflect") => Call::new(icon, "Reflecting over memory"),
@@ -308,7 +479,7 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
             _ => Call::new(icon, "Reading the plan"),
         },
         "question" => match arg(&args, "question") {
-            Some(question) => Call::new(icon, format!("Asking: \"{question}\"")).trimmed(),
+            Some(question) => phrase(icon, "Asking: ", &format!("\"{question}\""), ""),
             None => Call::new(icon, "Asking a question"),
         },
         "delegate" => Call::new(icon, "Delegating to a subagent"),
@@ -336,16 +507,63 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
             }
         }
         "transcribe" => match arg(&args, "path").or_else(|| arg(&args, "file")) {
-            Some(path) => Call::new(icon, format!("Transcribing {path}")),
+            Some(path) => phrase(icon, "Transcribing ", path, ""),
             None => Call::new(icon, "Transcribing audio"),
         },
         "tool_search" => Call::new(icon, "Looking for a tool").trimmed(),
         "tool_describe" => Call::new(icon, "Reading tool docs").trimmed(),
         "tool_call" => match arg(&args, "name") {
-            Some(called) => Call::new(icon, format!("Calling {called}")),
+            Some(called) => phrase(icon, "Calling ", called, ""),
             None => Call::new(icon, "Calling a tool"),
         },
         "approve" => Call::new(icon, "Asking for approval"),
+        // `#3100`: five tools were registered with no arm here, so their folded row read as the
+        // bare tool id — `process`, `web_search`, `generate_image` — while the tool's own
+        // `describe_call` already knew the sentence. Telegram passed that sentence in and the
+        // terminal and the dashboard passed `None`, so the two most used surfaces said nothing.
+        "process" => {
+            let action = arg(&args, "action").unwrap_or("");
+            let job = arg(&args, "id");
+            match (action, job) {
+                ("list", _) => Call::new(icon, "Listing background jobs"),
+                ("status", Some(id)) => phrase(icon, "Checking background job ", id, ""),
+                ("status", None) => Call::new(icon, "Checking a background job"),
+                ("wait", Some(id)) => phrase(icon, "Waiting for background job ", id, ""),
+                ("wait", None) => Call::new(icon, "Waiting for a background job"),
+                ("kill", Some(id)) => phrase(icon, "Stopping background job ", id, ""),
+                ("kill", None) => Call::new(icon, "Stopping a background job"),
+                ("", _) => Call::new(icon, "Managing background jobs"),
+                (other, _) => Call::new(icon, format!("Managing background jobs ({other})")),
+            }
+        }
+        "web_search" => match first_non_empty(arg(&args, "query").unwrap_or("")) {
+            "" => Call::new(icon, "Searching the web"),
+            head => phrase(icon, "Searching the web for ", &format!("\"{head}\""), ""),
+        },
+        "generate_image" => {
+            // The scope names the template the call asked for; the prompt is what the picture is
+            // about, never a path a colour rule should guess at.
+            let scope = format!(
+                "({}, {})",
+                arg(&args, "model").unwrap_or("the configured model"),
+                arg(&args, "aspect").unwrap_or("landscape")
+            );
+            generation_call(icon, &format!("Generating an image {scope}"), &args)
+        }
+        "generate_video" => {
+            let scope = match number(&args, "duration_s") {
+                Some(seconds) => format!("Generating a video ({seconds}s)"),
+                None => "Generating a video".to_string(),
+            };
+            generation_call(icon, &scope, &args)
+        }
+        "generate_music" => {
+            let scope = match number(&args, "duration_s") {
+                Some(seconds) => format!("Generating music (\u{2264}{seconds}s)"),
+                None => "Generating music".to_string(),
+            };
+            generation_call(icon, &scope, &args)
+        }
         // An MCP server's tool is `mcp__<server>__<tool>`: a name nobody here chose, so it is
         // drawn from its own parts rather than dumped with its arguments.
         _ => match name
@@ -818,6 +1036,34 @@ fn clock(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// `#3101`: how big a reasoning block is, in **characters** — the one unit all three surfaces use.
+///
+/// Each surface counted the same thought differently: the terminal in wrapped lines, the page in
+/// raw newlines, the phone in characters. A line count is the worst of the three because it depends
+/// on where it is drawn — one paragraph read as six lines in a narrow pane and one line in a wide
+/// one — and because it stalls while the block is still streaming, where a growing character count
+/// keeps moving. So the number is here, once, beside the phrase every surface already reads from;
+/// a fourth client cannot invent a fourth unit.
+pub fn reasoning_size(text: &str) -> String {
+    let chars = text.chars().count();
+    if chars >= 1000 {
+        format!("{:.1}k chars", chars as f64 / 1000.0)
+    } else {
+        format!("{chars} chars")
+    }
+}
+
+/// `#3101`: the summary a folded reasoning block reads on every surface.
+///
+/// `live` is the block still growing: the phone has always said `thinking` while it arrives and
+/// `thought` once it is done, and the page and the terminal said one word for both — which is how a
+/// reader came to click a block that was still being written. One sentence, in core, so the three
+/// surfaces cannot spell it three ways.
+pub fn reasoning_summary(text: &str, live: bool) -> String {
+    let verb = if live { "thinking" } else { "thought" };
+    format!("{verb} · {}", reasoning_size(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,7 +1194,153 @@ mod tests {
                 !dumps_arguments(&line.words),
                 "{name} has no phrase of its own"
             );
+            // `#3100`: `Call::new(icon, name)` satisfies both assertions above — a phrase that is
+            // the bare tool id has no brace in it and is not empty — so five registered tools sat
+            // here with no arm while the guard stayed green. A phrase has to say something the
+            // name does not.
+            assert_ne!(
+                line.words, name,
+                "{name} has no arm, so its row reads as the bare tool id"
+            );
         }
+    }
+
+    /// `#3100`: the five tools that had no arm, each phrased the way its own `describe_call`
+    /// already phrased it — the sentence Telegram has been reading all along while the terminal
+    /// and the dashboard drew the bare name.
+    #[test]
+    fn the_five_uncovered_tools_say_what_they_are_doing() {
+        assert_eq!(
+            call("process", r#"{"action":"list"}"#, None).words,
+            "Listing background jobs"
+        );
+        assert_eq!(
+            call(
+                "process",
+                r#"{"action":"wait","id":"job-7","timeout":30}"#,
+                None
+            )
+            .words,
+            "Waiting for background job job-7"
+        );
+        assert_eq!(
+            call("process", r#"{"action":"kill","id":"job-1"}"#, None).words,
+            "Stopping background job job-1"
+        );
+        assert_eq!(
+            call("process", r#"{"action":"status","id":"job-2"}"#, None).words,
+            "Checking background job job-2"
+        );
+        // A missing id still reads as the action, never as the bare tool name.
+        assert_eq!(
+            call("process", r#"{"action":"status"}"#, None).words,
+            "Checking a background job"
+        );
+        assert_eq!(
+            call(
+                "web_search",
+                r#"{"query":"basalt lanes mmnuc","count":3}"#,
+                None
+            )
+            .words,
+            "Searching the web for \"basalt lanes mmnuc\""
+        );
+        assert_eq!(
+            call("web_search", r#"{"query":"  "}"#, None).words,
+            "Searching the web"
+        );
+        assert_eq!(
+            call(
+                "generate_image",
+                r#"{"prompt":"a warm kitchen at dawn","aspect":"portrait","model":"qwen-image-2.1"}"#,
+                None
+            )
+            .words,
+            "Generating an image (qwen-image-2.1, portrait): a warm kitchen at dawn"
+        );
+        assert_eq!(
+            call(
+                "generate_video",
+                r#"{"prompt":"the kettle boils","duration_s":6}"#,
+                None
+            )
+            .words,
+            "Generating a video (6s): the kettle boils"
+        );
+        assert_eq!(
+            call(
+                "generate_music",
+                r#"{"prompt":"Czech synthpop","duration_s":60}"#,
+                None
+            )
+            .words,
+            "Generating music (\u{2264}60s): Czech synthpop"
+        );
+        // `generate_music` may be called with no prompt at all — `[generation.music] default_tags`
+        // exists to make that work — and the row still says what is being generated.
+        assert_eq!(
+            call("generate_music", r#"{"duration_s":30}"#, None).words,
+            "Generating music (\u{2264}30s)"
+        );
+        // A long prompt is clipped in the row, and the row is one line whatever the model wrote.
+        let long = "a very long prompt indeed\nwith a second line";
+        let args = serde_json::json!({ "prompt": long }).to_string();
+        let drawn = call("generate_image", &args, None);
+        assert!(!drawn.words.contains('\n'), "one line: {}", drawn.words);
+        assert!(drawn.words.starts_with("Generating an image ("));
+    }
+
+    /// `#3099`: the phrase says which part of it is the argument, once, so no surface keeps a
+    /// prefix table of its own — the phone had seventeen and the terminal and the page had none.
+    #[test]
+    fn every_arm_that_names_an_argument_records_it_as_the_target() {
+        // A path: the word before it is the verb and the word after it is the tail.
+        let read = call("read_file", r#"{"path":"notes.md","offset":40}"#, None);
+        let target = read.target.expect("a read names its file");
+        assert_eq!(target.verb, "Reading ");
+        assert_eq!(target.text, "notes.md");
+        assert_eq!(target.tail, " from line 40");
+        assert_eq!(target.kind, super::TargetKind::Path);
+        assert_eq!(
+            format!("{}{}{}", target.verb, target.text, target.tail),
+            read.words,
+            "the target is a slice of the words, not a second derivation"
+        );
+        // A shell call's words are only the verb: the command head is the target, on one line of
+        // its own — the first non-empty one, whitespace-collapsed, the rule the terminal already
+        // clips by (`view.rs`, `COMMAND_FLOOR`).
+        let shell = call("shell", r#"{"command":"  ls -la   -h\n  cat x"}"#, None);
+        let target = shell.target.expect("a shell call names its command");
+        assert_eq!(shell.words, "Running");
+        assert_eq!(target.verb, "Running ");
+        assert_eq!(target.text, "ls -la -h", "the first line, collapsed");
+        assert_eq!(target.kind, super::TargetKind::Plain);
+        assert_eq!(
+            shell.block.as_deref(),
+            Some("ls -la   -h\n  cat x"),
+            "and the block is still the whole command, unclipped"
+        );
+        // A quoted string, a URL, a plain name: the three kinds the phone distinguishes.
+        let search = call("search_files", r#"{"pattern":"sendVoice"}"#, None);
+        assert_eq!(search.target.unwrap().kind, super::TargetKind::Str);
+        let fetched = call("fetch", r#"{"url":"https://example.com/status"}"#, None);
+        let target = fetched.target.unwrap();
+        assert_eq!(target.text, "example.com/status");
+        assert_eq!(
+            target.kind,
+            super::TargetKind::Url,
+            "a bare host reads like a path to any rule that guesses"
+        );
+        let memory = call("memory", r#"{"action":"add","text":"x"}"#, None);
+        assert_eq!(memory.target, None, "a phrase with no argument has none");
+        let skill = call("skill_view", r#"{"name":"eclipse-dev-lab"}"#, None);
+        assert_eq!(skill.target.unwrap().text, "eclipse-dev-lab");
+        // `#3099`: a call with no argument at all records no target rather than an empty one.
+        assert_eq!(
+            call("read_file", r#"{}"#, None).target.unwrap().text,
+            "a file"
+        );
+        assert_eq!(call("skill_view", r#"{}"#, None).words, "Reading skill");
     }
 
     /// `#1611`: a write shows its file, a program shows its code — clipped, and in their own field.

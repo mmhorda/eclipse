@@ -5057,6 +5057,17 @@ async fn get_session(
                                 .unwrap_or(serde_json::Value::Null);
                         }
                     }
+                    // `#3101`: a stored message's reasoning block draws the same summary a live run
+                    // drew — the same unit, counted the same way, from the same function. A reload
+                    // that counted newlines of its own is how the page and the terminal came to
+                    // disagree about the size of one thought.
+                    if let Some(text) = m.reasoning.as_deref() {
+                        if !text.trim().is_empty() {
+                            v["reasoning_summary"] = serde_json::json!(
+                                eclipse_core::present::reasoning_summary(text, false)
+                            );
+                        }
+                    }
                     let calls: Vec<serde_json::Value> = m
                         .tool_calls
                         .iter()
@@ -5075,8 +5086,15 @@ async fn get_session(
                                     }
                                 });
                             // `#1179`: the words are `present`'s — the same ones the chat lane
-                            // and the terminal put on this call.
+                            // and the terminal put on this call. `#3102`: and a call that has a
+                            // result is settled, so its verb is the past one — the same choice the
+                            // terminal already made (`view.rs`: `call.settled()`), which the page
+                            // was not making, so a reloaded `✓` row still said `Running`.
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
+                            let phrase = match state {
+                                calls::Outcome::Running | calls::Outcome::Waiting => phrase,
+                                _ => phrase.settled(),
+                            };
                             // `#2981`: the command's own tokens, from the same table the model's
                             // markdown goes through — the page draws them with `mdSpan`, so a
                             // shell block is coloured like any other code on the surface.
@@ -5084,8 +5102,17 @@ async fn get_session(
                                 .block
                                 .as_deref()
                                 .and_then(|b| calls::spans(eclipse_core::md::Lang::Bash, b));
+                            // `#3099`: the phrase's parts, from the server's own split.
+                            let parts = calls::parts(&phrase);
                             let mut row = serde_json::json!({
                                 "phrase": phrase.words,
+                                // `#3099`: the phrase's parts — verb, target, tail and the kind of
+                                // thing the target is — from the server's own split, so the page
+                                // keeps no table of verb prefixes.
+                                "verb": parts["verb"],
+                                "target": parts["target"],
+                                "tail": parts["tail"],
+                                "target_kind": parts["target_kind"],
                                 // The one argument the card prints beside the tool's name —
                                 // the same choice the live row makes (`calls::subject`).
                                 "subject": calls::subject(&c.function.name, &c.function.arguments),
@@ -10443,6 +10470,8 @@ async fn chat(
         checkpoints: st.checkpoints(),
         plan_store: st.store.clone(),
         plan_session: sid.clone(),
+        reasoning: String::new(),
+        phrases: HashMap::new(),
     };
     let writer_state = st.clone();
     let task_token = run_token.clone();
@@ -10536,6 +10565,16 @@ struct RenderCtx {
     checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
     plan_store: eclipse_core::session::SessionStore,
     plan_session: String,
+    /// `#3101`: the reasoning text of the block being streamed, so its size is counted once here
+    /// and travels on the frame. The page used to count newlines of its own — the terminal counted
+    /// wrapped lines and the phone counted characters — and three units for one thought is what
+    /// the issue is about.
+    reasoning: String,
+    /// `#3102`: the phrase each call was drawn with, by call id. The result frame carries no
+    /// arguments — the event has none — so this is the only way a surface can re-word a row when
+    /// its result arrives, which is what `Call::settled` is for. The terminal has always done it
+    /// from its own copy; the page and the chat had none to do it from.
+    phrases: HashMap<String, eclipse_core::present::Call>,
 }
 
 impl RenderCtx {
@@ -10547,6 +10586,8 @@ impl RenderCtx {
             checkpoints,
             plan_store,
             plan_session,
+            reasoning,
+            phrases,
         } = self;
         match item {
             Out::Event(AgentEvent::ToolCall {
@@ -10558,6 +10599,12 @@ impl RenderCtx {
                 // line with no newline yet was already painted in the bubble above the call;
                 // carrying it into the next segment's first completed line drew it twice.
                 turn.seal();
+                // `#3101`: a reasoning block that ended where the call begins is a finished one —
+                // `thinking` becomes `thought` on the same characters. `null` when the block was
+                // empty, so a page that had nothing to fold leaves the previous one alone.
+                let settled = (!reasoning.is_empty())
+                    .then(|| eclipse_core::present::reasoning_summary(reasoning, false));
+                reasoning.clear();
                 // The card's headline comes from the one vocabulary every surface reads
                 // (`#1179`); `arguments` still travels whole for the toggle.
                 let phrase = calls::phrase(&name, &arguments);
@@ -10576,6 +10623,11 @@ impl RenderCtx {
                 if name == "write_file" {
                     writes.insert(call_id.clone(), arguments.clone());
                 }
+                // `#3102`: remembered so the result frame — which carries no arguments — can
+                // re-word the row in the past tense, the way the terminal does.
+                phrases.insert(call_id.clone(), phrase.clone());
+                // `#3099`: the phrase's parts, from the server's own split.
+                let parts = calls::parts(&phrase);
                 Frame::new(
                     "tool_call",
                     json!({
@@ -10583,12 +10635,22 @@ impl RenderCtx {
                         "name": name,
                         "arguments": arguments,
                         "phrase": phrase.words,
+                        // `#3099`: the phrase's parts, so the page draws the verb muted and the
+                        // argument coloured from the server's own split rather than from a table
+                        // of prefixes of its own.
+                        "verb": parts["verb"],
+                        "target": parts["target"],
+                        "tail": parts["tail"],
+                        "target_kind": parts["target_kind"],
                         // The one argument the card prints beside the tool's name.
                         "subject": calls::subject(&name, &arguments),
                         "block": phrase.block,
                         "block_spans": block_spans,
                         "preview": phrase.preview,
                         "icon": phrase.icon,
+                        // `#3101`: a reasoning block that ended here is a finished one, and the
+                        // page repaints its summary from this rather than counting newlines.
+                        "reasoning_summary": settled,
                     }),
                 )
             }
@@ -10612,9 +10674,28 @@ impl RenderCtx {
                 } else {
                     None
                 };
+                // `#3102`: the row's settled wording, so a live card is re-worded when its
+                // result arrives exactly as a replayed one is. The page wrote the label once and
+                // never touched it again, so a finished `✓` row said `Running` until the session
+                // was reloaded — and a reloaded one said it too, on this surface. A call this
+                // renderer never saw (a reattached turn) sends `null` and the page keeps the label
+                // the call frame gave it.
+                let settled = phrases.get(&call_id).map(|call| call.settled());
+                let ended = settled.as_ref().map(calls::parts);
+                let pick = |key: &str| -> serde_json::Value {
+                    ended
+                        .as_ref()
+                        .and_then(|parts| parts.get(key).cloned())
+                        .unwrap_or(serde_json::Value::Null)
+                };
                 let mut body = json!({
                     "call_id": call_id,
                     "name": name,
+                    "phrase": settled.as_ref().map(|call| call.words.clone()),
+                    "verb": pick("verb"),
+                    "target": pick("target"),
+                    "tail": pick("tail"),
+                    "target_kind": pick("target_kind"),
                     // The verdict is the server's, so a live row and the same row replayed from
                     // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
                     // call that worked. The output travels for the row's toggle, not for the page.
@@ -10660,11 +10741,32 @@ impl RenderCtx {
             // does; one that cannot still has the reply. Both come from the same parse, so the
             // streamed transcript and the replayed one are the same transcript.
             Out::Event(AgentEvent::Delta(text)) => {
+                // `#3101`: the block ended where the answer begins, and a finished block counts
+                // the same characters — the verb is what changes, from `thinking` to `thought`.
+                // `null` for a turn that thought about nothing, so the page leaves its previous
+                // block alone.
+                let summary = (!reasoning.trim().is_empty())
+                    .then(|| eclipse_core::present::reasoning_summary(reasoning, false));
+                reasoning.clear();
                 let lines = turn.delta(&text);
-                Frame::new("md", json!({ "text": text, "lines": lines }))
+                Frame::new(
+                    "md",
+                    json!({ "text": text, "lines": lines, "reasoning_summary": summary }),
+                )
             }
             Out::Event(AgentEvent::ReasoningDelta(text)) => {
-                Frame::new("reasoning", json!({"text": text}))
+                // `#3101`: the size of the whole block so far, in characters, counted once here.
+                // The page appends `text` and draws the `size` it is handed; nothing in the
+                // JavaScript counts newlines any more.
+                reasoning.push_str(&text);
+                Frame::new(
+                    "reasoning",
+                    json!({
+                        "text": text,
+                        "size": eclipse_core::present::reasoning_size(reasoning),
+                        "summary": eclipse_core::present::reasoning_summary(reasoning, true),
+                    }),
+                )
             }
             Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
                 // The arguments stream before the call does, so the boundary is drawn here too:
@@ -11813,10 +11915,17 @@ mod tests {
             body[0].get("calls").is_none(),
             "a message with no calls grows no array"
         );
+        // `#3102`: a replayed row carries a result, so its verb is settled — `Wrote`, not
+        // `Writing`. The terminal has done this since `#2919`; the page did not.
         assert_eq!(
-            body[1]["calls"][0]["phrase"], "Writing crates/x/src/session.rs",
-            "the statement the page puts on the row"
+            body[1]["calls"][0]["phrase"], "Wrote crates/x/src/session.rs",
+            "the settled statement the page puts on the row"
         );
+        // `#3099`: and its parts, so a card can colour the argument without a table of its own.
+        assert_eq!(body[1]["calls"][0]["verb"], "Wrote ");
+        assert_eq!(body[1]["calls"][0]["target"], "crates/x/src/session.rs");
+        assert_eq!(body[1]["calls"][0]["tail"], "");
+        assert_eq!(body[1]["calls"][0]["target_kind"], "path");
         assert_eq!(
             body[1]["calls"][0]["subject"], "crates/x/src/session.rs",
             "the argument the card prints beside the tool's name"
@@ -12132,7 +12241,9 @@ mod tests {
             .await
             .unwrap();
         let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
-        assert_eq!(body[1]["calls"][0]["phrase"], "Editing src/x.rs");
+        // `#3102`: a row that has a result reads in the past tense.
+        assert_eq!(body[1]["calls"][0]["phrase"], "Edited src/x.rs");
+        assert_eq!(body[1]["calls"][0]["target_kind"], "path");
         let change = &body[1]["calls"][0]["change"];
         assert_eq!(change["label"], "+1 \u{2212}1", "the count the row carries");
         assert_eq!(
@@ -12215,9 +12326,11 @@ mod tests {
             ["ok", "failed", "refused"],
             "the exit code and the refusal are read off the text, one mark each"
         );
+        // `#3102`: every row still has its statement, and a row that has a result has it in the
+        // past tense — `Ran`, not `Running`.
         assert_eq!(
-            body[1]["calls"][2]["phrase"], "Running",
-            "and every row still has its statement"
+            body[1]["calls"][2]["phrase"], "Ran",
+            "and every row still has its settled statement"
         );
     }
 
@@ -19852,10 +19965,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {needle} in {body}"))
         };
         assert!(body.contains("event: reasoning"), "{body}");
+        // `#3101`: each fragment still carries only its own text, and beside it the size of the
+        // whole block so far, in characters — one unit for every surface, counted here once.
         assert!(
-            body.contains("data: {\"text\":\"weighing \"}")
-                && body.contains("data: {\"text\":\"it\"}"),
-            "each reasoning fragment is its own event: {body}"
+            body.contains("\"text\":\"weighing \"")
+                && body.contains("\"text\":\"it\"")
+                && body.contains("\"size\":\"9 chars\"")
+                && body.contains("\"size\":\"11 chars\""),
+            "each reasoning fragment is its own event, with the block's char count: {body}"
         );
         assert!(
             body.contains("event: tool_call_delta")
@@ -19904,7 +20021,7 @@ mod tests {
             "function syncCaret",
             "caret.textContent = el.open ? '▾' : '▸'",
             "line.append(caretSpan(), mark, titles, verdict, count, copy)",
-            "summary.append(caretSpan(), head)",
+            "summary_.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
             "const DIFF_ROWS = 24;",
             "more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines'",
@@ -24555,17 +24672,47 @@ mod tests {
             INDEX_HTML.contains("line.append(caretSpan(), mark, titles, verdict, count, copy)"),
             "the card's row is the light, the title block, the count and the copy glyph"
         );
+        // `#3099`: the title line is drawn from the phrase's *parts* the server split — the verb
+        // muted and the argument coloured — not from one flat phrase, and not from a table of
+        // verb prefixes kept here (`ChatStyle.VERB_PREFIXES` had seventeen against core's
+        // forty-two and had silently stopped matching). `#3099` is also why the argument is on the
+        // folded row at all: a shell row read `● Running` and nothing about what ran.
         assert!(
-            INDEX_HTML.contains("const hasPhrase = typeof c.phrase === 'string'")
-                && INDEX_HTML
-                    .contains("const label = hasPhrase ? c.phrase.trim() : (c.name || 'tool');"),
-            "the title line is the gateway's phrase, falling back to the tool name"
+            INDEX_HTML.contains("function drawCallLabel(host, c) {")
+                && INDEX_HTML.contains("drawCallLabel(toolname, c);"),
+            "the title line is built from the phrase's parts"
+        );
+        assert!(
+            INDEX_HTML.contains("if (verb) host.append(muted(verb));")
+                && INDEX_HTML.contains("host.append(targetSpan(target, c.target_kind));")
+                && INDEX_HTML.contains("if (tail) host.append(muted(tail));"),
+            "the verb is muted and the argument is coloured by its kind"
+        );
+        assert!(
+            INDEX_HTML
+                .contains("const TARGET_CLASS = { path: 't-path', str: 't-str', url: 't-url' };")
+                && INDEX_HTML.contains("details.tool .toolname .verb { color:var(--dim); }"),
+            "the styles are the page's, the kinds are the server's"
         );
         assert!(
             INDEX_HTML.contains(
-                "cmd.textContent = !hasPhrase && c.name && c.name !== label ? c.name : '';"
+                "cmd.textContent = !hasCallPhrase(c) && c.name && c.name !== label ? c.name : '';"
             ),
             "the tool name is a fallback second line only when the phrase is absent"
+        );
+        // `#3102`: the label is re-worded when the result arrives — the page wrote it once and
+        // never touched it again, so a finished `✓` row said `Running` for good.
+        assert!(
+            INDEX_HTML.contains("function settleCallLabel(el, data) {")
+                && INDEX_HTML.contains("settleCallLabel(row, data);"),
+            "a settled call's row reads in the past tense"
+        );
+        // `#3101`: the reasoning summary is the server's sentence, in characters — never a count
+        // of newlines this page made up.
+        assert!(
+            INDEX_HTML.contains("head.textContent = summary || reasoningSummary(text);")
+                && !INDEX_HTML.contains("'Thinking · ' + n"),
+            "the reasoning summary is the server's, in chars"
         );
         assert!(
             !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),

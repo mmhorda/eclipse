@@ -8654,11 +8654,17 @@ mod wheel_and_paste_tests {
             !joined.contains("reasoning line 39"),
             "and the body is folded away: {joined}"
         );
+        // `#3101`: the count is in characters, and says `thinking` for a block still growing —
+        // the same sentence the page and the phone draw. `40 line(s)` was the terminal's own unit:
+        // the number moved with the window width and could never match another surface.
         assert!(
-            joined.contains("40 line(s)"),
-            "the count says how much: {joined}"
+            joined.contains("thinking · ") && joined.contains(" chars"),
+            "the count says how much, in chars: {joined}"
         );
-        assert!(joined.contains("thinking"), "and that it is still going");
+        assert!(
+            !joined.contains("line(s)"),
+            "and no surface counts a thought in lines any more: {joined}"
+        );
         assert!(
             joined.contains("^T shows it all"),
             "and says how to see the rest: {joined}"
