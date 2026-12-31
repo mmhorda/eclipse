@@ -6,6 +6,44 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.4] — 2026-12-31
+
+Three dashboard defects on one screen — the pane you land on when the browser reattaches to a
+turn in flight. No config key moves, so the config shape does not move and this build ships **41**.
+
+### A reattached pane opens on the run, and pages its history (`#3080`)
+
+`openSession` sees a live run and calls `loadSession(id, {untilSeq: start_seq})`, and
+`loadSession` asked for the **newest** page (`?limit=50`) and then skipped every row a replay owns
+(`seq > untilSeq`). The newest page is at the other end of the transcript, so a run that had
+written a page of rows skipped all fifty and painted nothing — an empty pane under a
+`↑ load earlier messages` row, with `historyOldest` already set and `historyHasOlder` still true.
+An attach now reads `?before=<start_seq + 1>&limit=50`, the page that ends at the run's own
+message and carries its user line. The cursor and the filter were always right for this path; only
+the URL was the wrong end of the store.
+
+### The paging guard gates on ownership, not on idleness (`#3081`)
+
+`loadOlder()` refused on its first line — `if (loadingOlder || busy …)` — and `attachRun` sets
+`busy` while the attach path clears `tailId`, so on a pane attached to a live run the row was
+drawn, hovered, clickable and inert: no fetch, no status, no change. `attached = historyUntil !==
+null && tailId === null` may page now, a run this page started still may not (`busy && !attached`),
+and the re-check after the fetch uses the same condition so a page that lands under an attach is
+not thrown away on arrival. That is what the rest of the machinery was built for — the
+`historyUntil` filter and the cursor comment in `loadSession` both say so.
+
+### A parked turn says so in this surface's words, and stops its spinner (`#3082`)
+
+A turn that stopped on `Error::AwaitingApproval` printed `Waiting::hint()` — a sentence written
+for a terminal, telling a dashboard reader to run `eclipse approve <session> --all` while the
+`1 waiting` press sat above the composer — left the call it was holding spinning, and accepted a
+steer into a queue no iteration boundary would drain. `calls::Outcome::Waiting` (`⏸`, warn colour)
+marks a deferred call, so a reattached pane no longer draws a spinner over a call nobody is
+running; the `error` frame carries `deferred: {session, calls}` beside the unchanged sentence (the
+CLI and the gateway read the same `Error`, so the words stay), and the page names the pill and
+keeps the command as secondary text; `settleWaitingCalls` turns the live spinner into the waiting
+mark; and `steer_run` answers `409` for a parked turn instead of accepting words nothing will read.
+
 ## [0.42.3] — 2026-12-31
 
 The last three enhancements the roadmap had open, none of them needing a setting. No config key
