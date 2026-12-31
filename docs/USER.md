@@ -7248,6 +7248,20 @@ held, so the line you were reading stays put; the read says whether another page
 disappears once the first message is drawn. A live tail, a run's own frames and a reattached run
 (`#1601`) still draw only what they own — the window is only the history the pane has on screen.
 
+**A pane that attaches to a run opens on the run, not on an empty screen** (`#3080`, `#3081`). The
+transcript you land on when the dashboard reattaches to a turn in flight is the page that ends at
+that turn's own message, so a run that has already written fifty rows opens on the history above it
+rather than on nothing, and the `↑ load earlier messages` row works there — it pages the history
+below the run while the run's own frames own the rest. The row is only drawn when there really is an
+older page behind it.
+
+**A turn parked on an approval says so in the dashboard's own words** (`#3082`). When a turn stops
+for an answer nobody gave, the transcript reads *"this turn stopped for an answer — press 1 waiting
+above the composer, &hellip;"*, naming the press that answers it and carries the turn on; the
+`eclipse approve …` command is kept in the same line as the terminal alternative. The call the turn
+was holding stops spinning at that moment and turns into a paused mark, and a message typed while the
+turn is parked is refused with that sentence rather than queued for a step that is not coming.
+
 ### The composer grows with the message
 
 **Shift+Enter** adds a line and **Enter** sends, and the box follows what you type: it starts at

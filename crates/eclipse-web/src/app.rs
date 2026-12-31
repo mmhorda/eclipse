@@ -4995,7 +4995,11 @@ async fn get_session(
         // recorded before this table existed answers empty here and the reader falls back to
         // deriving them, the way it did for every row.
         let changes = store.tool_changes(&id).map_err(Some)?;
-        Ok((msgs, marks, changes, has_older))
+        // `#3082`: the calls the gate deferred — a turn parked on an answer. A deferred call has no
+        // result row, so without this it falls through to `running` below and the pane draws a
+        // spinner over a call nobody is running.
+        let waiting = eclipse_core::approvals::waiting(&store, &id).unwrap_or_default();
+        Ok((msgs, marks, changes, has_older, waiting))
     })
     .await
     else {
@@ -5006,7 +5010,7 @@ async fn get_session(
         .into_response();
     };
     match loaded {
-        Ok((msgs, marks, stored_changes, has_older)) => {
+        Ok((msgs, marks, stored_changes, has_older, waiting)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -5060,7 +5064,16 @@ async fn get_session(
                             let state = results
                                 .get(c.id.as_str())
                                 .map(|(text, mark)| calls::outcome(text, *mark))
-                                .unwrap_or(calls::Outcome::Running);
+                                // `#3082`: a call with no result that the gate is holding for an
+                                // answer is waiting, not running — the turn that called it has
+                                // already returned.
+                                .unwrap_or_else(|| {
+                                    if waiting.iter().any(|p| p.call.call_id == c.id) {
+                                        calls::Outcome::Waiting
+                                    } else {
+                                        calls::Outcome::Running
+                                    }
+                                });
                             // `#1179`: the words are `present`'s — the same ones the chat lane
                             // and the terminal put on this call.
                             let phrase = calls::phrase(&c.function.name, &c.function.arguments);
@@ -9630,6 +9643,44 @@ async fn steer_run(
         )
         .into_response();
     };
+    // `#3082`: a run parked on an unanswered approval is inside its turn, not at an iteration
+    // boundary, so nothing drains this queue — the words would sit there forever behind a promise
+    // ("at its next step") about a step that will not come until somebody answers. The queue is
+    // refused in the surface's own words instead: the dashboard has the `n waiting` press, and
+    // pressing it is what carries the turn on to the boundary this message needs.
+    let parked = {
+        let store = st.store.clone();
+        let run_session = st
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|run| run.session.clone());
+        match run_session {
+            Some(session) => blocking(move || {
+                eclipse_core::approvals::waiting(&store, &session).unwrap_or_default()
+            })
+            .await
+            .map(|waiting| waiting.len())
+            .unwrap_or(0),
+            None => 0,
+        }
+    };
+    if parked > 0 {
+        let pill = if parked == 1 {
+            "the `1 waiting` button".to_string()
+        } else {
+            format!("the `{parked} waiting` button")
+        };
+        return error(
+            StatusCode::CONFLICT,
+            format!(
+                "this turn is parked on an answer, so it is not reading anything: press {pill} to \
+                 approve the call and carry the turn on, then send the message"
+            ),
+        )
+        .into_response();
+    }
     match steer.push(req.message) {
         eclipse_core::steer::SteerPush::Queued { pending } => {
             Json(json!({"queued": pending})).into_response()
@@ -10772,9 +10823,22 @@ impl RenderCtx {
             // `#3014`: the sentence the pane prints is unchanged; a failure that came from the
             // model server also names its status and request id, so a page can branch on "the
             // upstream refused this" instead of reading prose.
+            //
+            // `#3082`: a turn parked on an approval is not a failure of that kind, and its sentence
+            // is `Waiting::hint()` — written for a terminal, and it tells a dashboard reader to run
+            // a CLI command for a state this surface has a button for. The words stay as they are
+            // (the CLI and the gateway read the same `Error`), and the deferral travels beside them
+            // as fields, so the page prints its own sentence and keeps the command as secondary
+            // text.
             Out::Failed(e) => {
                 let mut body = json!({"message": e.to_string()});
                 body = with_failure_fields(body, &e);
+                if let eclipse_core::Error::AwaitingApproval(waiting) = &e {
+                    body["deferred"] = json!({
+                        "session": waiting.session,
+                        "calls": waiting.calls,
+                    });
+                }
                 Frame::new("error", body)
             }
             Out::Done => Frame::new("done", json!({})),
@@ -16180,6 +16244,118 @@ mod tests {
         ] {
             assert!(INDEX_HTML.contains(needle), "missing page paging rule: {needle:?}");
         }
+    }
+
+    /// `#3080`: a pane that attaches to a run with 50+ stored rows opens on an **empty** transcript.
+    ///
+    /// The attach path asks for the newest page (`?limit=50`) and then skips every row a replay
+    /// owns (`seq > untilSeq`). The newest page lives at the *other end* of the transcript, so once
+    /// the run has written a page of rows there is nothing left to draw — while the cursor was
+    /// already set, so `historyHasOlder` stayed true and the `↑ load earlier messages` row promised
+    /// history the pane never painted.
+    ///
+    /// The read that lands under the run is `?before=<start_seq + 1>&limit=50`: the rows up to and
+    /// including the run's own message. Both halves are asserted here — the route really answers
+    /// that page, and the page really asks for it.
+    #[tokio::test]
+    async fn attaching_to_a_long_run_reads_the_page_that_ends_at_its_own_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        // A run that has written a page of its own rows: 60 stored rows, the run's message at row
+        // 9, so every row of the newest page (10..59) is `> start_seq`.
+        for i in 0..60 {
+            st.store
+                .append("s1", &Message::user(format!("m{i}")))
+                .unwrap();
+        }
+        // What the newest page holds: nothing the attach may draw.
+        let newest = router(st.clone())
+            .oneshot(get_req("/api/sessions/s1?limit=50", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let newest_rows: serde_json::Value = serde_json::from_str(&text(newest).await).unwrap();
+        assert_eq!(newest_rows.as_array().unwrap().len(), 50);
+        assert!(
+            newest_rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["seq"].as_u64().unwrap() > 9),
+            "the premise: every row of the newest page is a row the replay owns"
+        );
+
+        // The read the attach makes instead: the page that ends at the run's own row.
+        let attached = router(st.clone())
+            .oneshot(get_req(
+                "/api/sessions/s1?before=10&limit=50",
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(attached.status(), StatusCode::OK);
+        let page: serde_json::Value = serde_json::from_str(&text(attached).await).unwrap();
+        let seqs: Vec<u64> = page
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            seqs,
+            (0..=9).collect::<Vec<_>>(),
+            "rows up to the run's own"
+        );
+
+        // And the page's side: the attach read branches on `untilSeq`, instead of always asking
+        // for the newest page.
+        let body = function_body(INDEX_HTML, "loadSession").expect("the page loads a session");
+        assert!(
+            body.contains("'?before=' + (until + 1)"),
+            "an attach must read the page that ends at the run's own row: {body}"
+        );
+        assert!(
+            body.contains("until === null") && body.contains("'?limit=' + SESSION_PAGE_ROWS"),
+            "the newest page stays the read for an idle open: {body}"
+        );
+    }
+
+    /// `#3081`: the `↑ load earlier messages` row on a pane attached to a live run was drawn,
+    /// hovered and clickable, and did nothing — `loadOlder`'s first line refused on `busy`, which
+    /// `attachRun` sets, and on `tailId !== sessionId`, which the attach path clears.
+    ///
+    /// The guard has to gate on **ownership**: a run this page started owns the window (its frames
+    /// paint it, so paging there would be wrong), an attached run does not (its frames own only the
+    /// rows after its own message, and `historyUntil`'s filter in `loadOlder` is what keeps them
+    /// out). Asserted structurally, the way the rest of the page's paging contract is.
+    #[test]
+    fn the_paging_guard_gates_on_ownership_not_on_idleness() {
+        let body = function_body(INDEX_HTML, "loadOlder").expect("the page pages upward");
+        assert!(
+            !body.contains("if (loadingOlder || busy"),
+            "the entry guard must not refuse on busy alone: {body}"
+        );
+        assert!(
+            body.contains("const attached = historyUntil !== null && tailId === null;"),
+            "an attached run is the case that may page: {body}"
+        );
+        assert!(
+            body.contains("if (busy && !attached) return;"),
+            "a run started from this page still refuses to page: {body}"
+        );
+        assert!(
+            body.contains("if (tailId !== null && tailId !== sessionId) return;"),
+            "and another session's pane is still not this one's to page: {body}"
+        );
+        // The re-check after the fetch has to agree, or a page that lands under an attached run is
+        // thrown away on arrival.
+        assert!(
+            body.contains("(busy && !stillMine)"),
+            "the post-fetch guard is the same ownership rule: {body}"
+        );
+        assert!(
+            !body.contains("id !== sessionId || tailId !== id || busy) {"),
+            "the old post-fetch guard refused on busy alone: {body}"
+        );
     }
 
     /// `#1595`: a hidden tab asks for nothing. The check is `document.hidden` itself, at the top of
@@ -25530,6 +25706,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `#3082`: a turn parked on an unanswered approval is not a failure and not a running call.
+    ///
+    /// Three facts, at the store and the router rather than read off prose:
+    /// 1. the deferred call reports `waiting`, not `running` — a pane that attaches to a stopped
+    ///    turn drew a spinner over a call nobody was running;
+    /// 2. the `error` frame carries the deferral as fields beside the unchanged sentence, because
+    ///    that sentence is `Waiting::hint()` — written for a terminal — while this surface has a
+    ///    button for it;
+    /// 3. a steer typed while the turn is parked is refused in the surface's own words instead of
+    ///    being queued into a queue no iteration boundary will drain.
+    #[tokio::test]
+    async fn a_parked_turn_says_so_in_this_surfaces_words_and_not_a_spinner() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let id = st.store.new_id();
+        st.store.append(&id, &Message::user("write it")).unwrap();
+        st.store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"o.txt","content":"x"}"#.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        let seq = st
+            .store
+            .load_records(&id)
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.message.seq)
+            .max()
+            .expect("the call row has a seq") as i64;
+        st.store
+            .record_pending(
+                &id,
+                seq,
+                &[eclipse_core::approvals::Pending::new(
+                    "c1".to_string(),
+                    "write_file".to_string(),
+                    "o.txt".to_string(),
+                    r#"{"path":"o.txt","content":"x"}"#.to_string(),
+                )],
+            )
+            .unwrap();
+        eclipse_core::approvals::defer_at(&st.store, &id, seq, 0)
+            .expect("the gate deferred this call");
+
+        // 1. The stored transcript calls it waiting.
+        let resp = router(st.clone())
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(
+            body[1]["calls"][0]["state"], "waiting",
+            "a deferred call is waiting, not running: {body}"
+        );
+
+        // 2. The sentence is still the CLI's, unchanged — the deferral travels beside it as fields.
+        let e = eclipse_core::Error::AwaitingApproval(eclipse_core::approvals::Waiting {
+            session: id.clone(),
+            calls: 1,
+        });
+        assert!(
+            e.to_string().contains("eclipse approve"),
+            "the sentence the CLI reads is untouched: {e}"
+        );
+
+        // 3. A steer into the parked run is refused, naming the press this surface has.
+        let run_token = "abc123".to_string();
+        st.cancels.lock().unwrap().insert(
+            run_token.clone(),
+            LiveRun {
+                session: id.clone(),
+                cancel: Cancel::new(),
+                steer: eclipse_core::steer::Steer::new(),
+            },
+        );
+        let refused = router(st.clone())
+            .oneshot(steer_req(&run_token, json!("one more thing")))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let said = text(refused).await;
+        assert!(
+            said.contains("1 waiting") && said.contains("parked on an answer"),
+            "the refusal names the pill this surface has: {said}"
+        );
+        // And nothing was queued behind it.
+        assert!(
+            st.cancels
+                .lock()
+                .unwrap()
+                .get(&run_token)
+                .map(|run| run.steer.pending())
+                .unwrap_or(1)
+                == 0,
+            "a refused steer is not in the queue"
+        );
     }
 
     #[test]

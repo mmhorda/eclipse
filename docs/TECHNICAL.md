@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.42.3`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
+Cargo workspace, version `0.42.4`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`. The
 number is `Cargo.toml`'s `[workspace.package] version`, which every crate inherits; this sentence is
 a copy of it (#2044), so when the two are read together, the manifest is the one that is right.
 The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
@@ -6838,7 +6838,8 @@ the dashboard used to print in full are folds now, and neither touches what is s
 - **A result is not a block.** A stored `tool` message is the answer to the call above it, so the
   page attaches its text to that call's row (`tool_call_id` → the row) instead of printing it, and
   a turn with three calls is three lines. The row carries the terminal's mark — `⏺` running, `✓`
-  ok, `⊘` refused, `✗` failed — and the output sits behind the row with the arguments: the web has
+  ok, `⊘` refused, `✗` failed, and `⏸` waiting for an answer (`#3082`) — and the output sits behind
+  the row with the arguments: the web has
   no tool log to open, which is the one place this deliberately differs from the terminal, and it
   is collapsed, so the default screen is the terminal's.
 - **An edit is drawn as rows (`#656`).** `calls::change` parses a `patch` result in core and
@@ -6851,8 +6852,21 @@ the dashboard used to print in full are folds now, and neither touches what is s
   `is_error` when a caller has it (the live stream does) and otherwise reads the stored text: a
   shell result opens with its exit code, a refusal contains "declined" (the same string test the
   full-screen interface makes, so live and replayed agree), anything else is fine. A call with no
-  result is `running`, which is also what a session that died mid-call should say. The message has
-  no such field and must not grow one.
+  result is `running`, which is also what a session that died mid-call should say — except one the
+  gate deferred (`#3082`), which is `waiting`: `GET /api/sessions/:id` reads
+  `approvals::waiting` for the session and marks those calls `waiting`, with the `⏸` mark and the
+  warn colour rather than the running ping, because the turn that called it has already returned.
+  The message has no such field and must not grow one.
+- **A parked turn is not a failure sentence in another surface's words** (`#3082`).
+  `Error::AwaitingApproval` renders `Waiting::hint()`, which names
+  `eclipse approve <session> --all` — right for a terminal, and wrong for a dashboard that has the
+  `n waiting` press (`#3008`). The sentence stays as it is, because the CLI and the gateway read the
+  same `Error`; the `error` frame carries `deferred: {session, calls}` beside it, and the page says
+  what happened in its own words, names the pill, and keeps the command as secondary text. It also
+  settles the call row (`settleWaitingCalls`, through `recordOutcome` so the per-id map says
+  `waiting` too), which is what used to spin forever over a call nobody was running. A steer into a
+  parked run is refused `409` (`steer_run`): the queue drains at an iteration boundary and a parked
+  turn is inside one, so the words would sit behind a promise of a step that is not coming.
 - The server carries the same facts twice: on the `tool_call` event as `phrase` + `block` + `icon`,
   with `verdict` added to the `tool_result` frame, and beside each message in
   `GET /api/sessions/:id` as `calls` — an array of `{phrase, block, verdict, state, icon}`
@@ -6934,6 +6948,17 @@ does nothing so the inserted page neither prunes nor jumps. A stale page read is
 `historyEpoch` (bumped by `clearLog`), the same ownership rule as the first page; `tailSeq`/`tailCount`
 stay the tail's cursor (the count is the newest row number + 1, not the rows on screen), and the tail
 still reads `?since=` from `tailSeq + 1`.
+
+`#3080`: an **attach** (`opts.untilSeq`, `#1601`) does not read the newest page. The replay skips every
+row a live run owns (`seq > untilSeq`), and the newest page is at the other end of the transcript, so a
+run that had written a page of rows left nothing to draw — an empty pane under a `↑ load earlier
+messages` row, while `historyOldest` was already set. An attach reads `?before=<start_seq + 1>&limit=50`,
+the page that ends at the run's own message, which is the one that carries its user line. `loadOlder`'s
+guard is `#3081`'s ownership rule rather than a test for idleness: `attached = historyUntil !== null &&
+tailId === null` may page (the frames own only the rows after `start_seq`), a run this page started may
+not (`busy && !attached` refuses, and the re-check after the fetch uses the same condition), because its
+frames paint the whole window. `paintOlderRow`'s `historyHasOlder` is what makes the row honest — a row
+drawn on a pane that cannot page is a control that can never do anything.
 
 One interval carries all of it plus `#723`'s panel read. A hidden tab asks nothing (`document.hidden`
 is checked at the top of the tick, and `visibilitychange` runs it again on return), and a tick still in

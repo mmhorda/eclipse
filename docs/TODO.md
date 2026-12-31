@@ -17,6 +17,13 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
+- **0.42.4**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
+  the tag (crates.io is the record of what is published). Three dashboard defects on the pane a
+  browser lands on when it reattaches to a turn in flight. An attach reads the page that ends at
+  the run's own message rather than the newest page (`#3080`); `loadOlder` gates on ownership
+  rather than idleness, so the `↑ load earlier messages` row pages there (`#3081`); and a turn
+  parked on an approval reports its call as `waiting`, says so in this surface's words naming the
+  `n waiting` press, and refuses a steer (`#3082`). Config shape unchanged: **41**.
 - **0.42.3**, dated **2026-12-31** — **beta**; tagged on `main`, with the crates published from
   the tag (crates.io is the record of what is published). The last three enhancements the roadmap
   had open, none of them needing a setting. A policy picks the turn's route (`#3000`): a seventh
@@ -239,6 +246,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.42.4** | Three dashboard defects on the pane a browser lands on when it reattaches to a turn in flight. An attach reads the page that ends at the run's own message rather than the newest page, so a run with fifty rows behind it opens on its history (`#3080`); `loadOlder` gates on ownership rather than idleness, so the `↑ load earlier messages` row pages there (`#3081`); and a turn parked on an approval reports its call as `waiting`, says so in this surface's words naming the `n waiting` press, and refuses a steer (`#3082`) — config shape does not move (**41**) |
 | **0.42.3** | The last three roadmap enhancements, none needing a setting. A policy picks a turn's route through a seventh `LoopHook` event, `on_model_select` — a pin wins, the hop does not stick, and it is not a fallback (`#3000`); a chat lane is a `[[channel]]` plugin manifest answered by `channel::lane_turn` with no change to `eclipse-gateway` (`#3066`); and `#3017`'s last two halves are proved — a `memory add` fact reaches the next turn's prompt, and compaction never forks a session — config shape does not move (**41**) |
 | **0.42.2** | The last two dashboard defects: the tools pane's NAME column gets a `24ch` floor and the shared name rule breaks with `break-word` instead of `anywhere`, so 54 px of column stops shredding every tool name (`#3073`); the approvals pill says `smart`, the one word every terminal surface says (`#3072`) — config shape does not move (**41**) |
 | **0.42.1** | Three of the six issues the 0.41.21 sweep left open. `/compress` is per session and pins a frontier rather than re-forcing every later turn (`#3067`); the Tools view joins the dock and table rules its siblings have and colours its word-carrying state cell through `data-state` (`#3068`); the project chip is drawn only when two projects make it able to hide a row (`#3069`); the tool-log test pins `$ECLIPSE_HOME` too (`#3061`) — config shape does not move (**41**) |
@@ -311,6 +319,23 @@ with `.old` kept for a rollback.
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
+
+**0.42.4 is released**: three dashboard defects on the pane that opens when the browser reattaches
+to a turn in flight, and no config key moves, so the config shape does not move and this build ships
+**41**. A reattached pane reads the page that ends at the run's own message instead of the newest
+page, so a run with fifty rows behind it opens on its history rather than on an empty screen
+(`#3080`); the `↑ load earlier messages` row pages there because the guard gates on ownership rather
+than on idleness (`#3081`); and a turn parked on an approval stops its spinner, says so in this
+surface's words naming the `n waiting` press, and refuses a steer instead of queueing it for a step
+that is not coming (`#3082`).
+
+What is open is the enhancements the roadmap still lists, and none of them is going into a release
+until it is designed — and the roadmap is empty of them now: the three that were open all closed
+in 0.42.3. A second role wanting its own route (`[provider.roles]` is the shape, and it waits for
+a second role to ask), a config-driven `[[provider.policy]]` table (deliberately out of scope for
+`#3000` — a policy that needs configuration belongs in a plugin hook), and a native adapter
+retired in favour of its channel manifest, which waits for a channel plugin proven against the
+adapter's own suite. Nothing in that list is started.
 
 **0.42.3 is released**: the last three enhancements the roadmap had open, and none of them needed
 a setting, so the config shape does not move and this build ships **41**. A policy can pick a
