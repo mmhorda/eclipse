@@ -6,6 +6,45 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.42.6] — 2026-12-31
+
+Two dashboard defects on the pane you read and the page you sign in through. No config key moves,
+so the config shape does not move and this build ships **41**.
+
+### A tool-call card renders as a card, not a square panel (`#3093`)
+
+`details.tool` has drawn a rounded card since the tool-card rework, but a legacy `.msg.tool` rule —
+`border-left:3px solid var(--line); border-radius:0; padding:4px 10px` — outranked it: two classes
+(0,2,0) beat `details.tool` (0,1,1), so every tool card rendered with square corners and a hard left
+rule, in a cold browser profile too. Nothing renders `.msg.tool` without a `<details>` — `addCall()`
+is the only producer of the class and it always builds one — so the rule drew nothing it meant to
+draw and is now gone rather than overridden. With the collision gone the card takes the phone's
+folded geometry: summary padding `7px 12px`, card radius `14px` (between Thinking's `12px` and the
+composer's `18px`), the inner `pre.block` and `.preview pre` blocks `6px`, and the collapsed margin
+`6px`. CSS only.
+
+### The model pill stops naming the session you just left (`#3092`)
+
+`paintModel()` had two exits with nothing to paint when the pane holds no session: the row is null so
+the target is null, and `routeData` stays null until the settings window has been opened — so neither
+branch ran and the button kept the text the session left on screen, while the picker was right
+because it asks `/api/providers` with no session and gets the chain head. The blank pane is now a
+case of its own: a pick made with nothing open is the lane's and is remembered, else the chain head
+the routes list names, else the label the server itself rendered into the button, and an unconfigured
+install says `(not configured)` rather than a lie.
+
+### The sign-in page wears the dashboard's theme (`#3094`)
+
+`login.html` was never refreshed with the dashboard's design/theme update. Its colours were already
+right — `{{PALETTE}}` is injected and the token scan covers the page — but the shapes were
+pre-redraw: a flat 10px card with no gradient or shadow, a bare 22px mark beside a flat accent `h1`,
+6px fields and a short square button. It now draws the dashboard's brandmark tile (38px, 12px radius,
+radial fill, hairline, glow) with the gradient wordmark, the composer's material on the card
+(gradient fill, `16px` radius, hairline border, `0 16px 40px -18px` shadow, inset highlight), `10px`
+fields with the accent focus ring, a 48px button, the error as a tinted box, and the rail's quiet
+accent bloom behind it. The server contract is untouched: one embedded file, the two-shape
+`body.token` logic, every placeholder, `autofocus` and `autocomplete` — no JS, no external asset.
+
 ## [0.42.5] — 2026-12-31
 
 The dashboard's tool card now reads the way the phone's does, and the approval gate stops asking
