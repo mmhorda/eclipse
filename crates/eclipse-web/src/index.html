@@ -2861,28 +2861,24 @@
 
   function drawCallLabel(host, c) {
     host.textContent = '';
-    const hasPhrase = hasCallPhrase(c);
-    if (!hasPhrase && !c.target) {
-      host.textContent = c.name || 'tool';
-      return;
-    }
     const verb = typeof c.verb === 'string' ? c.verb : '';
     const target = typeof c.target === 'string' ? c.target : '';
     const tail = typeof c.tail === 'string' ? c.tail : '';
-    const phrase = hasPhrase ? c.phrase.trim() : '';
-    // A surface handed no split (an older gateway, a stored row from before this) draws the phrase
-    // as one run of text. Never a guess at which word was the verb.
+    const phrase = hasCallPhrase(c) ? c.phrase.trim() : '';
+    // No split (an older gateway, a stored row from before `#3099`): the phrase as one run of
+    // text. Never a guess at which word was the verb.
     if (!target) {
       host.textContent = phrase || c.name || 'tool';
       return;
     }
-    const whole = (verb + target + tail).trim();
+    // `#3099`: the parts *are* the row. A `shell` call's phrase is only its verb — the command is
+    // in `block`, which is the whole point of the issue — so `phrase !== verb + target + tail` is
+    // the normal case for exactly the calls this exists to fix, and must never be read as the two
+    // disagreeing: that guard replaced the coloured spans with the bare verb and put the row back
+    // to `● Ran`.
     if (verb) host.append(muted(verb));
     host.append(targetSpan(target, c.target_kind));
     if (tail) host.append(muted(tail));
-    // The phrase and the parts are one sentence; if a caller sent them disagreeing, the phrase is
-    // what the other two surfaces draw, so it wins the title and the copy but not the colouring.
-    if (phrase && phrase !== whole) host.textContent = phrase;
   }
 
   function muted(text) {

@@ -20822,6 +20822,17 @@ mod tests {
             events.contains(r#""subject":"o.txt""#),
             "and the argument the card prints beside the tool's name"
         );
+        // `#3099`: the phrase's parts travel too, so the page colours the argument without a
+        // table of its own. The phrase alone is not enough for a shell call — its phrase is the
+        // verb and nothing else.
+        assert!(
+            events.contains(r#""verb":"Writing ""#) && events.contains(r#""target":"o.txt""#),
+            "the parts the card draws: {events}"
+        );
+        assert!(
+            events.contains(r#""target_kind":"path""#),
+            "and the kind of thing the argument is: {events}"
+        );
     }
 
     #[tokio::test]
@@ -24706,6 +24717,25 @@ mod tests {
             INDEX_HTML.contains("function settleCallLabel(el, data) {")
                 && INDEX_HTML.contains("settleCallLabel(row, data);"),
             "a settled call's row reads in the past tense"
+        );
+        // `#3099`, shipped broken once: `drawCallLabel` appended the verb, the coloured target and
+        // the tail, and then rewrote `host.textContent = phrase` whenever the phrase was not the
+        // concatenation of the three. For a `shell` call the phrase is *only* the verb — the
+        // command is in `block`, which is the whole point of the issue — so that guard fired on
+        // every shell row and put it back to a bare `● Ran`. Nothing here can execute the page,
+        // so the rule is stated on the body: no bare `textContent =` after the spans are drawn.
+        let body =
+            function_body(INDEX_HTML, "drawCallLabel").expect("drawCallLabel is on the page");
+        let drawn = body
+            .find("host.append(targetSpan(target, c.target_kind));")
+            .expect("the label draws the coloured target");
+        assert!(
+            !body[drawn..].contains("textContent"),
+            "drawCallLabel overwrote the spans it had just drawn: {body}"
+        );
+        assert!(
+            !body.contains("phrase !== whole"),
+            "the phrase and the parts legitimately differ for a shell call: {body}"
         );
         // `#3101`: the reasoning summary is the server's sentence, in characters — never a count
         // of newlines this page made up.
