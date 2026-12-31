@@ -8,8 +8,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [0.42.9] — 2027-01-01
 
-A cancel control on every tool call, flare and delegate (`#3087`). No config key moves, so
-the config shape does not move and this build ships **41**.
+A cancel control on every tool call, flare and delegate (`#3087`), and the dashboard's session
+selection: a selected row that reads as selected, and a date heading that selects its own sessions
+(`#3107`). No config key moves, so the config shape does not move and this build ships **41**.
 
 ### One call, not the run (`#3087`)
 
@@ -51,6 +52,31 @@ still-running row, naming which call in the note it prints.
 
 Nothing here is yield-not-kill: a `×` still kills a long build rather than handing it to the
 background registry. That is a separate issue, and `×` must not mean two things.
+
+### The rail remembers what you picked (`#3107`)
+
+The session list had a bulk bar and a tick per row, and then lost both: `refreshSessions` rebuilds
+the rows through `replaceChildren` every few seconds, and the tick lived only on the element the
+rebuild threw away, so a selection was gone a beat after it was made. The selection is a `Set` of
+ids now — the rail's model, beside `master` — and the DOM is painted from it, so a rebuilt row
+comes back ticked. A collapsed section's rows have no element to hold a tick at all, and they are
+selectable just the same.
+
+Each date heading (`Today`, `Yesterday`, `Last week`, `Last month`, `Older`) carries its own tick,
+a sibling of the fold button rather than a child — a button holding a checkbox is a control holding
+a control. It selects the section whole, clears it on a second press, and carries the third state:
+`indeterminate` while some of its rows are ticked. Its rows come from the model the rail was built
+from, through the same filter `groupList` partitions by, so a heading never claims a session that
+is filtered out and a collapsed heading still reports the truth. The accessible name is a
+sentence — “Select all sessions in Today” — not the widget.
+
+And the two states now look like two states. **Active** is this session is on screen: the title at
+full strength, semi-bold, which is all it ever was. **Selected** is this row is ticked: the accent
+glass fill and a lit hairline, on an active row and an inactive one, with its own stronger
+treatment when a row is both so neither treatment erases the other. The tick and a live process's
+ember both wanted the row's gutter and painted over each other — the **tick keeps its column** (so
+a rail of them lines up whatever each row is doing) and the ember moves to the right of it, in the
+wider gutter a running row reserves.
 
 ## [0.42.8] — 2027-01-01
 

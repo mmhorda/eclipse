@@ -28133,6 +28133,134 @@ mod tests {
         );
     }
 
+    /// `#3107`: the selection is a `Set` of ids, not a read of the checkboxes on screen — a list
+    /// refresh rebuilds the rows, and a collapsed section has no rows on screen to read at all.
+    #[test]
+    fn the_dashboard_remembers_its_selection_across_a_list_refresh() {
+        let picked_fn = function_body(INDEX_HTML, "pickedIds").expect("pickedIds");
+        assert!(
+            picked_fn.contains("[...picked]"),
+            "the set is the truth, not the DOM: {picked_fn}"
+        );
+        assert!(
+            !picked_fn.contains("querySelectorAll"),
+            "reading the DOM is what lost the selection on the next refresh: {picked_fn}"
+        );
+        assert!(
+            INDEX_HTML.contains("const picked = new Set();"),
+            "one set for the page, made once"
+        );
+        // A rebuilt row comes back ticked, and the pick itself is set from the set.
+        let row_fn = function_body(INDEX_HTML, "sessionRow").expect("sessionRow");
+        assert!(
+            row_fn.contains("if (picked.has(s.id)) li.classList.add('picked');"),
+            "a rebuilt row keeps its tick: {row_fn}"
+        );
+        assert!(
+            row_fn.contains("pick.checked = picked.has(s.id);"),
+            "and its checkbox: {row_fn}"
+        );
+        // One function puts a row's tick in step with the set, so a click, a group tick, a
+        // refresh and a clear cannot disagree about what a row looks like.
+        assert!(
+            INDEX_HTML.contains("function syncPick(li)"),
+            "one place paints a row from the set"
+        );
+        let clear =
+            INDEX_HTML.contains("picked.clear();\n      for (const li of master) syncPick(li);");
+        assert!(
+            clear,
+            "the bulk bar's clear empties the set and repaints the rows"
+        );
+    }
+
+    /// `#3107`: a date heading carries its own select-all, with an accessible name, a real
+    /// tri-state, and rows read from the model the rail was built from so a collapsed or filtered
+    /// section still reports the truth.
+    #[test]
+    fn a_date_heading_selects_its_own_sessions() {
+        let head = function_body(INDEX_HTML, "header").expect("header");
+        assert!(
+            head.contains("pickAll.type = 'checkbox';"),
+            "the heading carries a tick: {head}"
+        );
+        assert!(
+            head.contains("'Select all sessions in ' + label"),
+            "and its accessible name names the section: {head}"
+        );
+        assert!(
+            head.contains("li.append(pickAll, btn);"),
+            "the tick is a sibling of the fold button, not inside it: {head}"
+        );
+        // The tri-state: all, none, or some.
+        let paint = function_body(INDEX_HTML, "paintGroupPicks").expect("paintGroupPicks");
+        assert!(
+            paint.contains("box.indeterminate = ticked.length > 0 && ticked.length < rows.length;"),
+            "the partial state is painted: {paint}"
+        );
+        assert!(
+            paint.contains("box.checked = rows.length > 0 && ticked.length === rows.length;"),
+            "and the full state: {paint}"
+        );
+        assert!(
+            paint.contains("picked.has(r.dataset.id)"),
+            "read from the set, so a collapsed group's rows count: {paint}"
+        );
+        // The rows come from the model the rail was built from, through the same filter.
+        assert!(
+            paint.contains("sectionOf(r, now) === label"),
+            "the heading counts the rows it actually holds: {paint}"
+        );
+        // A rebuild repaints the headings from the rows it just built.
+        let group = function_body(INDEX_HTML, "groupList").expect("groupList");
+        assert!(
+            group.contains("paintGroupPicks();"),
+            "a refresh cannot leave a heading claiming a state its rows lost: {group}"
+        );
+        assert!(
+            INDEX_HTML.contains("ev.target.closest('.pickgroup')"),
+            "one delegated listener, because the headings are rebuilt"
+        );
+    }
+
+    /// `#3107`: selected and active are two different states with two different treatments — a
+    /// row can be both, and neither borrows the other's meaning. The row's tick and a live
+    /// process's ember share the gutter without painting over one another at any width.
+    #[test]
+    fn selected_and_active_are_two_states_and_the_gutter_holds_both_glyphs() {
+        // Active is the title: full strength, semi-bold. Unchanged, and not a fill.
+        assert!(
+            INDEX_HTML.contains("#sessions li.session.active .name { font-weight:500; }"),
+            "active is the title's weight"
+        );
+        // Selected is the fill and the hairline, on an active row and on an inactive one.
+        assert!(
+            INDEX_HTML.contains(
+                "#sessions li.session.picked { background:color-mix(in srgb, var(--accent) 13%, transparent);"
+            ),
+            "selected is the glass fill"
+        );
+        assert!(
+            INDEX_HTML.contains("#sessions li.session.active.picked {"),
+            "a row that is both has its own, stronger treatment"
+        );
+        assert!(
+            INDEX_HTML.contains("#sessions li.session.active.picked:hover {"),
+            "and its own hover, or the hover would erase the selection it is on"
+        );
+        // The gutter: the ember moves aside for the tick rather than under it, and the tick keeps
+        // its own column so a rail of them lines up whatever each row is doing.
+        assert!(
+            INDEX_HTML.contains("#sessions li.session.running { padding-left:40px; }")
+                && INDEX_HTML.contains("#sessions li.session.running .live { left:22px; }"),
+            "a running row makes room for both glyphs instead of overlapping them"
+        );
+        assert!(
+            INDEX_HTML.contains("#sessions .pick { position:absolute; left:4px;"),
+            "the tick stays where every other row's is"
+        );
+    }
+
     /// `#3016`: the two new writes go through the page's one `post()` helper, so they carry the
     /// CSRF token — and the bulk bar is the only new control, hidden until a row is ticked.
     #[test]
