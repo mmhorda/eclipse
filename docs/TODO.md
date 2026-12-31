@@ -281,7 +281,7 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
-| **0.42.9** | A cancel control on every tool call, flare and delegate (`#3087`): a per-call `CallCancels` registry on the run, raced per dispatch, so a `×` on one card drops that call and the batch carries on; the cancelled call is its own state (`■` warn) kept in a `tool_outcomes.cancelled` column, a delegate's `×` stops the child and not the parent, and `POST /api/runs/:id/calls/:call_id/cancel` plus the terminal's `Ctrl-X` are the two doors — config shape does not move (**41**) |
+| **0.42.9** | A cancel control on every tool call, flare and delegate (`#3087`): a per-call `CallCancels` registry on the run, raced per dispatch, so a `×` on one card drops that call and the batch carries on; the cancelled call is its own state (`■` warn) kept in a `tool_outcomes.cancelled` column, a delegate's `×` stops the child and not the parent, and `POST /api/runs/:id/calls/:call_id/cancel` plus the terminal's `Ctrl-X` are the two doors. Plus the rail's selection (`#3107`): a `Set` of ids that survives the list refresh, a select-all on every date heading with a real tri-state, and active/selected as two distinguishable states — config shape does not move (**41**) |
 | **0.42.8** | A repair to 0.42.7: `drawCallLabel` overwrote the coloured spans it had just drawn whenever `phrase !== verb + target + tail`, which is every `shell` row, so the folded card went back to a bare `Ran` (`#3099`, `#3103`) — config shape does not move (**41**) |
 | **0.42.7** | Five defects in the call row. Core records the phrase's argument as `present::Target`, so a folded card names its command again (`#3099`) and the dashboard styles a muted verb beside a coloured target with no prefix table of its own (`#3103`); a settled call reads in the past tense on the page, in the chat and in the card (`#3102`); reasoning is counted in characters once in core, `thinking` then `thought` (`#3101`); and `process`, `web_search` and the three `generate_*` tools have a phrase instead of their bare id (`#3100`) — config shape does not move (**41**) |
 | **0.42.6** | Three dashboard fixes. A legacy `.msg.tool` rule outranked `details.tool` and its `border-radius:0` plus left rule won on every tool card — the rule is gone and the card takes the phone's folded geometry (`#3093`); the model pill stops naming the session you just left on a blank pane (`#3092`); and the sign-in page wears the dashboard's and Android's login theme (`#3094`) — config shape does not move (**41**) |
@@ -360,14 +360,24 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.42.9 is released**: the cancel control on every tool call, flare and delegate (`#3087`). A
-per-call registry — `CallCancels`, keyed by the model's `call_id` — sits on the run, the loop
-registers a call before dispatching it and races that dispatch on the call's own flag, so a `×` on
-one card drops that call and the rest of the batch runs on. A cancelled call is its own state
-(`Outcome::Cancelled`, `■` warn) rather than a failure, kept in a `tool_outcomes.cancelled` column
-because `is_error` is a bool and holds neither reading; a delegate's `×` stops the child and leaves
-the parent run going; `POST /api/runs/:id/calls/:call_id/cancel` and the terminal's `Ctrl-X` are
-the two doors. No config key moves, so the config shape does not move and this build ships **41**.
+**0.42.9 is released**: the cancel control on every tool call, flare and delegate (`#3087`), and
+the dashboard's session selection (`#3107`).
+
+`#3087`: a per-call registry — `CallCancels`, keyed by the model's `call_id` — sits on the run, the
+loop registers a call before dispatching it and races that dispatch on the call's own flag, so a
+`×` on one card drops that call and the rest of the batch runs on. A cancelled call is its own
+state (`Outcome::Cancelled`, `■` warn) rather than a failure, kept in a `tool_outcomes.cancelled`
+column because `is_error` is a bool and holds neither reading; a delegate's `×` stops the child and
+leaves the parent run going; `POST /api/runs/:id/calls/:call_id/cancel` and the terminal's `Ctrl-X`
+are the two doors.
+
+`#3107`: the rail's selection is a `Set` of ids rather than the tick on a row that `refreshSessions`
+throws away every few seconds, so a rebuilt row comes back ticked and a collapsed section's rows
+are selectable too; each date heading carries its own select-all with a real tri-state and a
+sentence for a name; and **active** (the title's weight) and **selected** (the accent fill) are two
+treatments, with the tick keeping its column and the live ember moving aside for it.
+
+No config key moves, so the config shape does not move and this build ships **41**.
 
 **0.42.8 is released**: a repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn
 — `drawCallLabel` appended the muted verb, the coloured target and the tail and then rewrote

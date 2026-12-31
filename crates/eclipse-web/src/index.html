@@ -620,13 +620,41 @@
   /* `#3016`: the bulk pick. A tick in the gutter the row already reserves 24 px for, so a rail of
      sessions looks the same until one is ticked — and the bar above the list is then the only new
      thing on screen. */
-  #sessions .pick { position:absolute; left:4px; top:50%; margin-top:-7px; width:14px; height:14px;
+  #sessions .pick { position:absolute; left:4px; top:50%; margin-top:-8px; width:15px; height:15px;
     margin:0; padding:0; cursor:pointer; accent-color:var(--accent);
     opacity:0; transition:opacity .13s ease; }
   #sessions li.session:hover .pick, #sessions li.session:focus-within .pick,
   #sessions li.session.picked .pick, body.bulking #sessions .pick { opacity:1; }
+  /* `#3107`: the pick and the live ember both want the gutter, and at 24 px they painted over
+     each other. The **pick** keeps its column — `left:4px` on every row, which is what makes a
+     rail of ticks line up — and it is the ember that moves: on a running row it sits to the right
+     of the tick, in the wider gutter that row reserves for it. A row with no live process is
+     unchanged, so nothing moves for anybody who is not running something. */
+  #sessions li.session.running { padding-left:40px; }
+  #sessions li.session.running .live { left:22px; }
+  #sessions li.session.running.picked .pick,
+  #sessions li.session.running .pick { left:4px; }
+  /* `#3107`: selected is not active. Active is *this session is on screen* — the title goes full
+     strength and semi-bold, which is all it ever was. Selected is *this row is ticked for a bulk
+     action* — the accent glass fill and a lit hairline, which reads on a row that is active and
+     on one that is not, and never borrows the active treatment's meaning. Two states, two
+     treatments, distinguishable at a glance when a row is both. */
   #sessions li.session.picked { background:color-mix(in srgb, var(--accent) 13%, transparent);
     border-color:color-mix(in srgb, var(--accent) 32%, transparent); }
+  #sessions li.session.active.picked { background:color-mix(in srgb, var(--accent) 20%, transparent);
+    border-color:color-mix(in srgb, var(--accent) 52%, transparent); }
+  #sessions li.session.active:hover { background:color-mix(in srgb, var(--fg) 6%, transparent); }
+  #sessions li.session.active.picked:hover { background:color-mix(in srgb, var(--accent) 26%, transparent); }
+  /* The heading's own tick, `#3107`: beside the fold button, not inside it — a button holding a
+     checkbox is a control holding a control, and neither a screen reader nor a click knows what to
+     do with it. Same size and accent as a row's, so the two read as one system. */
+  #sessions li.group { display:flex; align-items:center; gap:2px; }
+  #sessions li.group .pickgroup { flex:none; width:15px; height:15px; margin:0 0 0 6px; padding:0;
+    cursor:pointer; accent-color:var(--accent); opacity:.45; transition:opacity .13s ease; }
+  #sessions li.group:hover .pickgroup, #sessions li.group .pickgroup:focus-visible,
+  #sessions li.group .pickgroup:checked, #sessions li.group .pickgroup:indeterminate,
+  body.bulking #sessions li.group .pickgroup { opacity:1; }
+  #sessions li.group .grouptoggle { flex:1 1 auto; min-width:0; }
   /* `#3016`: the bar that appears when something is ticked, above the list. Hidden until then, so
      an ordinary visit to the rail never sees it. */
   #bulkbar { display:flex; align-items:center; gap:8px; padding:0 16px 8px; flex:none;
@@ -2333,6 +2361,12 @@
   // rows by walking `list.children` would make "where am I" unanswerable the moment its section is
   // collapsed, and would lose the open session's numbers with it.
   let master = [];
+  // `#3107`: which sessions are ticked. A `Set` of ids, declared here beside `master` because both
+  // are the rail's model rather than the rail's picture: `refreshSessions` rebuilds the rows
+  // through `replaceChildren` every few seconds, so a tick that lived only on the row was gone a
+  // beat after it was made — and a collapsed section's rows have no element to hold one at all.
+  // The set is the truth; the DOM is painted from it (`syncPick`).
+  const picked = new Set();
 
   // Two controls, two verbs (#646). `go` is Send in every state — it is never the stop control, so
   // a person with something to add always has somewhere to put it — and `stop` is its own button,
@@ -4581,6 +4615,9 @@
     const li = document.createElement('li');
     li.className = 'session';
     li.dataset.id = s.id;
+    // `#3107`: a row a refresh rebuilt comes back with the tick it had — the selection lives in
+    // `picked`, not in the element the rebuild throws away.
+    if (picked.has(s.id)) li.classList.add('picked');
     // When it last moved, for the date sections. A session a run just created has not been read
     // back from the API yet, so it is now — which is the truth, and puts it under Today.
     li.dataset.updated = String(s.updated_ms || Date.now());
@@ -4751,7 +4788,10 @@
     pick.className = 'pick';
     pick.title = 'tick to pick this session for a bulk action';
     pick.setAttribute('aria-label', 'pick ' + (s.title || s.id) + ' for a bulk action');
+    pick.checked = picked.has(s.id);
     pick.addEventListener('change', () => {
+      // `#3107`: into the set first, then the class — the set is what survives the next rebuild.
+      if (pick.checked) picked.add(s.id); else picked.delete(s.id);
       li.classList.toggle('picked', pick.checked);
       paintBulk();
     });
@@ -4833,6 +4873,19 @@
   function header(label, count) {
     const li = document.createElement('li');
     li.className = 'group';
+    // `#3107`: the group's own tick, a sibling of the fold button rather than a child of it — a
+    // button that holds a checkbox is a control holding a control, and neither a click nor a
+    // screen reader knows which one it found. It selects every session in the heading, which is
+    // the whole of what a person asked for when they ticked a date section.
+    const pickAll = document.createElement('input');
+    pickAll.type = 'checkbox';
+    pickAll.className = 'pickgroup';
+    pickAll.dataset.section = label;
+    pickAll.title = 'tick every session under ' + label;
+    // The accessible name names the section, not the widget: "Select all sessions in Today" is a
+    // sentence, "select all" on five headings is not a name.
+    pickAll.setAttribute('aria-label', 'Select all sessions in ' + label);
+    li.dataset.section = label;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'grouptoggle';
@@ -4850,7 +4903,7 @@
     num.className = 'gcount';
     num.textContent = '\u00b7 ' + count;
     btn.append(chev, name, num);
-    li.append(btn);
+    li.append(pickAll, btn);
     return li;
   }
 
@@ -4907,6 +4960,11 @@
     for (const name of SECTIONS) add(name, buckets.get(name) || []);
     add('Archived', archived);
     list.replaceChildren(...out);
+    // `#3107`: the headings were just rebuilt, so their ticks start at whatever the rows say. A
+    // refresh that drops the list in the middle of a selection would otherwise leave a heading
+    // claiming a state its rows no longer hold. A declaration below in this same script, so the
+    // call is hoisted and needs no guard.
+    paintGroupPicks();
   }
 
   // One listener for every heading, present and future: they are rebuilt on every refresh, so a
@@ -4920,6 +4978,33 @@
     saveCollapsed();
     groupList();
     markActive();
+  });
+
+  // `#3107`: the heading's own tick, delegated like the fold so it exists for every heading —
+  // present and future — and survives the rebuild that `groupList` does. One press selects the
+  // whole section; pressing a section that is already fully selected clears it, which is what a
+  // tri-state tick means and the only thing a second press could usefully do.
+  list.addEventListener('change', ev => {
+    const box = ev.target.closest('.pickgroup');
+    if (!box) return;
+    const label = box.dataset.section;
+    // The rows of this heading, read from the model the rail was built from rather than from the
+    // DOM: a collapsed section has no rows on screen and they still have to be selectable, and a
+    // filtered-out row is not in the heading at all (`groupList` decides both).
+    const now = Date.now();
+    const rows = master.filter(li =>
+      (!tagOnly || (li.dataset.tags || '').split(' ').includes(tagOnly)) &&
+      (!workspaceOnly || li.dataset.noworkspace === '1' || li.dataset.workspace === workspaceOnly) &&
+      sectionOf(li, now) === label);
+    // Every one of them, so the press is idempotent on a fully-ticked section rather than
+    // inverting rows one at a time. Through the set, so a collapsed section's rows — which have
+    // no element on screen at all — are selected just the same.
+    const want = box.checked;
+    for (const li of rows) {
+      if (want) picked.add(li.dataset.id); else picked.delete(li.dataset.id);
+      syncPick(li);
+    }
+    paintBulk();
   });
 
   // The list's identity (`#1595`): the four facts a row draws, in the store's order. What a
@@ -5158,13 +5243,18 @@
   // second ordering rule the way `#240` argued against for archiving.
   let rawRows = [];
 
-  // The bulk bar's state: how many rows are ticked, and whether any is. Read from the DOM rather
-  // than a second `Set` of ids, because the tick lives on the row and a list refresh rebuilds the
-  // rows — a `Set` would then name ids whose ticks are gone.
+  // `#3107`: the selection lives in `picked` (declared beside `master`, above), not in the
+  // checkboxes — the rows are rebuilt on every refresh and a collapsed group has none on screen.
   function pickedIds() {
-    return [...list.querySelectorAll('li.session')]
-      .filter(li => li.querySelector('.pick') && li.querySelector('.pick').checked)
-      .map(li => li.dataset.id);
+    return [...picked];
+  }
+  // Put a row's tick in step with the set. One function, so a click, a group tick, a refresh and
+  // a clear cannot disagree about what a row looks like.
+  function syncPick(li) {
+    const pick = li.querySelector('.pick');
+    const on = picked.has(li.dataset.id);
+    if (pick) pick.checked = on;
+    li.classList.toggle('picked', on);
   }
   function paintBulk() {
     const n = pickedIds().length;
@@ -5172,16 +5262,37 @@
     document.body.classList.toggle('bulking', n > 0);
     const count = bulkbar.querySelector('.count');
     if (count) count.textContent = n === 1 ? '1 session ticked' : n + ' sessions ticked';
+    paintGroupPicks();
+  }
+
+  // `#3107`: a heading's tick says what its section holds — all of them, none, or some. Read from
+  // the same filter `groupList` partitions by, so a heading whose rows are filtered out does not
+  // claim to have them selected, and a collapsed heading still reports its rows, because they are
+  // in `master` whether or not the DOM is showing them.
+  function paintGroupPicks() {
+    const now = Date.now();
+    for (const li of list.querySelectorAll('li.group')) {
+      const box = li.querySelector('.pickgroup');
+      if (!box) continue;
+      const label = li.dataset.section;
+      const rows = master.filter(r =>
+        (!tagOnly || (r.dataset.tags || '').split(' ').includes(tagOnly)) &&
+        (!workspaceOnly || r.dataset.noworkspace === '1' || r.dataset.workspace === workspaceOnly) &&
+        sectionOf(r, now) === label);
+      const ticked = rows.filter(r => picked.has(r.dataset.id));
+      box.checked = rows.length > 0 && ticked.length === rows.length;
+      // The third state: some but not all. `indeterminate` is a property, not an attribute, so it
+      // has to be set here — and it is cleared by the assignment above before being set.
+      box.indeterminate = ticked.length > 0 && ticked.length < rows.length;
+    }
   }
   bulkbar.addEventListener('click', async ev => {
     const btn = ev.target.closest('button[data-bulk]');
     if (!btn) return;
     const act = btn.dataset.bulk;
     if (act === 'clear') {
-      for (const li of list.querySelectorAll('li.session')) {
-        const p = li.querySelector('.pick');
-        if (p) { p.checked = false; li.classList.remove('picked'); }
-      }
+      picked.clear();
+      for (const li of master) syncPick(li);
       paintBulk();
       return;
     }
