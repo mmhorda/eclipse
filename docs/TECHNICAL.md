@@ -73,7 +73,7 @@ never learns exists.
 | `yolo` | `/yolo`: approvals off for this session as a visible process setting — it starts where `--yes` or `[cli] approval` left it, and it can be turned back on without starting another session. |
 | `steer` | `#646`: a bounded queue of the messages typed while a run is working, drained at the run's own iteration boundary and appended as ordinary `user` turns. |
 | `tasks` | `#225`: `/bg` runs a prompt in a detached process with its own session id and returns to the composer; `/tasks` reads the registry, and `doctor` reports the entries whose process is gone. |
-| `hooks` | The in-process `LoopHook` surface (six points, action enums, `RequestPatch`, ordered `LoopHooks`) and, since M9b, what makes it reachable: the shipped-hook table (`SHIPPED`, `HookInfo`), `validate` for the `[hooks]` section, `from_config` / `from_config_reporting` (the one place a config becomes hooks), `describe` for `config show`, `Reporting` (where the once-per-run note goes) and the `RedactSecrets` hook. |
+| `hooks` | The in-process `LoopHook` surface (seven points, action enums, `RequestPatch`, ordered `LoopHooks`) and, since M9b, what makes it reachable: the shipped-hook table (`SHIPPED`, `HookInfo`), `validate` for the `[hooks]` section, `from_config` / `from_config_reporting` (the one place a config becomes hooks), `describe` for `config show`, `Reporting` (where the once-per-run note goes) and the `RedactSecrets` hook. |
 | `redact` | The secret scanner `redact-secrets` calls: `redact(&str, allow) -> Redacted` over hand-written matchers, no regex engine. Pure and allocation-light; knows nothing about hooks or config. |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
@@ -315,7 +315,7 @@ results back, repeat. Six places can differ between one deployment and another, 
 exposes exactly those:
 
 ```text
-run_start ─▶ [ completion_call ─▶ model ─▶ model_turn_finished ─▶ dispatch ─▶ tool ─▶ outcome ]* ─▶ run_settled
+run_start ─▶ [ model_select ─▶ completion_call ─▶ model ─▶ model_turn_finished ─▶ dispatch ─▶ tool ─▶ outcome ]* ─▶ run_settled
 ```
 
 A [`LoopHook`] is an in-process trait; every method has a "carry on" default, so a hook that
@@ -324,6 +324,11 @@ registers them, and an agent with none is byte-for-byte the agent that existed b
 module did — the surface is additive, which is what makes it safe to add to a working loop.
 
 **What each point may do.** `run_start` may stop before anything is stored.
+`model_select` may name the route the **next** turn runs on (`#3000`) — a name the run may
+reach, offered in the event; the default is the run's own route, a `ChainSource::Pinned` run is
+never asked, and the selection governs one turn and is then dropped, the same rule a patch
+follows. A hop a policy chose is recorded in `turn_routes` with `hop_kind = "policy"` and is not
+a fallback: nothing failed, so no `Hop` is pushed and `route_health` is untouched.
 `completion_call` may return a [`RequestPatch`] (preamble, temperature, max_tokens,
 tool_choice, an active-tools allow-list, arbitrary provider params, extra `documents` inserted
 after the system block, and a `history` replacement for the conversation) or stop.

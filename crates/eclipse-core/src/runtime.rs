@@ -7361,9 +7361,22 @@ impl Agent {
         // A counter rather than `for turn in 0..budget`: the recovery repeats a turn, and a turn the
         // endpoint refused did not use up an iteration the model never got to answer.
         let mut next_turn = 0;
+        // `#3000`: where the router stood before last turn's policy hop, if it made one. Held
+        // across the loop rather than restored at each of the five exits a turn can take, so a
+        // `continue 'turns` — an overflow recovery, a `Repeat` — restores it for free and a
+        // `return` needs to restore nothing, because the run's router dies with the run.
+        let mut policy_prev: Option<usize> = None;
         'turns: while next_turn < budget {
             let turn = next_turn;
             next_turn += 1;
+            // `#3000`: put the run back on its own route before this turn is read. The hop
+            // governed the turn it was decided for; nothing about it sticks, which is the same
+            // rule `RequestPatch` follows.
+            if let Some(prev) = policy_prev.take() {
+                if let Some(r) = router {
+                    r.restore(prev);
+                }
+            }
             // `#2618`: `spec_tokens` was computed once, before the loop, from a `context_budget()`
             // of 0 — overflow recovery then lowers the window and `continue 'turns`, and the
             // retry measured the request with zero tool-schema tokens. Refresh it once a budget
@@ -7428,6 +7441,50 @@ impl Agent {
                     text,
                     pending: opts.steer.pending(),
                 });
+            }
+            // `#3000`: the one event that can move this turn's route. Asked once per turn, after
+            // the steer boundary (so the hook reads the conversation the turn will actually send)
+            // and before the request is planned (so the budget is planned against the route that
+            // will answer, not the one it was left on). `policy_prev` is where the router stood
+            // before the selection, so the hop can be undone when the turn is over: a policy hop
+            // governs the turn it was decided for and does not move the run.
+            //
+            // Three rules, and the reason this is not a two-line call:
+            //
+            // 1. **A pin wins.** `ChainSource::Pinned` says where the caller's text may go; a
+            //    hook is not a waiver for that, so a pinned run is never asked.
+            // 2. **Per turn, not sticky.** The event fires again next turn and the answer is not
+            //    remembered — the router is put back afterwards.
+            // 3. **A hop is not a fallback.** `select` moves the start index and nothing else, so
+            //    no `Hop` is pushed, the breaker is not asked, and `route_health` is untouched.
+            let mut policy_route: Option<String> = None;
+            if let Some(r) = router {
+                if self.chain_source != crate::config::ChainSource::Pinned {
+                    let offered = self.route_infos_all();
+                    let now = r.current().to_string();
+                    let asked = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(Error::Cancelled);
+                        }
+                        asked = self.hooks.model_select(
+                            session_id,
+                            turn + 1,
+                            &history,
+                            &now,
+                            &offered,
+                        ) => asked,
+                    };
+                    // Asked for the route the turn was already on: not a hop, and saying so in
+                    // the record would make every turn look like one.
+                    if let Some(name) = asked.filter(|n| *n != now) {
+                        let before = r.next_index();
+                        if r.select(&name) {
+                            policy_prev = Some(before);
+                            policy_route = Some(name);
+                        }
+                    }
+                }
             }
             // A manual compaction (`/compress`) takes the budget out of the decision for the
             // rest of this process: the middle goes, whatever it would have cost.
@@ -8212,6 +8269,19 @@ impl Agent {
                         .or_else(|| self.model())
                         .unwrap_or_else(|| "unknown".into());
                     let effort = self.sent_effort_for(&answered, &answered_model);
+                    // `#3000`: when the turn ran somewhere other than the run's own route, say
+                    // *why*. A policy hop and a fallback hop are recorded with the same two
+                    // columns — `route` where the run stood, `served_by` who answered — so
+                    // without this a reader cannot tell "the hook sent it to the cheap lane" from
+                    // "the lane died and the chain moved". `route_health` is the other half of
+                    // the rule: nothing about a policy hop reaches it, because nothing failed.
+                    let hop_kind = if served_by == "primary" {
+                        None
+                    } else if policy_route.as_deref() == Some(served_by.as_str()) {
+                        Some("policy".to_string())
+                    } else {
+                        Some("fallback".to_string())
+                    };
                     let record = crate::session::TurnRoute {
                         turn: turn + 1,
                         at_ms: cost.at_ms,
@@ -8223,6 +8293,7 @@ impl Agent {
                         cached_tokens: cost.cached_tokens,
                         window_tokens: cost.window_tokens,
                         effort: Some(effort),
+                        hop_kind,
                     };
                     if let Err(e) = self.store.record_turn_route(session_id, &record) {
                         tracing::debug!(error = %e, "a turn's route was not recorded");
@@ -9480,6 +9551,9 @@ impl Agent {
                             .or_else(|| self.model())
                             .unwrap_or_else(|| "unknown".into());
                         let effort = self.sent_effort_for(&answered, &answered_model);
+                        // The budget summary is a turn the router served, not one a policy
+                        // chose: `on_model_select` is not asked for it.
+                        let hop_kind = (served_by != "primary").then(|| "fallback".to_string());
                         let record = crate::session::TurnRoute {
                             turn: summary_turn,
                             at_ms: cost.at_ms,
@@ -9491,6 +9565,7 @@ impl Agent {
                             cached_tokens: cost.cached_tokens,
                             window_tokens: cost.window_tokens,
                             effort: Some(effort),
+                            hop_kind,
                         };
                         if let Err(e) = self.store.record_turn_route(session_id, &record) {
                             tracing::debug!(error = %e, "the budget summary's route was not recorded");
@@ -21124,6 +21199,227 @@ memory = {memory:?}
             1,
             "the fallback route answered"
         );
+    }
+
+    /// A two-route agent for the `#3000` tests: `main` and `cheap`, on the chain `source` names.
+    ///
+    /// The chain source is a parameter because the pinned case is the whole point of one of them:
+    /// the same routes, the same hook, and the only difference is whether the caller pinned.
+    fn two_routes(
+        dir: &std::path::Path,
+        main: &Arc<Scripted>,
+        cheap: &Arc<Scripted>,
+        source: crate::config::ChainSource,
+    ) -> Agent {
+        agent(Arc::clone(main), dir, 10).with_routes(
+            vec![
+                AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "main-model".into(),
+                        base_url: "http://127.0.0.1:1/main".into(),
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(main) as Arc<dyn ChatProvider>,
+                },
+                AgentRoute {
+                    name: "cheap".into(),
+                    label: "cheap".into(),
+                    config: crate::config::ProviderConfig {
+                        model: "cheap-model".into(),
+                        base_url: "http://127.0.0.1:1/cheap".into(),
+                        ..Default::default()
+                    },
+                    provider: Arc::clone(cheap) as Arc<dyn ChatProvider>,
+                },
+            ],
+            source,
+        )
+    }
+
+    /// A hook that names one route on one turn and says nothing on every other.
+    struct NameOnTurn {
+        turn: usize,
+        route: &'static str,
+    }
+
+    #[async_trait]
+    impl crate::hooks::LoopHook for NameOnTurn {
+        async fn on_model_select(
+            &self,
+            ev: crate::hooks::Select<'_>,
+        ) -> crate::hooks::SelectAction {
+            if ev.turn == self.turn {
+                crate::hooks::SelectAction::Route(self.route.into())
+            } else {
+                crate::hooks::SelectAction::Keep
+            }
+        }
+    }
+
+    /// `#3000`: a policy chooses the route for one turn, and only that turn.
+    ///
+    /// `on_model_select` is asked per turn and the answer does not stick: turn 1 is told to run on
+    /// `cheap` and answers there, turn 2 is offered the run's own route again. Both halves are one
+    /// test because the rule *is* the difference between them — a hook whose answer stuck would
+    /// pass the first assertion and fail the second while looking like a working feature.
+    #[tokio::test]
+    async fn a_hook_that_selects_a_route_moves_one_turn_and_not_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        // A tool call on the cheap lane's turn is what makes a second turn happen at all: a plain
+        // answer ends the run, and the rule under test is about the turn *after* a hop.
+        let main = Scripted::new(vec![Message::assistant("the run's own route answered")]);
+        let cheap = Scripted::new(vec![Message::assistant_tool_calls(
+            None,
+            vec![crate::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: crate::message::FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"nope.txt"}"#.into(),
+                },
+            }],
+        )]);
+        let a = two_routes(
+            dir.path(),
+            &main,
+            &cheap,
+            crate::config::ChainSource::Fallback,
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(NameOnTurn {
+            turn: 1,
+            route: "cheap",
+        })]));
+        let session = seeded(&a, "hello");
+        a.run(Some(&session), "hi", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cheap.seen.lock().unwrap().len(),
+            1,
+            "the selected route answered the turn it was named for"
+        );
+        assert_eq!(
+            main.seen.lock().unwrap().len(),
+            1,
+            "and the next turn went back to the run's own route: the hop does not stick"
+        );
+        let rows = a.store().turn_routes(&session).unwrap();
+        assert_eq!(rows.len(), 2, "two turns, two rows: {rows:?}");
+        assert_eq!(rows[0].route, "main", "where the run stood");
+        assert_eq!(
+            rows[0].served_by, "cheap",
+            "the policy's route answered turn 1: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].hop_kind.as_deref(),
+            Some("policy"),
+            "named as a policy hop, not as a fallback: {rows:?}"
+        );
+        assert_eq!(rows[1].served_by, "primary", "turn 2 was the run's own");
+        assert_eq!(rows[1].hop_kind, None, "and no hop is recorded for it");
+    }
+
+    /// `#3000`: a pinned run is never hopped — a hook is not a waiver for where text may go.
+    #[tokio::test]
+    async fn a_pinned_run_ignores_the_model_select_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Scripted::new(vec![Message::assistant("the pinned route answered")]);
+        let cheap = Scripted::new(vec![Message::assistant("must never answer")]);
+        let a = two_routes(
+            dir.path(),
+            &main,
+            &cheap,
+            crate::config::ChainSource::Pinned,
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(NameOnTurn {
+            turn: 1,
+            route: "cheap",
+        })]));
+        let session = seeded(&a, "hello");
+        a.run(Some(&session), "hi", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cheap.seen.lock().unwrap().len(),
+            0,
+            "a pinned run was hopped past the pin"
+        );
+        let rows = a.store().turn_routes(&session).unwrap();
+        assert_eq!(rows[0].served_by, "primary", "the pin's route answered");
+        assert_eq!(rows[0].hop_kind, None, "and no hop is recorded: {rows:?}");
+    }
+
+    /// `#3000`: a policy hop is not a fallback — nothing failed, so route health is untouched.
+    #[tokio::test]
+    async fn a_policy_hop_leaves_route_health_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Scripted::new(vec![Message::assistant("main")]);
+        let cheap = Scripted::new(vec![Message::assistant("cheap")]);
+        let a = two_routes(
+            dir.path(),
+            &main,
+            &cheap,
+            crate::config::ChainSource::Fallback,
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(NameOnTurn {
+            turn: 1,
+            route: "cheap",
+        })]));
+        let session = seeded(&a, "hello");
+        a.run(Some(&session), "hi", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        let rows = a.store().turn_routes(&session).unwrap();
+        assert_eq!(
+            rows[0].hop_kind.as_deref(),
+            Some("policy"),
+            "the turn is recorded as a policy hop: {rows:?}"
+        );
+        let rows_written = a.store().route_healths().unwrap();
+        assert!(
+            rows_written.is_empty(),
+            "a policy hop wrote route health: nothing failed, so no breaker may be tripped or a \
+             rung consumed — {rows_written:?}"
+        );
+    }
+
+    /// `#3000`: a hook naming a route the run cannot reach is refused, not sent to the provider.
+    #[tokio::test]
+    async fn a_hook_naming_an_unknown_route_is_refused_and_the_turn_stays_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = Scripted::new(vec![Message::assistant("the run's own answered")]);
+        let cheap = Scripted::new(vec![Message::assistant("must never answer")]);
+        let a = two_routes(
+            dir.path(),
+            &main,
+            &cheap,
+            crate::config::ChainSource::Fallback,
+        )
+        .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(NameOnTurn {
+            turn: 1,
+            route: "no-such-route",
+        })]));
+        let session = seeded(&a, "hello");
+        a.run(Some(&session), "hi", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cheap.seen.lock().unwrap().len(),
+            0,
+            "an unreachable name reached a route anyway"
+        );
+        let rows = a.store().turn_routes(&session).unwrap();
+        assert_eq!(
+            rows[0].served_by, "primary",
+            "an unreachable name left the turn on the run's own route: {rows:?}"
+        );
+        assert_eq!(rows[0].hop_kind, None);
     }
 
     /// `#2615`: after a fallback hop the numbers a turn reports describe the route that
