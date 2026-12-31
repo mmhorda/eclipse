@@ -16871,6 +16871,76 @@ mod tests {
         );
     }
 
+    /// `#3094`: the sign-in page is the dashboard's and the phone's design, not the pre-redraw one.
+    ///
+    /// The colours were always right — `{{PALETTE}}` is injected and the token scan above covers
+    /// this page — but the shapes were: a flat square-ish card with a bare 22px mark, 6px fields
+    /// and a short square button. These are the geometry claims, one per item of the issue, so a
+    /// later restyle cannot quietly drop one of them back.
+    #[test]
+    fn the_sign_in_page_has_the_current_shapes() {
+        let page = login_html("token", "", "").0;
+        let css = page.split("<style>").nth(1).unwrap_or_default();
+        let css = css.split("</style>").next().unwrap_or_default();
+        for (what, rule) in [
+            ("the brandmark tile", "h1 .brandmark { width:38px; height:38px;"),
+            ("the mark's glow", "filter:drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 45%, transparent));"),
+            ("the gradient wordmark", "-webkit-background-clip:text; background-clip:text; color:transparent;"),
+            ("the 16px card", "border-radius:16px;"),
+            ("the card's shadow", "box-shadow:0 16px 40px -18px rgb(0 0 0 / .8)"),
+            ("the card's hairline", "border:1px solid color-mix(in srgb, var(--fg) 8%, var(--line));"),
+            ("the 10px fields", "input { width:100%; padding:10px 12px; border-radius:10px;"),
+            ("the field's focus ring", "box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);"),
+            ("the 48px button", "min-height:48px; padding:12px; border:0; border-radius:10px;"),
+            ("the tinted error box", "background:color-mix(in srgb, var(--bad) 12%, transparent);"),
+            ("the error's border", "border:1px solid color-mix(in srgb, var(--bad) 45%, transparent);"),
+            ("the ambience", "radial-gradient(52vw 46vh at 50% 18%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 72%)"),
+        ] {
+            assert!(css.contains(rule), "the sign-in sheet still draws {what}: {rule}");
+        }
+        // The tile is markup, not a background on the heading: the mark sits inside it.
+        assert!(
+            page.contains(
+                "<span class=\"brandmark\"><img id=\"mark\" src=\"/logo.svg\" alt=\"\" aria-hidden=\"true\" width=\"24\" height=\"24\"></span>"
+            ),
+            "the mark rides the brandmark tile"
+        );
+        // The old, sharper geometry is gone rather than layered under the new one.
+        for gone in [
+            "border-radius:6px",
+            "width:22px; height:22px",
+            "input { width:100%; padding:8px 10px",
+        ] {
+            assert!(
+                !css.contains(gone),
+                "the pre-redraw geometry is still on the page: {gone}"
+            );
+        }
+        // The server contract is untouched: one embedded document, no JS, no external asset.
+        assert!(
+            !page.contains("<script"),
+            "the sign-in page carries no script"
+        );
+        assert!(
+            !page.contains("http://")
+                && !page.contains("https://")
+                && !page.contains("<link rel=\"stylesheet\""),
+            "nothing is fetched from off the host"
+        );
+        for placeholder in [
+            "{{AUTH_MODE}}",
+            "{{AUTH_INTRO}}",
+            "{{ERROR}}",
+            "{{HINT}}",
+            "{{VERSION}}",
+        ] {
+            assert!(
+                LOGIN_HTML.contains(placeholder),
+                "{placeholder} is still a placeholder the server fills"
+            );
+        }
+    }
+
     /// `#2873`: HTML allows one `autofocus` per document, and it has to be on a field the page
     /// actually shows. Both inputs carried it, so in `token` mode the first of the two sat inside
     /// `#userrow`, which the page's own CSS hides — a hidden element first in focus order, which
