@@ -48,6 +48,34 @@ Now it does, `[provider]` carries one, and the dashboard's route form writes it 
 refusing the key as one only a named route may hold. `starter-v42.keys` freezes the shape and
 `runtime.rs` passes the resolved profiles into the slot table.
 
+### A route is not reported as unreachable, hidden, or un-detachable when the roles table names it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`)
+
+`[provider.roles]` (`#3007`) names a route per role — `approver`, `title`, `judgement`, `delegate`
+— and four places in `config.rs` read the top-level role keys and forgot the table, each with the
+same root cause: a route that only the table names looked unused.
+
+`named_as_role` (`#3138`) did not count it, so `routes_outside_chain()` called a live role route
+unreached and `doctor` advised adding it to `[provider] fallback` — which would send ordinary
+turns to a housekeeping route. `media_only_route` (`#3141`) did not either, so a route that
+transcribes *and* takes a role disappeared from `/model` and the dashboard picker, which is
+exactly what that function's doc comment promised not to do. `route_references` (`#3139`) named
+every key `validate_routes` checks except this one, so a removal left the reference behind and its
+own read-back refused the file; `route_detach_and_remove` then used `split_once('.')`, which read
+`provider.roles.approver` as section `provider`, key `roles.approver`, so it could not comment the
+entry out even once it knew to — it is `rsplit_once` now. `aux_is_shadowed` (`#3142`) checked the
+three top-level keys only, so a config whose three housekeeping roles all live in the table had a
+dead `[provider] aux` and was told nothing about it.
+
+One more, in the same constructor: `NamedRoute::new` (`#3137`) cleared `approver`, `title` and
+`judge` (`#2785`) but not the table beside them, so every route — `default` included — carried
+the whole `[provider.roles]` map and the doc comment's "what is left is exactly one provider's
+settings" was still not true. It clears the table now.
+
+`validate_route` (`#3140`) gained the `!route.config.roles.is_empty()` check `validate_routes`
+already had, so a route carrying its own table is refused with a message naming `roles` rather
+than passing the direct call, being written without the table, and failing the read-back as a
+mismatch.
+
 ## [0.42.9] — 2027-01-01
 
 A cancel control on every tool call, flare and delegate (`#3087`), and the dashboard's session

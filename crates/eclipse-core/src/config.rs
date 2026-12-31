@@ -3949,7 +3949,11 @@ impl Config {
             self.provider.judge.as_deref().unwrap_or(""),
             self.vision.route.trim(),
         ];
+        // `#3141`: `[provider.roles]` names routes by the same rule as the keys above, and leaving
+        // it out hid a route that transcribes *and* takes a role from `/model` and the dashboard
+        // picker — the doc comment's "that any other role names is not media-only" was not true.
         !others.iter().any(|role| !role.is_empty() && *role == name)
+            && !self.provider.roles.values().any(|role| role.trim() == name)
     }
 
     /// The names `[provider] fallback` lists, or the single hop the chain means without a list.
@@ -4064,6 +4068,11 @@ impl Config {
             },
         ];
         roles.contains(&name)
+            // `#3138`: and the values of `[provider.roles]`, the table `#3007` added. A route named
+            // only there is as live as one named by a top-level role key — leaving the table out
+            // had `routes_outside_chain` report it as never reached and advise adding it to
+            // `fallback`, which sends ordinary turns to a housekeeping route.
+            || self.provider.roles.values().any(|r| r.trim() == name)
             || self.audio.speak.trim() == name
             // `[generation] comfyui` is a routing role by the same rule (`#1850`): a ComfyUI
             // server declared as a route and named only here is not a chat route, and doctor
@@ -4149,6 +4158,30 @@ impl Config {
             .is_some_and(|list| list.iter().any(|r| r.trim() == wanted))
         {
             refs.push("flares.routes");
+        }
+        // `#3139`: `[provider.roles]` names routes by the same rule as the keys above and
+        // `validate_routes` checks every entry, so a reference list that omitted the table
+        // violated this method's own doc comment — and a removal tool that trusts it left the
+        // reference behind and had its result refused by the read-back.
+        //
+        // The role name is the key's own spelling (`judgement`, not `judge`), so the paths a
+        // caller reports are ones the file actually holds. They are `&'static str` because the
+        // four role names are the whole set (`router::ROLES`); a role outside it is refused at
+        // load, so a route named there cannot be a route this build resolves.
+        for (role, path) in [
+            ("approver", "provider.roles.approver"),
+            ("title", "provider.roles.title"),
+            ("judgement", "provider.roles.judgement"),
+            ("delegate", "provider.roles.delegate"),
+        ] {
+            if self
+                .provider
+                .roles
+                .get(role)
+                .is_some_and(|r| r.trim() == wanted)
+            {
+                refs.push(path);
+            }
         }
         refs
     }
@@ -4501,7 +4534,14 @@ impl Config {
     pub fn aux_is_shadowed(&self) -> Option<&str> {
         let p = &self.provider;
         let aux = p.aux.as_deref()?;
-        (p.approver.is_some() && p.title.is_some() && p.judge.is_some()).then_some(aux)
+        // `#3142`: `chain()` resolves `[provider.roles]` before `aux`, so a role set only in that
+        // table (`#3007`) already shadows `aux` — checking the three top-level keys alone answered
+        // `None` for a config where `aux` was dead weight.
+        let named = |own: Option<&String>, role: &str| own.is_some() || p.roles.contains_key(role);
+        (named(p.approver.as_ref(), "approver")
+            && named(p.title.as_ref(), "title")
+            && named(p.judge.as_ref(), "judgement"))
+        .then_some(aux)
     }
 
     /// The settings of the route a run will start on (`#2438`): the pinned route when `--route`
@@ -6913,11 +6953,16 @@ pub fn validate_route(route: &RouteConfig) -> std::result::Result<(), String> {
         || route.config.title.is_some()
         || route.config.judge.is_some()
         || route.config.delegate.is_some()
+        // `#3140`: the same rule `Config::validate_routes` keeps — a route carrying its own
+        // `[provider.route.roles]` table was accepted here and refused at load, so `route_add`
+        // passed this check, silently omitted the table it does not render, and then failed the
+        // read-back with a mismatch instead of naming the key.
+        || !route.config.roles.is_empty()
         || !route.config.route.is_empty()
     {
         return Err(format!(
-            "route `{}`: `fallback`, `aux`, `approver`, `title`, `judge`, `delegate` and `route` \
-             belong directly under [provider], not inside a route",
+            "route `{}`: `fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `roles` and \
+             `route` belong directly under [provider], not inside a route",
             route.name
         ));
     }
@@ -7254,7 +7299,12 @@ pub fn route_detach_and_remove(
                 }
             }
             other => {
-                if let Some((section, key)) = other.split_once('.') {
+                // `#3139`: `rsplit_once`, because a `[provider.roles]` entry is
+                // `provider.roles.<role>` — two dots — and `split_once('.')` read that as section
+                // `provider`, key `roles.approver`, which is neither a header nor a key in the
+                // file. The split is from the right, so a one-dot path (`provider.aux`,
+                // `vision.route`) is unchanged.
+                if let Some((section, key)) = other.rsplit_once('.') {
                     edited = toml_comment_out(&edited, section, key);
                 }
             }
@@ -8165,6 +8215,196 @@ mod tests {
         assert!(
             !pickable.contains(&"chat".to_string()),
             "the chain is not off-chain"
+        );
+    }
+
+    /// `#3141`: the same rule for `[provider.roles]`. A route a media lane uses *and* a role names
+    /// is two things, and the second is a chat route — leaving the table out hid it from `/model`
+    /// and the dashboard picker, which is what `media_only_route`'s doc comment promised not to do.
+    #[test]
+    fn a_route_a_role_in_the_table_names_is_not_media_only() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+fallback = ["chat"]
+
+[provider.roles]
+delegate = "shared"
+
+[audio]
+transcribe = "shared"
+
+[[provider.route]]
+name = "chat"
+base_url = "https://api.example.com/v1"
+model = "m"
+
+[[provider.route]]
+name = "shared"
+base_url = "https://api.example.com/v1"
+model = "m"
+"#,
+        )
+        .unwrap();
+        let pickable = cfg.pickable_routes_outside_chain();
+        assert!(
+            pickable.contains(&"shared".to_string()),
+            "a route [provider.roles] names is a chat route too, so the picker offers it: {pickable:?}"
+        );
+        // And an audio-only lane nothing else names still leaves the picker.
+        let whisper_only = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+fallback = ["chat"]
+
+[audio]
+transcribe = "whisper"
+
+[[provider.route]]
+name = "chat"
+base_url = "https://api.example.com/v1"
+model = "m"
+
+[[provider.route]]
+name = "whisper"
+base_url = "https://api.example.com/v1"
+model = "whisper"
+"#,
+        )
+        .unwrap();
+        assert!(
+            !whisper_only
+                .pickable_routes_outside_chain()
+                .contains(&"whisper".to_string()),
+            "an endpoint that only transcribes cannot answer a turn"
+        );
+    }
+
+    /// `#3138`: a route named only in `[provider.roles]` reaches real requests, so `doctor` must
+    /// not report it as never reached and advise adding it to `fallback` — which would send
+    /// ordinary turns to a housekeeping route.
+    #[test]
+    fn a_route_named_only_in_the_roles_table_is_not_reported_as_unreached() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+fallback = ["default"]
+
+[provider.roles]
+approver = "cheap"
+
+[[provider.route]]
+name = "cheap"
+base_url = "https://api.example.com/v1"
+model = "small"
+"#,
+        )
+        .unwrap();
+        assert!(
+            cfg.routes_outside_chain().is_empty(),
+            "the roles table reaches `cheap`, so there is nothing to report: {:?}",
+            cfg.routes_outside_chain()
+        );
+        // A route nothing names is still reported: the table did not silence the finding.
+        let unreached = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+fallback = ["default"]
+
+[provider.roles]
+approver = "cheap"
+
+[[provider.route]]
+name = "cheap"
+base_url = "https://api.example.com/v1"
+model = "small"
+
+[[provider.route]]
+name = "spare"
+base_url = "https://api.example.com/v1"
+model = "spare"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unreached.routes_outside_chain(),
+            vec!["spare".to_string()],
+            "only the route nothing reaches"
+        );
+    }
+
+    /// `#3142`: `chain()` resolves `[provider.roles]` before `aux`, so a config that sets all three
+    /// housekeeping roles in that table leaves `aux` dead weight — and `aux_is_shadowed` answered
+    /// `None` because it only looked at the three top-level keys.
+    #[test]
+    fn aux_is_shadowed_when_the_roles_table_names_all_three_housekeeping_roles() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+aux = "cheap"
+fallback = ["default"]
+
+[provider.roles]
+approver = "big"
+title = "big"
+judgement = "big"
+
+[[provider.route]]
+name = "cheap"
+base_url = "https://api.example.com/v1"
+model = "small"
+
+[[provider.route]]
+name = "big"
+base_url = "https://api.example.com/v1"
+model = "large"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.aux_is_shadowed(),
+            Some("cheap"),
+            "every job that falls back to aux names a route of its own"
+        );
+        // One role missing and `aux` still answers it, so the key is not dead weight.
+        let partial = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "m"
+aux = "cheap"
+fallback = ["default"]
+
+[provider.roles]
+approver = "big"
+judgement = "big"
+
+[[provider.route]]
+name = "cheap"
+base_url = "https://api.example.com/v1"
+model = "small"
+
+[[provider.route]]
+name = "big"
+base_url = "https://api.example.com/v1"
+model = "large"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.aux_is_shadowed(),
+            None,
+            "`title` still falls back to aux, so aux is not shadowed"
         );
     }
 
@@ -12822,6 +13062,82 @@ approver = \"r\"
                 ..Default::default()
             },
         }
+    }
+
+    /// `#3140`: `validate_route` is the gate `route_add`/`route_update` go through, so a rule
+    /// `Config::validate_routes` keeps has to be kept here too — a route carrying its own `roles`
+    /// table passed this check, was written without the table, and failed the read-back with a
+    /// mismatch instead of naming the key.
+    #[test]
+    fn a_route_carrying_its_own_roles_table_is_refused_by_validate_route() {
+        let mut route = sample_route("r", "http://r/v1", "rm");
+        assert!(
+            validate_route(&route).is_ok(),
+            "a plain route is fine: {:?}",
+            validate_route(&route)
+        );
+        route.config.roles.insert("approver".into(), "other".into());
+        let said = validate_route(&route).expect_err("roles inside a route is refused");
+        assert!(said.contains("roles"), "the refusal names the key: {said}");
+        assert!(said.contains("route `r`"), "and the route: {said}");
+        // And the load path refuses the same file, so the two agree: a route carrying its own
+        // `[provider.route.roles]` table parses, and `validate_routes` rejects it.
+        let text = "[provider]\nfallback = [\"r\"]\n\n[[provider.route]]\nname = \"r\"\n\
+                    base_url = \"http://r/v1\"\nmodel = \"rm\"\n[provider.route.roles]\n\
+                    approver = \"r\"\n";
+        let parsed = Config::from_toml_str(text).expect("the table parses onto the route");
+        let route_cfg = parsed
+            .provider
+            .route
+            .iter()
+            .find(|r| r.name == "r")
+            .unwrap();
+        assert!(
+            !route_cfg.config.roles.is_empty(),
+            "the table lands on the route, which is what validate_route now refuses"
+        );
+        let e = parsed.validate_routes().unwrap_err().to_string();
+        assert!(e.contains("roles"), "{e}");
+    }
+
+    /// `#3139`: `route_references` promised to name every key `validate_routes` checks and omitted
+    /// `[provider.roles]` — so a route named only there looked unreferenced, and
+    /// `route_detach_and_remove` skipped detaching the entry, leaving a file the removal then
+    /// refused at the read-back.
+    #[test]
+    fn a_route_named_in_the_roles_table_is_referenced_and_detached() {
+        let text = "[provider]\n\
+base_url = \"https://api.example.com/v1\"\n\
+model = \"m\"\n\
+\n\
+[provider.roles]\n\
+delegate = \"big\"\n\
+\n\
+[[provider.route]]\n\
+name = \"big\"\n\
+base_url = \"https://api.example.com/v1\"\n\
+model = \"large\"\n";
+        let cfg = Config::from_toml_str(text).unwrap();
+        assert_eq!(
+            cfg.route_references("big"),
+            vec!["provider.roles.delegate"],
+            "the table is a reference, by the key's own spelling"
+        );
+        // Every reference the tool reports is detached, and the removal then loads.
+        let (out, detached) = route_detach_and_remove(text, "big").expect("the detach succeeds");
+        assert_eq!(detached, vec!["provider.roles.delegate"]);
+        assert!(
+            out.contains("# delegate = \"big\""),
+            "the entry is commented out, not deleted: {out}"
+        );
+        let after = parse_text(&out).expect("parses after detach");
+        after
+            .validate_routes()
+            .expect("the detached file passes validate_routes");
+        assert!(
+            after.route_references("big").is_empty(),
+            "nothing references the route that was removed"
+        );
     }
 
     #[test]
