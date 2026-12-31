@@ -15402,8 +15402,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("the card does not carry `{needle}`"))
         };
         assert!(
-            at("view.textContent = 'preview'") < at("copyVerb.textContent = 'copy'")
-                && at("copyVerb.textContent = 'copy'") < at("get.textContent = 'download'"),
+            at("view.textContent = 'preview'") < at("copyVerb.innerHTML = COPY_GLYPH")
+                && at("copyVerb.innerHTML = COPY_GLYPH") < at("get.textContent = 'download'"),
             "preview, copy, download — in that order"
         );
         assert!(
@@ -15412,7 +15412,7 @@ mod tests {
         );
         // A tool row carries one, labelled by what it copies.
         assert!(
-            page.contains("bar.appendChild(copyButton(made.label,"),
+            page.contains("bar.appendChild(btn);") && page.contains("copyButton(made.label,"),
             "a tool row's copy control goes through the one helper"
         );
         assert!(
@@ -15422,11 +15422,35 @@ mod tests {
         );
         // The pane's preview header has the verb.
         assert!(
-            page.contains(
-                "<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden>copy</button>"
-            ),
+            page.contains("<button id=\"pvcopy\" class=\"verb\" type=\"button\" hidden></button>"),
             "the workspace preview's header carries the copy verb"
         );
+        // `#2678`: the copy control is a mark, not the word `copy`, on every surface that copies.
+        // One glyph table, one button helper, and the words only in `title`/`aria-label`.
+        assert!(
+            page.contains("const COPY_GLYPH = '<svg viewBox=\"0 0 16 16\"")
+                && page.contains("const COPIED_GLYPH = '<svg viewBox=\"0 0 16 16\""),
+            "the page draws one copy glyph and one check for a landed write"
+        );
+        assert!(
+            page.contains("btn.innerHTML = COPY_GLYPH;")
+                && page.contains("btn.innerHTML = COPIED_GLYPH;"),
+            "the helper paints the glyph, not a label"
+        );
+        for gone in [
+            "copy.textContent = 'copy'",
+            "copyVerb.textContent = 'copy'",
+            "copyVerb.textContent = ok ? 'copied' : (said || 'no clipboard')",
+            "paneCopy.textContent = 'copy'",
+            "btn.textContent = label;",
+            "item('copy', 'copy id'",
+            ">copy</button>",
+        ] {
+            assert!(
+                !page.contains(gone),
+                "no copy control still spells the word: found `{gone}`"
+            );
+        }
     }
 
     /// `#2668`, `#2669`, `#2670`, `#2671`: four defects in the page's own plumbing, each an
@@ -19612,7 +19636,7 @@ mod tests {
             "function caretSpan",
             "function syncCaret",
             "caret.textContent = el.open ? '▾' : '▸'",
-            "line.append(caretSpan(), mark, toolname, cmd, verdict, count)",
+            "line.append(caretSpan(), mark, titles, verdict, count, copy)",
             "summary.append(caretSpan(), head)",
             "el.addEventListener('toggle', () => syncCaret(el))",
             "const DIFF_ROWS = 24;",
@@ -24083,15 +24107,25 @@ mod tests {
 
     /// A call card is the tool's own name and the one argument it touched, chosen by the server:
     /// the page reads no argument, and both the live frame and the replayed row carry `subject`.
+    ///
+    /// The shape is the phone's card: the gateway's one-line phrase on the title line, and a
+    /// smaller second line naming the tool or the argument (`cmd`) only when it says something the
+    /// phrase does not. The copy glyph rides the header row.
     #[test]
     fn a_call_card_names_the_tool_and_its_argument() {
         assert!(
-            INDEX_HTML.contains("line.append(caretSpan(), mark, toolname, cmd, verdict, count)"),
-            "the card's row is the state light, the name, the argument and the count"
+            INDEX_HTML.contains("line.append(caretSpan(), mark, titles, verdict, count, copy)"),
+            "the card's row is the light, the title block, the count and the copy glyph"
         );
         assert!(
-            INDEX_HTML.contains("cmd.textContent = (c.subject || c.phrase || '')"),
-            "the argument comes from the server and falls back to the phrase"
+            INDEX_HTML.contains("const label = (c.phrase || c.name || 'tool').trim() || 'tool';")
+                && INDEX_HTML.contains("toolname.textContent = label;"),
+            "the title line is the gateway's phrase, falling back to the tool name"
+        );
+        assert!(
+            INDEX_HTML.contains("const subject = (c.subject || '').trim();")
+                && INDEX_HTML.contains("if (subject && !label.includes(subject)"),
+            "the argument comes from the server and is not repeated when the phrase names it"
         );
         assert!(
             !INDEX_HTML.contains("class = 'face'") && !INDEX_HTML.contains("className = 'face'"),

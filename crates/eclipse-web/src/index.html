@@ -688,6 +688,11 @@
   #sessions .menu button:hover, #sessions .menu button:focus-visible { background:color-mix(in srgb, var(--fg) 7%, transparent); }
   #sessions .menu button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   #sessions .menu button.danger { color:var(--bad); }
+  /* The copy row carries the page's copy glyph beside a noun (`id`), because every other copy
+     control on the page is that mark. */
+  #sessions .menu button.copyrow { display:flex; align-items:center; gap:7px; }
+  #sessions .menu button.copyrow .ic { display:inline-flex; color:var(--faint); }
+  #sessions .menu button.copyrow:hover .ic { color:var(--accent); }
   /* The row being read: the accent glass fill and a lit hairline at its left edge — the same
      "this is the one" material the workspace pane gives a hovered file row. */
   #sessions li.active {
@@ -896,6 +901,8 @@
   details.tool .deliver .verb { background:transparent; border:1px solid var(--line);
     border-radius:3px; padding:1px 6px; color:var(--dim); font:inherit; cursor:pointer; }
   details.tool .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
+  details.tool .deliver .verb.copied { color:var(--accent); border-color:var(--accent); }
+  details.tool .deliver .verb svg { display:block; }
   details.tool .deliver a.verb { text-decoration:none; }
   /* `#1033`: a delivered file is a card wherever it appears — the row of the call that wrote it, and
      the reply that handed it over — and a player gets a line of its own inside it. */
@@ -907,6 +914,9 @@
   .msg .deliver .verb { background:transparent; border:1px solid var(--line); color:var(--faint);
     border-radius:6px; padding:1px 8px; cursor:pointer; font:inherit; font-size:11px; }
   .msg .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
+  .msg .deliver .verb.copied { color:var(--accent); border-color:var(--accent); }
+  #filepreview .pvhead .verb.copied { color:var(--accent); border-color:var(--accent); }
+  .verb svg { display:block; }
   .deliver .media { flex:0 0 100%; width:100%; margin-top:6px; border-radius:8px; }
   /* `#1033`: the browser's audio chrome is another product's design — a rounded slab with a volume
      slider and a three-dot menu, in its own palette. This is the card's: an accent play button, a
@@ -938,15 +948,19 @@
     border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
     font:11px/1.55 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); }
   details.tool .preview .note { color:var(--dim); font:11px ui-monospace, monospace; }
-  /* `#2678`: a tool row's copy control, on its own bar inside the row's body — the same quiet
-     glyph-plus-label as a code fence's, so a row's body has one place to copy from. */
-  details.tool .copybar { display:flex; align-items:center; gap:8px; padding:0 12px 8px; }
+  /* `#2678`: a tool row's copy control. It rides the row's own header now — the phone's card puts
+     it there (#1611) — so the mark is one glyph and its words live in `aria-label`/`title`. The
+     note that qualifies a clamped payload stays in the body, where a sentence has room. */
+  details.tool .copybar { display:flex; align-items:center; gap:6px; flex:none; }
   details.tool .copybar[hidden] { display:none; }
-  details.tool .copybar .copy { background:transparent; border:1px solid var(--line);
-    border-radius:4px; padding:1px 6px; color:var(--dim);
-    font:11px ui-monospace, monospace; cursor:pointer; }
+  details.tool .copybar .copy { display:inline-flex; align-items:center; justify-content:center;
+    background:transparent; border:1px solid var(--line); border-radius:4px;
+    padding:2px 4px; color:var(--dim); line-height:1; cursor:pointer; }
   details.tool .copybar .copy:hover { color:var(--accent); border-color:var(--accent); }
-  details.tool .copybar .note { color:var(--faint); font:11px ui-monospace, monospace; }
+  details.tool .copybar .copy.copied { color:var(--accent); border-color:var(--accent); }
+  details.tool .copybar .copy svg { display:block; }
+  details.tool .copynote { padding:0 12px 6px; color:var(--faint); font:11px ui-monospace, monospace; }
+  details.tool .copynote[hidden] { display:none; }
   #filepreview .pvhead .verb { background:transparent; border:1px solid var(--line);
     border-radius:4px; padding:1px 6px; color:var(--dim);
     font:11px ui-monospace, monospace; cursor:pointer; }
@@ -1145,9 +1159,16 @@
     box-shadow:0 0 6px color-mix(in srgb, var(--warn) 60%, transparent); }
   details.tool.failed .mark { background:var(--bad);
     box-shadow:0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
-  details.tool .toolname { color:var(--fg); font-weight:500; flex:none; }
-  details.tool .cmd { color:color-mix(in srgb, var(--fg) 72%, transparent); flex:0 1 auto;
-    min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* The phone's card shape (#1611): one title block beside the light, two lines when the phrase
+     and the tool name differ. `titles` is the column; `toolname` is the sentence the gateway
+     wrote, `cmd` the smaller second line that names the tool or the argument it touched. */
+  details.tool .titles { display:flex; flex-direction:column; min-width:0; flex:1 1 auto; gap:1px; }
+  details.tool .toolname { color:var(--fg); font-weight:500; flex:none;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+  details.tool .cmd { color:color-mix(in srgb, var(--fg) 55%, transparent); flex:none;
+    min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%;
+    font-size:11px; }
+  details.tool .cmd:empty { display:none; }
   /* The verdict is the count the tool itself reported (`exit 0 · 14 lines`), not a second mark:
      the mark says whether, this says how much. Pushed right so a column of cards scans. */
   details.tool .verdict { margin-left:auto; color:var(--faint); font-size:10.5px; letter-spacing:.04em;
@@ -2105,7 +2126,7 @@
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
   <div id="filepreview" hidden>
     <div class="pvhead"><span id="pvname"></span>
-      <button id="pvcopy" class="verb" type="button" hidden>copy</button>
+      <button id="pvcopy" class="verb" type="button" hidden></button>
       <button id="pvclose" class="x" type="button" aria-label="close the preview">&#10005;</button></div>
     <div id="pvbody"></div>
   </div>
@@ -2805,27 +2826,45 @@
     const mark = document.createElement('span');
     mark.className = 'mark';
     mark.setAttribute('aria-hidden', 'true');
-    // The row is the call's own name and the one argument that says what it touched — `read_file
-    // crates/…`, `shell cargo check …` — which the server names (`subject`), so the page reads no
-    // argument itself. A tool with nothing of its own to say falls back to `present`'s phrase;
-    // the sentence is the row's `title` either way, because a clipped command needs somewhere to
-    // be read whole. The face glyph and the left rule went with the redesign: at 24 px the emoji
-    // was decoration and the column of rules read as a table.
+    // The header is the phone's card (#1611): a two-line title block beside the state light — the
+    // call's own one-line sentence (`Running`, `Reading src/x.rs`) on the first line, and the tool
+    // that made it on the second when the sentence does not already carry the name. The web's
+    // colours and the web's caret stay; the shape is the phone's, which reads as one thing to scan
+    // rather than two labels side by side. The `subject` the server names — `crates/…`,
+    // `cargo check …` — is kept, because a `shell` call's phrase is only the verb and the command
+    // is the one argument worth reading. `toolnames` is the span the tests and the copy rule look
+    // for; `cmd` is still the sentence they read.
+    const titles = document.createElement('span');
+    titles.className = 'titles';
     const toolname = document.createElement('span');
     toolname.className = 'toolname';
-    toolname.textContent = c.name || 'tool';
+    const label = (c.phrase || c.name || 'tool').trim() || 'tool';
+    toolname.textContent = label;
     const cmd = document.createElement('span');
     cmd.className = 'cmd';
-    cmd.textContent = (c.subject || c.phrase || '');
-    // A tool whose phrase is its own name (`process`) says it once, not twice.
-    if (cmd.textContent === toolname.textContent) cmd.textContent = '';
+    // The second line, when the name says something the sentence does not. A tool whose phrase is
+    // its own name (`process`) says it once, and a phrase that already names the argument
+    // (`Reading crates/x.rs` beside `crates/x.rs`) is not repeated.
+    const subject = (c.subject || '').trim();
+    const extra = [];
+    if (c.name && c.name !== label) extra.push(c.name);
+    if (subject && !label.includes(subject) && subject !== c.name) extra.push(subject);
+    cmd.textContent = extra.join(' ');
+    titles.append(toolname, cmd);
     // The count the tool reported, filled in when its result arrives (`exit 0 · 14 lines`).
     const verdict = document.createElement('span');
     verdict.className = 'verdict';
     if (c.verdict) verdict.textContent = c.verdict;
     const count = document.createElement('span');
     count.className = 'count';
-    line.append(caretSpan(), mark, toolname, cmd, verdict, count);
+    // `#2678`: the copy control rides the header, as the phone's does, so it is there whether the
+    // card is open or shut — the payload is the text that IS the call (the output when there is
+    // one, else the argument that defines it). It is an icon with its words in `aria-label`/`title`:
+    // the sentence `copy output` is a label nobody reads twice.
+    const copy = document.createElement('span');
+    copy.className = 'copybar';
+    copy.hidden = hidden;
+    line.append(caretSpan(), mark, titles, verdict, count, copy);
     if (c.phrase) line.title = c.phrase;
     el.append(line);
     // `#1611`: a call that says a row opens. Every call and every reasoning block is a fold — the
@@ -2860,14 +2899,13 @@
       el.append(body);
     }
     recordOutcome(el, c.callId, c.state || 'running');
-    // `#2678`: a copy control in the row's own body, labelled by what it copies. The label names
-    // the text that *is* the call rather than the JSON around it: the output when there is one,
-    // else the argument that defines the call. `copyControl` re-labels itself when a later event
-    // gives the row a better payload, and `copyPayload` is the one place that decides.
-    const copy = document.createElement('div');
-    copy.className = 'copybar';
-    copy.hidden = hidden;
-    el.append(copy);
+    // `#2678`: the copy control is the one on the header row above (`registerCopy` fills it). What
+    // stays in the body is the sentence that qualifies a clamped payload — a note needs a line of
+    // its own, and the header is already three things wide.
+    const copynote = document.createElement('div');
+    copynote.className = 'copynote';
+    copynote.hidden = true;
+    el.append(copynote);
     registerCopy(el, c);
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
@@ -3050,9 +3088,11 @@
         }
       }
     }
-    const shown = el.querySelector('summary .cmd');
+    const shown = el.querySelector('summary .toolname');
     if (shown && shown.textContent.trim()) {
-      return { label: 'copy', text: shown.textContent };
+      const extra = el.querySelector('summary .cmd');
+      const tail = (extra && extra.textContent.trim()) || '';
+      return { label: 'copy', text: tail ? shown.textContent.trim() + ' ' + tail : shown.textContent };
     }
     return { label: 'copy', text: name };
   }
@@ -3062,12 +3102,18 @@
     if (!bar) return;
     bar.textContent = '';
     const made = copyPayload(el);
-    bar.appendChild(copyButton(made.label, () => copyPayload(el).text, 'copy'));
-    if (made.note) {
-      const note = document.createElement('span');
-      note.className = 'note';
-      note.textContent = made.note;
-      bar.appendChild(note);
+    const btn = copyButton(made.label, () => copyPayload(el).text, 'copy');
+    // The bar lives inside the row's `<summary>`, so a press on the glyph would otherwise fold the
+    // card it is copying from: `preventDefault` stops the summary's own activation, and
+    // `stopPropagation` keeps the event away from any handler hung on the row.
+    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
+    bar.appendChild(btn);
+    // `made.note` qualifies a clamped payload (`this page drew only the first 24 rows`). It belongs
+    // in the body: the header has no room for a sentence, and a note nobody can read is not a note.
+    const noteBox = el.querySelector('.copynote');
+    if (noteBox) {
+      noteBox.textContent = made.note || '';
+      noteBox.hidden = !made.note;
     }
     bar.hidden = !(made.text && made.text.length);
   }
@@ -3400,22 +3446,61 @@
     }
   }
 
-  // A button whose whole job is one text: it says `copied` only after the write landed and
-  // `no clipboard` when neither path worked, then goes back to the label the surface gave it
-  // (`copy`, `copy output`, `copy path`) — so one helper carries every row without knowing what
-  // any of them is.
+  // `#2678`: the copy control is one mark, not a sentence. Every surface that copies — a tool
+  // card's header, a markdown fence, a delivered file, the pane's preview, the session menu — draws
+  // this same glyph, and its words live in `aria-label` and `title`, where a screen reader and a
+  // hover both find them. `copy` as a button label was a word nobody read twice, and on a tool card
+  // it sat where the state light belongs.
+  const COPY_GLYPH = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"'
+    + ' stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
+    + '<rect x="5.6" y="5.6" width="7.9" height="7.9" rx="1.6"/>'
+    + '<path d="M10.4 2.5H3.7a1.2 1.2 0 0 0-1.2 1.2v6.7"/></svg>';
+  const COPIED_GLYPH = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"'
+    + ' stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+    + '<path d="M3.4 8.5 6.5 11.6 12.6 5"/></svg>';
+  // Published for the workspace pane's script block, which draws its own copy verb in the
+  // preview header and cannot see this closure.
+  window.eclipseCopyGlyph = COPY_GLYPH;
+  window.eclipseCopiedGlyph = COPIED_GLYPH;
+
+  /// One button whose whole job is one text: the glyph above, its words in `aria-label`/`title`,
+  /// the same check for 1.2 s once the write landed, and the words `no clipboard` when neither
+  /// clipboard path worked — a failure is the one case that earns a sentence.
   function copyButton(label, payload, cls) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = cls || 'copy';
-    btn.textContent = label;
+    btn.innerHTML = COPY_GLYPH;
+    btn.title = label;
     btn.setAttribute('aria-label', label);
     btn.addEventListener('click', async () => {
       const ok = await copyText(typeof payload === 'function' ? await payload() : payload);
-      btn.textContent = ok ? 'copied' : 'no clipboard';
-      setTimeout(() => { btn.textContent = label; }, 1200);
+      if (ok) {
+        btn.innerHTML = COPIED_GLYPH;
+        btn.classList.add('copied');
+        btn.title = 'copied';
+        btn.setAttribute('aria-label', 'copied');
+      } else {
+        btn.textContent = 'no clipboard';
+        btn.title = 'no clipboard';
+      }
+      setTimeout(() => {
+        btn.innerHTML = COPY_GLYPH;
+        btn.classList.remove('copied');
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+      }, 1200);
     });
     return btn;
+  }
+
+  /// The same glyph without a button around it — for a menu row, which is its own button.
+  function copyGlyph() {
+    const span = document.createElement('span');
+    span.className = 'ic';
+    span.setAttribute('aria-hidden', 'true');
+    span.innerHTML = COPY_GLYPH;
+    return span;
   }
 
   function isTtsOutput(file) {
@@ -3517,11 +3602,14 @@
 
     // `#2678`: the card's third verb. The whole file — not the preview's painted text — and a file
     // the server refuses says why instead of copying nothing quietly. `read-text` refuses over
-    // `TEXT_CAP` naming the size, so a refusal is the answer worth showing.
+    // `TEXT_CAP` naming the size, so a refusal is the answer worth showing. The mark is the page's
+    // one copy glyph; the words are its `title` and `aria-label`, and a refusal keeps a sentence
+    // because a sentence is what a refusal needs.
     const copyVerb = document.createElement('button');
     copyVerb.type = 'button';
     copyVerb.className = 'verb';
-    copyVerb.textContent = 'copy';
+    copyVerb.innerHTML = COPY_GLYPH;
+    copyVerb.title = 'copy ' + file;
     copyVerb.setAttribute('aria-label', 'copy ' + file);
     copyVerb.addEventListener('click', async () => {
       let ok = false, said = '';
@@ -3535,8 +3623,18 @@
       } catch (e) {
         said = 'the dashboard did not answer';
       }
-      copyVerb.textContent = ok ? 'copied' : (said || 'no clipboard');
-      setTimeout(() => { copyVerb.textContent = 'copy'; }, ok ? 1200 : 2600);
+      if (ok) {
+        copyVerb.innerHTML = COPIED_GLYPH;
+        copyVerb.classList.add('copied');
+        copyVerb.title = 'copied';
+      } else {
+        copyVerb.textContent = said || 'no clipboard';
+      }
+      setTimeout(() => {
+        copyVerb.innerHTML = COPY_GLYPH;
+        copyVerb.classList.remove('copied');
+        copyVerb.title = 'copy ' + file;
+      }, ok ? 1200 : 2600);
     });
 
     // `#944` fixed the tree's download and left this one: a plain anchor saved the server's
@@ -3729,26 +3827,13 @@
       // The language the model named, or nothing: an unnamed fence is unnamed, never "plain".
       lang.textContent = (value && value.info) || '';
       head.appendChild(lang);
-      const copy = document.createElement('button');
-      copy.type = 'button';
-      copy.className = 'copy';
-      copy.textContent = 'copy';
-      copy.setAttribute('aria-label', (lang.textContent || 'code') + ' block: copy');
+      const copy = copyButton((lang.textContent || 'code') + ' block: copy',
+        () => pre.textContent.replace(/\n$/, ''));
       const pre = document.createElement('pre');
       // The button owns its block: the closure captures this `pre`, not the message's shared
       // streaming state. `fence_end` nulls `st.pre`, so a handler that read it copied the
       // empty string on every finished fence — and a message with two fences copied the last
-      // block from both buttons (#916).
-      copy.addEventListener('click', async () => {
-        const text = pre.textContent.replace(/\n$/, '');
-        // `#2678`: one clipboard path in the page — this button, the file card, the tool rows, the
-        // pane and the session menu all go through `copyText`, so the http:// fallback and the
-        // label rule cannot drift apart again.
-        const ok = await copyText(text);
-        // The label tells the truth: "copied" only once the write actually landed.
-        copy.textContent = ok ? 'copied' : 'no clipboard';
-        setTimeout(() => { copy.textContent = 'copy'; }, 1200);
-      });
+      // block from both buttons (#916). The payload is a closure for the same reason.
       head.appendChild(copy);
       box.appendChild(head);
       box.appendChild(pre);
@@ -4424,6 +4509,7 @@
       b.title = title;
       if (cls) b.className = cls;
       menu.appendChild(b);
+      return b;
     };
     item(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
       s.pinned ? 'let a prune take this session again'
@@ -4435,7 +4521,12 @@
                  : 'file this session away — out of the list, still in the find box');
     item('rename', 'rename', 'give this session a title');
     item('tag', 'tag', 'put a tag on this session, or take one off');
-    item('copy', 'copy id', 'copy the id to the clipboard');
+    // The copy row wears the page's copy glyph, not the word: a menu of nouns does not need an
+    // instruction spelled out, and every other copy control on the page is this same mark.
+    const copyRow = item('copy', '', 'copy the id to the clipboard');
+    copyRow.classList.add('copyrow');
+    copyRow.append(copyGlyph(), document.createTextNode('id'));
+    copyRow.setAttribute('aria-label', 'copy the session id');
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
     // `#3016`: the file `eclipse sessions export` writes, from here. A link and not a fetch — the
     // route answers `Content-Disposition: attachment`, so the browser does the saving and the
@@ -12704,6 +12795,8 @@
   // `eclipseMediaKind`: through the one published name.
   const copyText = window.eclipseCopyText;
   const copyButton = window.eclipseCopyButton;
+  const copyGlyph = window.eclipseCopyGlyph;
+  const copiedGlyph = window.eclipseCopiedGlyph;
 
   function copyPath(dir, name) {
     const path = join(dir, name);
@@ -12722,10 +12815,15 @@
     previewName.textContent = name;
     previewBody.textContent = '';
     // `#2678`: the header's copy verb follows what the pane is showing — hidden until there is
-    // text, and carrying the whole file rather than the painted `<pre>`, which is capped.
+    // text, and carrying the whole file rather than the painted `<pre>`, which is capped. The mark
+    // is the page's one copy glyph, so it is set here at every open — the header button outlives
+    // the file it copied.
     if (paneCopy) {
       paneCopy.hidden = true;
-      paneCopy.textContent = 'copy';
+      paneCopy.innerHTML = copyGlyph;
+      paneCopy.title = 'copy';
+      paneCopy.setAttribute('aria-label', 'copy');
+      paneCopy.classList.remove('copied');
       paneCopy.onclick = null;
     }
     previewBox.hidden = false;
@@ -12775,10 +12873,20 @@
     // whole, because `read-text` refuses a file over its cap rather than truncating it.
     if (paneCopy) {
       paneCopy.hidden = false;
+      paneCopy.title = 'copy ' + name;
+      paneCopy.setAttribute('aria-label', 'copy ' + name);
       paneCopy.onclick = async () => {
         const ok = await copyText(said.text);
-        paneCopy.textContent = ok ? 'copied' : 'no clipboard';
-        setTimeout(() => { paneCopy.textContent = 'copy'; }, 1200);
+        if (ok) {
+          paneCopy.innerHTML = copiedGlyph;
+          paneCopy.classList.add('copied');
+        } else {
+          paneCopy.textContent = 'no clipboard';
+        }
+        setTimeout(() => {
+          paneCopy.innerHTML = copyGlyph;
+          paneCopy.classList.remove('copied');
+        }, 1200);
       };
     }
   }
