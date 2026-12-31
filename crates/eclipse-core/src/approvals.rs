@@ -254,11 +254,52 @@ pub struct PendingCall {
     /// yet, and for one written before the column existed — nobody recorded it, and saying so is
     /// better than guessing a name.
     pub by: Option<String>,
+    /// What this row is (`#3071`): a call **asking** for an answer, or the intent `#2993` records
+    /// for a call before it is dispatched. Both carry a `NULL` decision while they are open, so
+    /// this is the only thing that separates "the person owes this call an answer" from "this call
+    /// is running right now".
+    pub kind: RowKind,
+}
+
+/// Which of the two an `approvals` row is (`#3071`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RowKind {
+    /// A call the gate deferred: nobody answered it, and the turn is stopped on it.
+    Question,
+    /// A call the run wrote down before dispatching it, so a death mid-flight leaves something to
+    /// resume from (`#2993`). The run deletes this row the moment the call's result is stored.
+    Intent,
+}
+
+impl RowKind {
+    /// How it is stored in the `kind` column. Anything unrecognised reads as [`RowKind::Question`]:
+    /// counting a row the build does not understand is the direction that shows a person a real
+    /// call rather than hiding one.
+    pub fn parse(stored: &str) -> Self {
+        match stored {
+            "intent" => RowKind::Intent,
+            _ => RowKind::Question,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RowKind::Question => "question",
+            RowKind::Intent => "intent",
+        }
+    }
 }
 
 impl PendingCall {
+    /// Is somebody actually owed an answer for this row?
+    ///
+    /// `#3071`: an undecided **question** is waiting; an undecided **intent** is a call in flight.
+    /// Before the `kind` column this read only `decision.is_none()`, so every running turn counted
+    /// as a session holding a question for the person, and the dashboard offered to approve the
+    /// call it was running.
     pub fn is_waiting(&self) -> bool {
-        self.decision.is_none()
+        self.decision.is_none() && self.kind == RowKind::Question
     }
 }
 
@@ -302,6 +343,31 @@ pub fn record_at(
     calls: &[Pending],
 ) -> Result<()> {
     store.record_pending_at(session, seq, ord, calls)
+}
+
+/// `#3071`: record the **intent** to run `calls`, before any of them is dispatched (`#2993`).
+///
+/// This is not a question and nobody owes it an answer: it exists so a run that dies mid-flight
+/// leaves something the next run can ask about. [`waiting`] and
+/// [`SessionStore::waiting_counts`](crate::SessionStore::waiting_counts) skip it, and
+/// [`defer_at`] promotes it the moment the gate really does defer the call.
+pub fn record_intent_at(
+    store: &SessionStore,
+    session: &str,
+    seq: i64,
+    ord: usize,
+    calls: &[Pending],
+) -> Result<()> {
+    store.record_intent_at(session, seq, ord, calls)
+}
+
+/// `#3071`: the gate deferred this call, so the intent row it already has is now a question.
+///
+/// The intent is recorded before the batch is dispatched and its insert leaves an existing row
+/// alone, so the deferral arm has nothing to insert — this is what makes the row visible to the
+/// count and to `eclipse approve --list` instead.
+pub fn defer_at(store: &SessionStore, session: &str, seq: i64, ord: usize) -> Result<()> {
+    store.defer_pending_at(session, seq, ord)
 }
 
 /// The calls waiting for an answer, oldest first.

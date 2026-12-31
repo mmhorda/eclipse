@@ -2192,6 +2192,12 @@
       if (d.run_id) watchRun(d.run_id);
       refreshList();
     } catch (e) {
+      // `#3071`: a refusal goes where the reader is looking. `holdStatus` paints the sentence into
+      // `#status`, an 11px ellipsised line at the far end of this row — so a press that was refused
+      // (a 409, "a run is in flight for this session") read as a press that did nothing, and the
+      // pill went on offering itself. The row is in the transcript instead, which is where the
+      // person's eyes already are, and the pill is left alone so the state it shows is not a lie.
+      add('error', 'could not carry the turn on — ' + String(e.message || e));
       holdStatus(String(e.message || e));
     } finally {
       waitingBtn.disabled = false;
