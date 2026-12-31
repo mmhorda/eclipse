@@ -2833,31 +2833,19 @@
     const mark = document.createElement('span');
     mark.className = 'mark';
     mark.setAttribute('aria-hidden', 'true');
-    // The header is the phone's card (#1611): a two-line title block beside the state light — the
-    // call's own one-line sentence (`Running`, `Reading src/x.rs`) on the first line, and the tool
-    // that made it on the second when the sentence does not already carry the name. The web's
-    // colours and the web's caret stay; the shape is the phone's, which reads as one thing to scan
-    // rather than two labels side by side. The `subject` the server names — `crates/…`,
-    // `cargo check …` — is kept, because a `shell` call's phrase is only the verb and the command
-    // is the one argument worth reading. `toolnames` is the span the tests and the copy rule look
-    // for; `cmd` is still the sentence they read.
+    // The header follows the current phone card: one phrase line, with the tool name as a fallback
+    // second line only when the gateway supplied no phrase. The subject remains available to the
+    // server/copy path, but display text is never used as a substitute for raw arguments.
     const titles = document.createElement('span');
     titles.className = 'titles';
     const toolname = document.createElement('span');
     toolname.className = 'toolname';
-    const label = (c.phrase || c.name || 'tool').trim() || 'tool';
+    const hasPhrase = typeof c.phrase === 'string' && c.phrase.trim().length > 0;
+    const label = hasPhrase ? c.phrase.trim() : (c.name || 'tool');
     toolname.textContent = label;
     const cmd = document.createElement('span');
     cmd.className = 'cmd';
-    // The second line, when the name says something the sentence does not. A tool whose phrase is
-    // its own name (`process`) says it once, and a phrase that already names the argument
-    // (`Reading crates/x.rs` beside `crates/x.rs`) is not repeated. The raw arguments remain the
-    // copy payload: display text is a presentation summary, not necessarily the command or path.
-    const subject = (c.subject || '').trim();
-    const extra = [];
-    if (c.name && c.name !== label) extra.push(c.name);
-    if (subject && !label.includes(subject) && subject !== c.name) extra.push(subject);
-    cmd.textContent = extra.join(' ');
+    cmd.textContent = !hasPhrase && c.name && c.name !== label ? c.name : '';
     titles.append(toolname, cmd);
     // The count the tool reported, filled in when its result arrives (`exit 0 · 14 lines`).
     const verdict = document.createElement('span');
