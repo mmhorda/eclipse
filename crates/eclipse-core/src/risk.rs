@@ -653,7 +653,13 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
         // `None`, so the `rm` behind it ran with no approval card. Walk the raw word the way
         // `unescape` walks it: quotes and backslashes are syntax, and only alphabetic characters
         // advance the flag cluster.
-        if let Some(written) = word.strip_prefix('-') {
+        // `#3126`: the raw word was matched for the dash as it stands, so a quote or a backslash the
+        // shell takes off the flag first (`bash '\-c"rm -rf build"'`, `bash \-c"rm -rf build"`) put
+        // the dash behind syntax and the glued head was dropped — the payload read `-rf build` and
+        // `danger()` said `None`. The syntax in front of the dash is stepped over, the way the
+        // `#2057` unescape above steps over the same bytes.
+        let written = word.trim_start_matches(['\'', '"', '\\']);
+        if let Some(written) = written.strip_prefix('-') {
             // The `c` counts its place inside the *flag cluster*, which is what the shell reads.
             let c_at = letters.find('c').unwrap_or(letters.len());
             let mut seen = 0usize;
@@ -722,13 +728,19 @@ fn delete_flag(lower: &str) -> Option<&'static str> {
 /// `cd push; git push origin +main`) sent the `git` search into that segment, found none, and the
 /// forced refspec behind the separator went unclassified. Each segment is read on its own, the way
 /// [`programs_into`] reads them.
+/// `#3123`: the words were compared raw, so `/usr/bin/git push origin +main`, `\git push`, `git
+/// 'push'` and `origin '+main'` all missed — a forced refspec behind any of those spellings ran
+/// with no approval card. Each word is normalized the way the rest of this module reads one:
+/// [`basename`] for the program, [`unescape`] for the rest.
 fn forced_refspec(lower: &str) -> Option<&'static str> {
     for segment in lower.split(|c: char| ";|&()<>`\n".contains(c)) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
-        let Some(push) = words.iter().position(|word| *word == "push") else {
+        let words: Vec<String> = segment.split_whitespace().map(unescape).collect();
+        let Some(push) = words.iter().position(|word| word == "push") else {
             continue;
         };
-        if !words[..push].contains(&"git") {
+        // `basename` already unescapes (`#1942`), so `/usr/bin/git`, `\git` and `gi't'` are all the
+        // program this module means by `git`.
+        if !words[..push].iter().any(|word| basename(word) == "git") {
             continue;
         }
         if words[push + 1..]
@@ -1358,6 +1370,43 @@ mod tests {
         for cmd in ["echo push && git push origin main", "cd push; git status"] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
+    }
+
+    /// `#3123`: `forced_refspec` compared the words raw, so a path to `git`, an escaped `g`, a
+    /// quoted `push` or a quoted `+main` all missed — a forced refspec behind any of those
+    /// spellings ran with no approval card.
+    #[test]
+    fn a_forced_refspec_is_read_through_the_shells_own_spelling_of_the_words() {
+        for cmd in [
+            "/usr/bin/git push origin +main",
+            "\\git push origin +main",
+            "git 'push' origin +main",
+            "git push origin '+main'",
+            "git push origin \"+main\"",
+            "git push origin \\+main",
+        ] {
+            assert_eq!(danger(cmd), Some("rewrites published history"), "{cmd}");
+        }
+        // The unchanged control: the same spellings of a plain push are still not a forced one.
+        for cmd in ["/usr/bin/git push origin main", "git 'push' origin main"] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#3126`: the glued payload was read off the *raw* word, so a quote or a backslash the shell
+    /// takes off the flag first hid the dash — the glued head was dropped, the payload read
+    /// `-rf build`, and the `rm` behind it ran with no approval card.
+    #[test]
+    fn a_glued_shell_payload_is_read_behind_the_syntax_in_front_of_the_dash() {
+        for cmd in [
+            "bash \\-c\"rm -rf build\"",
+            "bash '-c\"rm -rf build\"'",
+            "bash \"-c'rm -rf build'\"",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // The unchanged control: a glued payload behind a plain flag still stops.
+        assert_eq!(danger("bash -c\"rm -rf build\""), Some("deletes files"));
     }
 
     /// `#2251`: GNU `xargs` takes `--max-lines`'s argument only attached (`--max-lines=N`), so the

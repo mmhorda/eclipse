@@ -315,13 +315,19 @@ pub fn baseline_path(config_path: &Path) -> PathBuf {
 }
 
 /// Record the template this build ships as the baseline for `config_path`.
+///
+/// `#3145`: the file was written with `std::fs::write`, which truncates the target in place and
+/// leaves it with default-umask permissions. A crash, a kill or a full disk between the truncation
+/// and the last byte left a half-written `state/config.baseline.toml`, and the next `config
+/// migrate` refused it with "the baseline is not valid TOML" rather than migrating. Written
+/// through [`crate::atomic::write_file_atomically`] now — beside the target and renamed, `0600`.
 pub fn write_baseline(config_path: &Path) -> std::io::Result<PathBuf> {
     let path = baseline_path(config_path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let template = super::starter_config().map_err(io_err)?;
-    std::fs::write(&path, template)?;
+    crate::atomic::write_file_atomically(&path, &template)?;
     Ok(path)
 }
 
@@ -606,6 +612,46 @@ mod tests {
     fn a_file_that_does_not_load_is_refused_rather_than_migrated() {
         let err = plan("this is not toml", None, &shipped()).unwrap_err();
         assert!(err.contains("does not load"), "{err}");
+    }
+
+    /// `#3145`: `write_baseline` used `std::fs::write`, which truncates the target in place — a
+    /// crash or a full disk left a half-written `state/config.baseline.toml` with default-umask
+    /// permissions, and the next `config migrate` refused it with "the baseline is not valid TOML".
+    /// It is written beside the target and renamed now, `0600`, so the file is either the whole
+    /// template or whatever was there before.
+    #[test]
+    fn a_baseline_is_written_where_it_is_never_seen_half_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let path = write_baseline(&config).unwrap();
+        assert_eq!(path, baseline_path(&config));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written,
+            super::super::starter_config().unwrap(),
+            "the baseline is the whole template"
+        );
+        // The atomic write is `0600`: this file is machine-written and nobody else's business.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "the baseline keeps the atomic writer's own mode, not the umask's: {mode:o}"
+            );
+        }
+        // And nothing half-written is left beside it: the scratch file is renamed, not copied.
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a scratch file beside the baseline is a half-written one: {leftovers:?}"
+        );
     }
 
     /// `#1932`: a file written by a *newer* build carries a version this one must not stamp away.

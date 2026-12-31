@@ -3576,16 +3576,26 @@ impl Shell {
                         out = format!("{out}\n[{reason}]");
                     }
                     crate::question::SecretAnswer::Answered(secret) => {
-                        if let Some(key) = cache_key {
-                            if let Ok(mut map) = self.secrets.lock() {
-                                map.insert(key.to_string(), secret.clone());
-                            }
-                        }
-                        let retry = rewrite_sudo(command);
+                        // `#3125`: the password used to be cached *before* the retry was even built,
+                        // and `build_command` refuses the rewritten `sudo` line when
+                        // `shell_allowlist` is set (the rewrite emits `-p ''`, and a quote is shell
+                        // syntax the allow-list will not take) — so the person was asked, typed a
+                        // password, the call failed on a syntax error, and the unverified password
+                        // sat in `secrets` for the rest of the session.
+                        //
+                        // With an allow-list there is no shell to hand a secret to in the first
+                        // place: the command is run as argv, `sudo` prompts on its own stdin, and a
+                        // rewrite would only be syntax the allow-list refuses. So the retry is the
+                        // command as written.
+                        let retry = if self.allowlist.is_empty() {
+                            rewrite_sudo(command)
+                        } else {
+                            command.to_string()
+                        };
                         let mut c = self.build_command(&retry, &dir)?;
                         c.current_dir(&dir);
                         let (again, _) = self
-                            .exec_foreground(c, timeout, steer, Some(secret))
+                            .exec_foreground(c, timeout, steer, Some(secret.clone()))
                             .await?;
                         // A wrong cached password must not be replayed for the rest of the
                         // session: forget it so the next call asks again.
@@ -3594,6 +3604,10 @@ impl Shell {
                                 if let Ok(mut map) = self.secrets.lock() {
                                     map.remove(key);
                                 }
+                            }
+                        } else if let Some(key) = cache_key {
+                            if let Ok(mut map) = self.secrets.lock() {
+                                map.insert(key.to_string(), secret);
                             }
                         }
                         out = again;
@@ -3719,22 +3733,55 @@ fn command_uses_sudo(command: &str) -> bool {
 /// the password unread for `cat`, and a `sudo` that exits without reading (a version query, a
 /// parse error) hands the rest of the line an open stdin. Quoted text is content, not syntax, and
 /// is skipped here exactly as it is in [`rewrite_sudo`].
+///
+/// `#3113`: "quoted text is content" holds only for **single** quotes. Inside a double-quoted run
+/// the shell still expands `$(…)` and `` `…` `` — `sudo id "$(cat >&2)"` runs the substitution
+/// before `sudo`, exactly as the unquoted form the doc above rejects does, and the plaintext
+/// password landed in the tool output and the transcript. So a double-quoted run is walked, not
+/// skipped: an expansion inside it is a refusal, and a backslash escapes the byte after it the way
+/// the shell reads one.
 fn sudo_can_take_stdin_alone(command: &str) -> bool {
-    let mut quote: Option<char> = None;
-    for c in command.chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+    let mut chars = command.chars();
+    // Single quotes are the only inert run: nothing inside one is syntax.
+    let mut squote = false;
+    // Double quotes are walked for what still expands inside them.
+    let mut dquote = false;
+    while let Some(c) = chars.next() {
+        if squote {
+            if c == '\'' {
+                squote = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            // One escaped byte is content — and a backslash that escapes a closing quote keeps the
+            // run open, which is why the escape is read before the quote.
+            if chars.next().is_none() {
+                // A trailing backslash cannot be the rest of a password's stdin.
+                return false;
+            }
+            continue;
+        }
+        if dquote {
+            match c {
+                '"' => dquote = false,
+                // What still expands inside double quotes is what can run before `sudo`.
+                '$' | '`' => return false,
+                _ => {}
             }
             continue;
         }
         match c {
-            '\'' | '"' => quote = Some(c),
+            '\'' => squote = true,
+            '"' => dquote = true,
             ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '<' | '>' => return false,
+            // A control character is not a shell byte this walk can reason about.
+            c if c.is_control() => return false,
             _ => {}
         }
     }
-    true
+    // An unclosed quote is syntax this walk has not finished reading.
+    !squote && !dquote
 }
 
 /// `#2407`: rewrite a `sudo` at a command position to `sudo -S -p ''` so it reads the password
@@ -8625,5 +8672,165 @@ time.sleep(300)
             0,
             "a compound command is never offered the secret flow"
         );
+    }
+
+    /// `#3125`: the password was cached *before* the retry was built, so when `build_command`
+    /// refused the rewritten `sudo` line under `shell_allowlist` the person had already been asked,
+    /// the call failed on a syntax error, and the unverified password sat in `secrets` for the rest
+    /// of the session.
+    ///
+    /// The retry really runs here: a fake `sudo` stands where the real one is looked up, so with
+    /// the fix the command comes back `ok`, and without it the retry is `sudo -S -p '' true` —
+    /// quotes, which `program_argv` refuses under an allow-list — and the call fails instead of
+    /// running at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_password_is_only_cached_once_the_retry_actually_ran() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Puts a process-global variable back when it goes out of scope.
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        fn guard(name: &'static str) -> EnvGuard {
+            EnvGuard(name, std::env::var_os(name))
+        }
+
+        struct Ask(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Approver for Ask {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+            async fn ask_secret(
+                &self,
+                _: &crate::question::SecretAsked,
+            ) -> crate::question::SecretAnswer {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::question::SecretAnswer::Answered("hunter2".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            String,
+        >::new()));
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                // An allow-list is the shape that made the rewrite unbuildable: `sudo -S -p ''`
+                // carries quotes, and a quote is shell syntax the allow-list refuses.
+                allowlist: vec!["sudo".into(), "true".into()],
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
+                description: shell_description(Duration::from_secs(30)),
+                processes: None,
+                secrets: secrets.clone(),
+            }),
+            Policy::Allow,
+        );
+        let approver = Ask(AtomicUsize::new(0));
+        let fake = dir.path().join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        let sudo = fake.join("sudo");
+        // `#!/bin/sh` is an absolute path, so the shebang is resolved without a `PATH` — the one
+        // this test installs is only what the allow-list call looks `sudo` up on.
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\n\
+             if ! read -r pw; then echo 'sudo: a password is required' >&2; exit 1; fi\n\
+             if [ \"$pw\" != hunter2 ]; then echo 'sudo: 1 incorrect password attempt' >&2; exit 1; fi\n\
+             echo ok\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The fake `sudo` has to be the one looked up: an allow-list runs the command as argv, so
+        // there is no `sh -c` to carry a `PATH=` prefix. `$SHELL` is cleared for the length of the
+        // call because `childenv::scrub` merges the *login* `PATH` first, which would put the real
+        // `sudo` ahead of this one.
+        let _shell = guard("SHELL");
+        std::env::remove_var("SHELL");
+        let _path = guard("PATH");
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut parts = vec![fake.clone()];
+        parts.extend(std::env::split_paths(&inherited));
+        std::env::set_var("PATH", std::env::join_paths(parts).unwrap());
+
+        let scope = RunScope::new("s1");
+        let out = r
+            .dispatch_scoped(
+                "shell",
+                &json!({"command": "sudo true"}).to_string(),
+                &approver,
+                None,
+                &scope,
+            )
+            .await;
+        assert_eq!(approver.0.load(Ordering::SeqCst), 1, "one prompt");
+        assert!(!out.is_error, "the retry has to run: {}", out.output);
+        assert!(
+            out.output.contains("ok"),
+            "a sudo the allow-list takes as argv must still run on the retry: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("shell syntax is not allowed"),
+            "the rewrite must not be built at all under an allow-list: {}",
+            out.output
+        );
+        // And the password it cached is the one the retry actually used — which is only known to be
+        // right once `sudo` stopped asking for one. Without the fix the retry never ran, so either
+        // nothing was cached (this assertion) or the call failed outright (the two above).
+        let cached = secrets.lock().unwrap().get("s1").cloned();
+        assert_eq!(
+            cached,
+            Some("hunter2".to_string()),
+            "a password the retry accepted is the one kept"
+        );
+    }
+
+    /// `#3113`: `sudo_can_take_stdin_alone` skipped a double-quoted run as "content" the way it
+    /// skips a single-quoted one — but the shell still expands `$(…)` and `` `…` `` inside double
+    /// quotes, so `sudo id "$(cat >&2)"` ran the substitution before `sudo` and printed the
+    /// plaintext password. Only a single quote is inert; a double quote, a `$`, a backtick and a
+    /// backslash are all syntax.
+    #[test]
+    fn a_double_quoted_substitution_is_not_content_a_sudo_password_may_ride() {
+        for cmd in [
+            // The doc's own rejected shape, in double quotes — the shell expands it all the same.
+            "sudo id \"$(cat >&2)\"",
+            "sudo id \"`cat >&2`\"",
+            "sudo id \"${IFS}cat\"",
+            // A backslash-escaped quote is syntax, not a quote that closes nothing.
+            "sudo id \\\"; cat >&2 # \\\"",
+            // And the shapes the function already refused stay refused.
+            "sudo id $(cat >&2)",
+            "sudo id < /dev/null; cat",
+            // An unclosed single quote is a walk that never finished reading.
+            "sudo id 'unterminated",
+        ] {
+            assert!(
+                !sudo_can_take_stdin_alone(cmd),
+                "nothing but the leading sudo may read the child's stdin: {cmd}"
+            );
+        }
+        // The unchanged control: a single-quoted run really is content, and a plain invocation is
+        // the one case this function exists to allow.
+        assert!(sudo_can_take_stdin_alone("sudo id"));
+        assert!(sudo_can_take_stdin_alone("sudo id 'some literal; text'"));
     }
 }

@@ -135,6 +135,7 @@ impl CgroupRoot {
                 pids_max: pids,
                 procs_file: Some(procs_file),
                 cleaned: false,
+                reaper_spawned: false,
             }),
             Err(err) => {
                 let _ = std::fs::remove_dir(&dir);
@@ -207,6 +208,14 @@ pub struct CallCgroup {
     pids_max: u64,
     procs_file: Option<std::fs::File>,
     cleaned: bool,
+    /// `#3216`: a reaper already owns this leaf's removal.
+    ///
+    /// `wait_empty_and_remove_async` hands a stubborn leaf to [`leave_to_reaper`] after its 2 s
+    /// poll loop, and then the value is dropped: `Drop` saw `cleaned == false` and started a
+    /// *second* `cgroup-reap` thread for the same directory, after spending another 25 ms of
+    /// blocking sleep on the caller's thread. `cleaned` stays false — nothing was removed — so the
+    /// hand-off is what `Drop` has to check.
+    reaper_spawned: bool,
 }
 
 impl CallCgroup {
@@ -308,10 +317,18 @@ impl CallCgroup {
         }
         // `#769`: only a removal that happened makes the cgroup cleaned. Claiming it after a failed
         // `remove_dir` leaked the directory with nothing left to retry.
+        //
+        // `#3216`: and the hand-off is recorded. `Drop` ran after this and started a second reaper
+        // for the same leaf — two threads racing on one directory, after another 25 ms of blocking
+        // sleep on the caller's thread — because nothing but `cleaned` was checked and nothing was
+        // removed.
         match std::fs::remove_dir(&self.dir) {
             Ok(()) => self.cleaned = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.cleaned = true,
-            Err(_) => leave_to_reaper(&self.dir),
+            Err(_) => {
+                leave_to_reaper(&self.dir);
+                self.reaper_spawned = true;
+            }
         }
     }
 }
@@ -392,6 +409,12 @@ fn reap(dir: &Path) {
 impl Drop for CallCgroup {
     fn drop(&mut self) {
         if self.cleaned {
+            return;
+        }
+        // `#3216`: a leaf the async wait already handed to the reaper is the reaper's now. Starting
+        // a second one raced two threads on the same directory, and the 25 ms of blocking sleep
+        // below bought nothing — the caller had already spent the 2 s poll loop.
+        if self.reaper_spawned {
             return;
         }
         self.kill_now();
@@ -609,6 +632,30 @@ fn parse_key_value_u64(text: &str, key: &str) -> u64 {
 mod tests {
     use super::*;
 
+    /// `#3216`: the tests below leave `cgroup-reap` threads running on purpose, and one of them
+    /// counts them, so they take this in turn. A `tokio` mutex because one of them is a `#[tokio::test]`
+    /// and a `std` guard held across an `await` is a lint error (and a real way to stall a runtime).
+    static REAPER_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// How many live `cgroup-reap` threads this process has (`/proc/self/task/*/comm`).
+    ///
+    /// A thread's own name is the only thing the kernel keeps about it that a test can read from
+    /// the outside, and `leave_to_reaper` names its thread for exactly this sort of check.
+    #[cfg(target_os = "linux")]
+    fn reaper_threads() -> usize {
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        tasks
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .map(|comm| comm.trim() == "cgroup-reap")
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
     #[test]
     fn proc_cgroup_parser_finds_the_unified_v2_line_and_strips_leading_slash() {
         let hybrid = "12:memory:/user.slice\n1:name=systemd:/user.slice\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n";
@@ -704,11 +751,79 @@ mod tests {
             "{res:?}"
         );
     }
+    /// `#3216`: a leaf the async wait already handed to the reaper is the reaper's — `drop` used to
+    /// start a second `cgroup-reap` thread for the same directory, after another 25 ms of blocking
+    /// sleep on the caller's thread that the 2 s poll loop had already earned nothing from.
+    ///
+    /// The count is the deterministic invariant: one leaf, one reaper thread.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_leaf_the_async_wait_gave_to_the_reaper_is_not_reaped_a_second_time() {
+        let _serial = REAPER_SERIAL.lock().await;
+        let root =
+            std::env::temp_dir().join(format!("eclipse-cgroup-twice-{}", std::process::id()));
+        let dir = root.join("call-1");
+        std::fs::create_dir_all(dir.join("task")).expect("a leaf that cannot be removed yet");
+        let mut cg = CallCgroup {
+            dir: dir.clone(),
+            memory_max_mb: 1,
+            pids_max: 1,
+            procs_file: None,
+            cleaned: false,
+            reaper_spawned: false,
+        };
+        // The tests above leave reapers running on purpose and their leaves are removed at the end
+        // of each, so those threads exit within a poll of `remove_dir`. Wait for a quiet process
+        // before counting anything: a leftover reaper starting or stopping mid-measurement is a
+        // count that moves for a reason that has nothing to do with this test.
+        for _ in 0..500 {
+            if reaper_threads() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            reaper_threads(),
+            0,
+            "no reaper of an earlier test's is still running: the count below has to mean this leaf"
+        );
+        // `remove_dir` cannot clear a directory holding `task`, so the async wait spends its whole
+        // poll loop and hands the leaf over — the exact shape that used to be reaped twice.
+        cg.wait_empty_and_remove_async().await;
+        assert!(
+            !cg.cleaned,
+            "nothing was removed, so the record says so instead of claiming a cleanup"
+        );
+        // A spawned thread's own name is set by the runtime a moment after `spawn` returns, so the
+        // count is waited for rather than read the instant the hand-off returns.
+        for _ in 0..500 {
+            if reaper_threads() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            reaper_threads(),
+            1,
+            "the hand-off starts exactly one reaper"
+        );
+        drop(cg);
+        // And `drop` must not start a second: give one a moment to appear if it were going to.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            reaper_threads(),
+            1,
+            "`drop` must not start a second reaper for a leaf the async wait already handed over"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `#769`: `drop` ran on a tokio worker and could spend 200 ms of it in forty synchronous
     /// sleeps, then set `cleaned` whether or not the directory was removed. It now gives the kernel
     /// a moment, hands a leftover to the reaper, and claims nothing it did not do.
     #[test]
     fn a_populated_cgroup_is_left_to_the_reaper_instead_of_blocking_drop() {
+        let _serial = REAPER_SERIAL.blocking_lock();
         let root = std::env::temp_dir().join(format!("eclipse-cgroup-{}", std::process::id()));
         let dir = root.join("call-1");
         std::fs::create_dir_all(dir.join("child")).expect("a leftover directory");
@@ -718,6 +833,7 @@ mod tests {
             pids_max: 1,
             procs_file: None,
             cleaned: false,
+            reaper_spawned: false,
         };
         let started = std::time::Instant::now();
         drop(cg);
@@ -737,6 +853,7 @@ mod tests {
     /// not succeed and a process tree that outlived the cancelled call, with no word about it.
     #[test]
     fn the_reaper_re_issues_the_kill_it_needs_to_clear_a_populated_cgroup() {
+        let _serial = REAPER_SERIAL.blocking_lock();
         let root = std::env::temp_dir().join(format!("eclipse-cgroup-reap-{}", std::process::id()));
         let dir = root.join("call-1");
         std::fs::create_dir_all(dir.join("task")).expect("a leaf that cannot be removed yet");
@@ -770,6 +887,7 @@ mod tests {
     /// `let _ =`, so nothing retried at all) has to be a bounded, non-panicking retry.
     #[test]
     fn a_reaper_with_no_kill_file_and_no_way_to_remove_the_leaf_gives_up_quietly() {
+        let _serial = REAPER_SERIAL.blocking_lock();
         let root = std::env::temp_dir().join(format!("eclipse-cgroup-keep-{}", std::process::id()));
         let dir = root.join("call-2");
         std::fs::create_dir_all(dir.join("task")).unwrap();
