@@ -3451,17 +3451,57 @@
   // this same glyph, and its words live in `aria-label` and `title`, where a screen reader and a
   // hover both find them. `copy` as a button label was a word nobody read twice, and on a tool card
   // it sat where the state light belongs.
-  const COPY_GLYPH = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"'
-    + ' stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
-    + '<rect x="5.6" y="5.6" width="7.9" height="7.9" rx="1.6"/>'
-    + '<path d="M10.4 2.5H3.7a1.2 1.2 0 0 0-1.2 1.2v6.7"/></svg>';
-  const COPIED_GLYPH = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"'
-    + ' stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
-    + '<path d="M3.4 8.5 6.5 11.6 12.6 5"/></svg>';
+  // The copy mark, drawn from DOM nodes rather than a markup string: this page never assigns
+  // `innerHTML` (the model paints text, never HTML), and a glyph is no exception. The path data is
+  // ours, not a reply, so it is safe to build once and clone on every use.
+  const copyMark = (() => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.4');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    rect.setAttribute('x', '5.6');
+    rect.setAttribute('y', '5.6');
+    rect.setAttribute('width', '7.9');
+    rect.setAttribute('height', '7.9');
+    rect.setAttribute('rx', '1.6');
+    const back = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    back.setAttribute('d', 'M10.4 2.5H3.7a1.2 1.2 0 0 0-1.2 1.2v6.7');
+    svg.append(rect, back);
+    return svg;
+  })();
+  const copiedMark = (() => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.7');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    const check = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    check.setAttribute('d', 'M3.4 8.5 6.5 11.6 12.6 5');
+    svg.append(check);
+    return svg;
+  })();
+  /// Draw `mark` into `node`, replacing whatever it held — the way `textContent` replaces text.
+  function paintMark(node, mark) {
+    node.textContent = '';
+    node.append(mark.cloneNode(true));
+  }
   // Published for the workspace pane's script block, which draws its own copy verb in the
   // preview header and cannot see this closure.
-  window.eclipseCopyGlyph = COPY_GLYPH;
-  window.eclipseCopiedGlyph = COPIED_GLYPH;
+  window.eclipseCopyMark = copyMark;
+  window.eclipseCopiedMark = copiedMark;
+  window.eclipsePaintMark = paintMark;
 
   /// One button whose whole job is one text: the glyph above, its words in `aria-label`/`title`,
   /// the same check for 1.2 s once the write landed, and the words `no clipboard` when neither
@@ -3470,13 +3510,13 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = cls || 'copy';
-    btn.innerHTML = COPY_GLYPH;
+    paintMark(btn, copyMark);
     btn.title = label;
     btn.setAttribute('aria-label', label);
     btn.addEventListener('click', async () => {
       const ok = await copyText(typeof payload === 'function' ? await payload() : payload);
       if (ok) {
-        btn.innerHTML = COPIED_GLYPH;
+        paintMark(btn, copiedMark);
         btn.classList.add('copied');
         btn.title = 'copied';
         btn.setAttribute('aria-label', 'copied');
@@ -3485,7 +3525,7 @@
         btn.title = 'no clipboard';
       }
       setTimeout(() => {
-        btn.innerHTML = COPY_GLYPH;
+        paintMark(btn, copyMark);
         btn.classList.remove('copied');
         btn.title = label;
         btn.setAttribute('aria-label', label);
@@ -3499,7 +3539,7 @@
     const span = document.createElement('span');
     span.className = 'ic';
     span.setAttribute('aria-hidden', 'true');
-    span.innerHTML = COPY_GLYPH;
+    paintMark(span, copyMark);
     return span;
   }
 
@@ -3608,7 +3648,7 @@
     const copyVerb = document.createElement('button');
     copyVerb.type = 'button';
     copyVerb.className = 'verb';
-    copyVerb.innerHTML = COPY_GLYPH;
+    paintMark(copyVerb, copyMark);
     copyVerb.title = 'copy ' + file;
     copyVerb.setAttribute('aria-label', 'copy ' + file);
     copyVerb.addEventListener('click', async () => {
@@ -3624,14 +3664,14 @@
         said = 'the dashboard did not answer';
       }
       if (ok) {
-        copyVerb.innerHTML = COPIED_GLYPH;
+        paintMark(copyVerb, copiedMark);
         copyVerb.classList.add('copied');
         copyVerb.title = 'copied';
       } else {
         copyVerb.textContent = said || 'no clipboard';
       }
       setTimeout(() => {
-        copyVerb.innerHTML = COPY_GLYPH;
+        paintMark(copyVerb, copyMark);
         copyVerb.classList.remove('copied');
         copyVerb.title = 'copy ' + file;
       }, ok ? 1200 : 2600);
@@ -12795,8 +12835,9 @@
   // `eclipseMediaKind`: through the one published name.
   const copyText = window.eclipseCopyText;
   const copyButton = window.eclipseCopyButton;
-  const copyGlyph = window.eclipseCopyGlyph;
-  const copiedGlyph = window.eclipseCopiedGlyph;
+  const copyMark = window.eclipseCopyMark;
+  const copiedMark = window.eclipseCopiedMark;
+  const paintMark = window.eclipsePaintMark;
 
   function copyPath(dir, name) {
     const path = join(dir, name);
@@ -12820,7 +12861,7 @@
     // the file it copied.
     if (paneCopy) {
       paneCopy.hidden = true;
-      paneCopy.innerHTML = copyGlyph;
+      paintMark(paneCopy, copyMark);
       paneCopy.title = 'copy';
       paneCopy.setAttribute('aria-label', 'copy');
       paneCopy.classList.remove('copied');
@@ -12878,13 +12919,13 @@
       paneCopy.onclick = async () => {
         const ok = await copyText(said.text);
         if (ok) {
-          paneCopy.innerHTML = copiedGlyph;
+          paintMark(paneCopy, copiedMark);
           paneCopy.classList.add('copied');
         } else {
           paneCopy.textContent = 'no clipboard';
         }
         setTimeout(() => {
-          paneCopy.innerHTML = copyGlyph;
+          paintMark(paneCopy, copyMark);
           paneCopy.classList.remove('copied');
         }, 1200);
       };

@@ -15377,7 +15377,8 @@ mod tests {
         );
         // The three call sites that used to do their own thing go through it.
         assert!(
-            page.contains("const ok = await copyText(text);"),
+            page.contains("const copy = copyButton((lang.textContent || 'code') + ' block: copy',")
+                && page.contains("() => pre.textContent.replace(/\\n$/, '')"),
             "the fence"
         );
         assert!(
@@ -15402,8 +15403,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("the card does not carry `{needle}`"))
         };
         assert!(
-            at("view.textContent = 'preview'") < at("copyVerb.innerHTML = COPY_GLYPH")
-                && at("copyVerb.innerHTML = COPY_GLYPH") < at("get.textContent = 'download'"),
+            at("view.textContent = 'preview'") < at("paintMark(copyVerb, copyMark);")
+                && at("paintMark(copyVerb, copyMark);") < at("get.textContent = 'download'"),
             "preview, copy, download — in that order"
         );
         assert!(
@@ -15428,13 +15429,13 @@ mod tests {
         // `#2678`: the copy control is a mark, not the word `copy`, on every surface that copies.
         // One glyph table, one button helper, and the words only in `title`/`aria-label`.
         assert!(
-            page.contains("const COPY_GLYPH = '<svg viewBox=\"0 0 16 16\"")
-                && page.contains("const COPIED_GLYPH = '<svg viewBox=\"0 0 16 16\""),
+            page.contains("const copyMark = (() => {")
+                && page.contains("const copiedMark = (() => {"),
             "the page draws one copy glyph and one check for a landed write"
         );
         assert!(
-            page.contains("btn.innerHTML = COPY_GLYPH;")
-                && page.contains("btn.innerHTML = COPIED_GLYPH;"),
+            page.contains("paintMark(btn, copyMark);")
+                && page.contains("paintMark(btn, copiedMark);"),
             "the helper paints the glyph, not a label"
         );
         for gone in [
@@ -16426,8 +16427,9 @@ mod tests {
             "an origin without navigator.clipboard still copies, via the fallback"
         );
         assert!(
-            INDEX_HTML.contains("ok ? 'copied' : 'no clipboard'"),
-            "the label tells the truth about whether the write landed"
+            INDEX_HTML.contains("paintMark(btn, copiedMark);")
+                && INDEX_HTML.contains("btn.textContent = 'no clipboard';"),
+            "the check is painted only once the write landed"
         );
     }
 
