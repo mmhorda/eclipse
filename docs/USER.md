@@ -5509,7 +5509,7 @@ runs strictly behind git worktree isolation:
 count = 3              # default for `flares run -n` (the CLI, next slice)
 max_concurrent = 4     # global ceiling for one run
 max_iterations = 6     # per flare, when the job does not say
-total_iterations = 24  # the run's own budget, and not count x max_iterations
+total_iterations = 96  # the run's own budget, and not count x max_iterations
 # total_tokens = 400000
 # routes = ["local"]   # the lanes a fan-out may use, in order; unset = every declared route
 
@@ -5559,6 +5559,12 @@ cloud thinker run in two slots, not four.
 `total_iterations` is the run's own budget. It is not derived from the other two, and it is what
 stops one wandering flare before it eats the budget of the three beside it. A job that never starts
 because the budget or the token cap ran out is recorded as **dropped**, with the reason.
+
+A job's whole reservation is taken from the budget before it starts and only the part it did not
+use goes back (`#755`), so the ceiling has to hold the largest job list you mean to run:
+`jobs x max_iterations`. The shipped default is `16 x 6` — every job the tool accepts at the
+per-flare default — and a config that sets a smaller `total_iterations` is saying how long one
+run may be, not how many jobs it may have.
 
 ### Storage
 
