@@ -19926,6 +19926,42 @@ mod tests {
         );
     }
 
+    /// `#3071`: a press the server refuses is announced in the transcript, not only in `#status`.
+    ///
+    /// `#status` is an 11px ellipsised line at the far end of the composer row, so the 409 that
+    /// `resume_session` answers with while a run is in flight read as a press that did nothing —
+    /// which is what someone pressing `1 waiting` reported. The pill is deliberately *not* painted
+    /// to zero on a refusal either: the calls are still recorded as waiting, and a count that
+    /// clears itself would be the second lie.
+    #[test]
+    fn a_refused_resume_says_so_where_the_reader_is_looking() {
+        for needle in [
+            // The refusal lands in the transcript, in the error row the page already draws.
+            "add('error', 'could not carry the turn on — ' + String(e.message || e));",
+            // And the sentence is still held on the status line it was always held on.
+            "holdStatus(String(e.message || e));",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        // The success path is the one that clears the pill, and it is a different branch: a
+        // refusal must not reach it. Asserted on the source, because there is no DOM here.
+        let body = INDEX_HTML
+            .split("waitingBtn.addEventListener('click'")
+            .nth(1)
+            .expect("the press is wired");
+        let body = body.split("const status =").next().unwrap();
+        let on_ok = body
+            .find("paintWaiting(0);")
+            .expect("a successful resume clears the count");
+        let on_err = body
+            .find("add('error', 'could not carry the turn on")
+            .expect("a refused resume is announced");
+        assert!(
+            on_ok < on_err,
+            "the count is cleared on success and left alone on a refusal: {body}"
+        );
+    }
+
     /// `#2995`: the dashboard's own Continue control — drawn from the verdict the server recorded,
     /// sending the same prompt Telegram's card and the TUI's `c` send, and drawing nothing for a
     /// turn that ended any other way. `#3015`: the control is offered for either wall that stops

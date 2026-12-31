@@ -5100,7 +5100,16 @@ impl Agent {
             }
             match &row.decision {
                 Some(_) => decided.push((call, row.call.clone())),
-                None => waiting += 1,
+                None => {
+                    // `#3071`: this row is why the run is here. If it is still an *intent* — the
+                    // record `#2993` wrote before dispatching this call, with no outcome row to say
+                    // it returned — the run died holding it and somebody is now owed an answer.
+                    // The row becomes the question it is, so the count and the dashboard's pill
+                    // see it; left as an intent it would be a turn stopped on a call no surface
+                    // offered to answer.
+                    crate::approvals::defer_at(&self.store, id, row.seq, row.ord)?;
+                    waiting += 1;
+                }
             }
         }
         if waiting > 0 {
@@ -8566,7 +8575,7 @@ impl Agent {
                         .summary_of(&call.function.name, &call.function.arguments, scope),
                     call.function.arguments.clone(),
                 );
-                crate::approvals::record_at(
+                crate::approvals::record_intent_at(
                     &self.store,
                     session_id,
                     reply_seq,
@@ -8689,6 +8698,12 @@ impl Agent {
                         self.tools.summary_of(name, &call.function.arguments, scope),
                         call.function.arguments.clone(),
                     );
+                    // `#3071`: the row for this call is already there — it was written as an
+                    // *intent to run* before the batch was dispatched, and nobody was owed an
+                    // answer for it then. The gate has now deferred it, so it becomes the question
+                    // it always turns out to be; `record_at` alone would be a no-op against the
+                    // existing row (`ON CONFLICT DO NOTHING`) and the call would stay invisible to
+                    // every count and to `eclipse approve --list`.
                     crate::approvals::record_at(
                         &self.store,
                         session_id,
@@ -8696,6 +8711,7 @@ impl Agent {
                         ord,
                         std::slice::from_ref(&pending),
                     )?;
+                    crate::approvals::defer_at(&self.store, session_id, reply_seq, ord)?;
                     deferred.push(pending);
                     verdicts.push(None);
                     continue;
@@ -17655,14 +17671,26 @@ mod tests {
             assert!(out.is_err(), "the run was cancelled: {out:?}");
         }
 
-        // The row is there, and it names the call.
+        // The row is there, and it names the call. `#3071`: and it is an **intent**, not a
+        // question — the run was killed the instant the batch's rows were written, before the call
+        // could be dispatched, so nobody is owed an answer for it *yet*. `is_waiting` is false on
+        // purpose: a call in flight is not a session waiting for a person. What the row is for is
+        // the next step below, and that is what the resume has to make of it.
         let store = SessionStore::new(dir.path().join("sessions"));
         let rows = store.pending_calls("s1").unwrap();
         let row = rows
             .iter()
             .find(|r| r.call.call_id == "c1")
             .unwrap_or_else(|| panic!("the killed call is on record: {rows:?}"));
-        assert!(row.is_waiting(), "and it is waiting for an answer: {row:?}");
+        assert_eq!(
+            row.kind,
+            crate::approvals::RowKind::Intent,
+            "the killed call's row is the intent to run it: {row:?}"
+        );
+        assert!(
+            !row.is_waiting(),
+            "nobody is owed an answer for a row that is only an intent: {row:?}"
+        );
         assert_eq!(row.call.tool, "shell");
 
         // Second process: the next run of that session must stop for the answer rather than
@@ -17685,6 +17713,19 @@ mod tests {
         assert!(
             matches!(err, Error::AwaitingApproval(_)),
             "it asks instead of inventing: {err:?}"
+        );
+        // `#3071`: and the row it stopped on is a question now — the resume is what turned it from
+        // an intent into the answer somebody owes, so the count a surface reads sees it.
+        let row = a
+            .store()
+            .pending_calls("s1")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.call.call_id == "c1")
+            .expect("the call is still on record");
+        assert!(
+            row.is_waiting(),
+            "the resume made the row the question it is: {row:?}"
         );
         let history = a.store().load("s1").unwrap();
         assert!(

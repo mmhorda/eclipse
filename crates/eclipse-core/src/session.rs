@@ -1746,14 +1746,43 @@ impl SessionStore {
         ord: usize,
         calls: &[crate::approvals::Pending],
     ) -> Result<()> {
+        self.record_at_kind(id, seq, ord, calls, crate::approvals::RowKind::Question)
+    }
+
+    /// `#3071`: the intent record `#2993` writes for every call of a batch before any is
+    /// dispatched, so a death mid-flight leaves something the next run can ask about.
+    ///
+    /// It is a row of the same shape as a question and it is explicitly **not** one: nobody is
+    /// owed an answer for a call that is running, and the runtime deletes the row the moment the
+    /// call's result is stored. [`crate::approvals::waiting`] and [`waiting_counts`](Self::waiting_counts)
+    /// therefore skip it, and [`defer_pending_at`](Self::defer_pending_at) turns it into the
+    /// question it becomes if the gate really does defer the call.
+    pub fn record_intent_at(
+        &self,
+        id: &str,
+        seq: i64,
+        ord: usize,
+        calls: &[crate::approvals::Pending],
+    ) -> Result<()> {
+        self.record_at_kind(id, seq, ord, calls, crate::approvals::RowKind::Intent)
+    }
+
+    fn record_at_kind(
+        &self,
+        id: &str,
+        seq: i64,
+        ord: usize,
+        calls: &[crate::approvals::Pending],
+        kind: crate::approvals::RowKind,
+    ) -> Result<()> {
         validate_id(id)?;
         self.with_db(|db| {
             let tx = db.conn.transaction()?;
             for (offset, call) in calls.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO approvals
-                         (session_id, seq, ord, call_id, tool, summary, args, decision, decided_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)
+                         (session_id, seq, ord, call_id, tool, summary, args, decision, decided_ms, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8)
                      ON CONFLICT(session_id, seq, ord) DO NOTHING",
                     params![
                         id,
@@ -1762,11 +1791,32 @@ impl SessionStore {
                         call.call_id,
                         call.tool,
                         call.summary,
-                        call.args
+                        call.args,
+                        kind.as_str()
                     ],
                 )?;
             }
             tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// `#3071`: this call was written down as an intent to run and the gate deferred it, so the
+    /// row is now a question somebody has to answer.
+    ///
+    /// The intent row is written first (`#2993`) and its `ON CONFLICT DO NOTHING` leaves an
+    /// existing row alone — which is right for a second recording of the same question and wrong
+    /// for this promotion, because it would leave a deferred call invisible to every count and to
+    /// `eclipse approve --list`. Only the kind moves: a decision that arrived while the run was
+    /// stopping is left where it is.
+    pub fn defer_pending_at(&self, id: &str, seq: i64, ord: usize) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE approvals SET kind = 'question'
+                  WHERE session_id = ?1 AND seq = ?2 AND ord = ?3 AND kind = 'intent'",
+                params![id, seq, ord as i64],
+            )?;
             Ok(())
         })
     }
@@ -1777,7 +1827,7 @@ impl SessionStore {
         validate_id(id)?;
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms, by
+                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms, by, kind
                    FROM approvals WHERE session_id = ?1 ORDER BY seq, ord",
             )?;
             let rows = stmt
@@ -1795,6 +1845,9 @@ impl SessionStore {
                         decision: stored.as_deref().map(crate::approvals::Decision::parse),
                         decided_ms: r.get(7)?,
                         by: r.get(8)?,
+                        kind: crate::approvals::RowKind::parse(
+                            &r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        ),
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3835,13 +3888,18 @@ impl SessionStore {
     /// which is the same question [`pending_calls`](Self::pending_calls) answers per session and
     /// [`crate::approvals::waiting`] answers with the rows themselves.
     ///
+    /// `#3071`: and only a *question*. `#2993` writes a row for every call before it is dispatched
+    /// and deletes it when the call returns, so an undecided row is the ordinary state of a call
+    /// that is running right now — the `kind` column is what tells the two apart, and counting the
+    /// intent rows made the dashboard offer to "approve" the call in flight.
+    ///
     /// A session with nothing waiting is **absent** from the map rather than present with `0`: the
     /// rail draws nothing for it, and an entry reading zero would make every row say something.
     pub fn waiting_counts(&self) -> Result<std::collections::BTreeMap<String, usize>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT session_id, count(*) FROM approvals WHERE decision IS NULL \
-                 GROUP BY session_id",
+                 AND kind = 'question' GROUP BY session_id",
             )?;
             let rows = stmt
                 .query_map([], |r| {
@@ -5076,6 +5134,15 @@ impl Db {
                 tx.execute_batch("ALTER TABLE approvals ADD COLUMN by TEXT")
                     .map_err(db_err(&path))?;
             }
+            // `#3071`: which kind of row this is. Every row already in the table was a call asking
+            // for an answer — the intent record is what `#2993` writes and it is deleted the moment
+            // the call returns — so the default is the honest reading of what is there.
+            if !has_column(&tx, "approvals", "kind").map_err(db_err(&path))? {
+                tx.execute_batch(
+                    "ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'question'",
+                )
+                .map_err(db_err(&path))?;
+            }
             if !has_column(&tx, "sessions", "last_cost").map_err(db_err(&path))? {
                 tx.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
                     .map_err(db_err(&path))?;
@@ -5327,6 +5394,12 @@ CREATE TABLE IF NOT EXISTS approvals (
   args       TEXT NOT NULL,
   decision   TEXT,
   decided_ms INTEGER,
+  -- `#3071`: what kind of row this is. `question` (the default, and every row written before the
+  -- column existed) is a call asking for an answer; `intent` is the record `#2993` writes for a
+  -- call *before* it is dispatched, which is not asking anybody anything. Both have a NULL
+  -- decision while undecided, so this is the only column that tells the two apart, and that
+  -- difference is the whole of whether a session is waiting for a person.
+  kind       TEXT NOT NULL DEFAULT 'question',
   PRIMARY KEY (session_id, seq, ord)
 );
 CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);

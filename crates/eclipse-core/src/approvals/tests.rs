@@ -371,3 +371,109 @@ async fn a_deferred_gate_runs_nothing_and_reports_that_nothing_was_answered() {
     assert!(outcome.is_error, "not running is not success");
     assert!(!outcome.malformed, "a deferral is not a malformed call");
 }
+
+/// `#3071`: a call in flight is not a session waiting for a person.
+///
+/// `#2993` records a row for every call of a batch before any of them is dispatched, so an
+/// undecided row is the ordinary state of a call that is *running*. Counting those as waiting is
+/// how the dashboard came to offer `1 waiting — press to approve it and carry the turn on` about
+/// the call it was in the middle of running, and how pressing it reached `resume_session`'s
+/// one-run-per-session guard instead of doing anything.
+///
+/// Both sides are asserted: the intent row is not counted, and the deferred row is.
+#[test]
+fn a_call_in_flight_is_not_waiting_for_an_answer() {
+    let (store, _dir) = store();
+    store.append("s1", &Message::user("do two things")).unwrap();
+    let seq = store
+        .append_seq(
+            "s1",
+            &Message::assistant_tool_calls(
+                None,
+                vec![tool_call("c1", "write_file"), tool_call("c2", "shell")],
+            ),
+        )
+        .unwrap();
+
+    // Both calls are recorded as intents before either is dispatched — what the runtime does for
+    // every batch. Neither is a question anybody has been asked.
+    store
+        .record_intent_at("s1", seq, 0, &[call("c1", "write_file")])
+        .unwrap();
+    store
+        .record_intent_at("s1", seq, 1, &[call("c2", "shell")])
+        .unwrap();
+    assert!(
+        waiting(&store, "s1").unwrap().is_empty(),
+        "a call in flight has nobody waiting on it"
+    );
+    assert_eq!(
+        store
+            .waiting_counts()
+            .unwrap()
+            .get("s1")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "and the sidebar counts nothing for it"
+    );
+
+    // The gate defers `c2`: that one really is a question now, and exactly one of them is.
+    store
+        .record_pending_at("s1", seq, 1, &[call("c2", "shell")])
+        .unwrap();
+    defer_at(&store, "s1", seq, 1).unwrap();
+    let still = waiting(&store, "s1").unwrap();
+    assert_eq!(still.len(), 1, "one deferred call is one waiting call");
+    assert_eq!(still[0].call.call_id, "c2");
+    assert_eq!(
+        store
+            .waiting_counts()
+            .unwrap()
+            .get("s1")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "and the count agrees with the rows"
+    );
+    // `c1`'s row is untouched by the deferral of its sibling: it is still an intent.
+    let rows = store.pending_calls("s1").unwrap();
+    let inflight = rows
+        .iter()
+        .find(|r| r.call.call_id == "c1")
+        .expect("the in-flight call is still on record");
+    assert_eq!(inflight.kind, RowKind::Intent);
+    assert!(!inflight.is_waiting());
+}
+
+/// `#3071`: a question's answer is not the same thing as its row going away, and promoting an
+/// intent must not undo a decision that arrived while the run was stopping.
+#[test]
+fn promoting_an_intent_leaves_an_answer_that_already_arrived_alone() {
+    let (store, _dir) = store();
+    store.append("s1", &Message::user("one thing")).unwrap();
+    let seq = store
+        .append_seq(
+            "s1",
+            &Message::assistant_tool_calls(None, vec![tool_call("c1", "write_file")]),
+        )
+        .unwrap();
+    store
+        .record_intent_at("s1", seq, 0, &[call("c1", "write_file")])
+        .unwrap();
+    answer(&store, "s1", 1, &Decision::Allow).expect_err("nothing is waiting to answer yet");
+    store
+        .decide_pending("s1", seq, 0, &Decision::Allow, "user")
+        .unwrap();
+    defer_at(&store, "s1", seq, 0).unwrap();
+    let row = &store.pending_calls("s1").unwrap()[0];
+    assert_eq!(
+        row.decision,
+        Some(Decision::Allow),
+        "the decision that arrived first is not rewritten: {row:?}"
+    );
+    assert!(
+        !row.is_waiting(),
+        "an answered row is not waiting whatever kind it is: {row:?}"
+    );
+}
