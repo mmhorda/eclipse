@@ -49,6 +49,10 @@ pub struct PruneConfig {
     pub enabled: bool,
     /// Turns at the end of the history that are never touched, at any setting.
     pub protect_last_n: usize,
+    /// Token ceiling for the protected tail (`#3254`): `0` = bound by `protect_last_n` alone
+    /// (preserving legacy behavior); `> 0` caps protection at `protect_last_tokens` while always
+    /// keeping the newest step (last assistant message + its tool results, or newest user turn).
+    pub protect_last_tokens: usize,
     /// A tool result past this many estimated tokens is stubbed by pass 3 (`0` = no ceiling).
     pub tool_result_floor_tokens: usize,
     /// A `tool_calls[].function.arguments` past this many characters is cut by pass 2
@@ -67,6 +71,7 @@ impl Default for PruneConfig {
         Self {
             enabled: true,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            protect_last_tokens: 0,
             tool_result_floor_tokens: 400,
             arguments_ceiling_chars: 2_000,
             pictures_floor: crate::context::PICTURE_FLOOR,
@@ -141,7 +146,7 @@ pub fn prune_with_digests(
     if !cfg.enabled || out.is_empty() {
         return (out, Pruned::default());
     }
-    let protected = protected_from(&out, cfg.protect_last_n);
+    let protected = protected_from_with_budget(&out, cfg.protect_last_n, cfg.protect_last_tokens);
     let before = total_tokens(&out);
 
     // Pass 1 — lossless, so no floor and no spill: two byte-identical tool results are one answer
@@ -207,7 +212,42 @@ pub fn prune_with_digests(
 ///   at, so the protection is the newest **step** — the last assistant message and the tool results
 ///   that answer it. The turn in progress is the live state, and stubbing the result the model has
 ///   just been handed is the one thing a prune must never do.
+#[cfg(test)]
 fn protected_from(history: &[Message], protect_last_n: usize) -> usize {
+    protected_from_with_budget(history, protect_last_n, 0)
+}
+
+/// The newest step in progress: the last assistant message (and every tool result answering it),
+/// or the newest user message if no assistant reply follows it. Never pruned (`#2847`, `#3254`).
+fn newest_step_start(history: &[Message]) -> usize {
+    let last_asst = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == Role::Assistant)
+        .map(|(i, _)| i);
+    let last_user = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == Role::User)
+        .map(|(i, _)| i);
+    match (last_asst, last_user) {
+        (Some(a), Some(u)) => a.max(u),
+        (Some(a), None) => a,
+        (None, Some(u)) => u,
+        (None, None) => history.len(),
+    }
+}
+
+/// Like [`protected_from`], additionally capping the protected tail at `protect_last_tokens`
+/// (`#3254`) so sessions with `<= protect_last_n` turns or a marathon turn inside the tail still
+/// prune older tool steps while always keeping the live step in progress verbatim.
+fn protected_from_with_budget(
+    history: &[Message],
+    protect_last_n: usize,
+    protect_last_tokens: usize,
+) -> usize {
     let mut starts: Vec<usize> = history
         .iter()
         .enumerate()
@@ -217,29 +257,58 @@ fn protected_from(history: &[Message], protect_last_n: usize) -> usize {
     if starts.first() != Some(&0) {
         starts.insert(0, 0);
     }
-    if starts.len() >= 2 {
+    let turn_bound = if starts.len() >= 2 {
         let keep = protect_last_n.max(1);
-        return starts
+        starts
             .len()
             .checked_sub(keep)
             .and_then(|at| starts.get(at).copied())
             // `#2847`: fewer turns than `protect_last_n` protects **all** of them, so the index is
             // 0. Answering `history.len()` here said "the protected slice is empty" and left the
             // live turn in progress prunable — the one thing the doc above forbids.
-            .unwrap_or(0);
+            .unwrap_or(0)
+    } else {
+        // One turn: protect the newest step. Walk back from the end to the last assistant message —
+        // that message and every tool result answering it are the step in progress.
+        let newest_step = history
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::Assistant)
+            .map(|(i, _)| i)
+            .next_back()
+            .unwrap_or(history.len());
+        // A history with no assistant message at all has nothing to protect but the ask: everything
+        // after it is already the marathon, and there is no "newest step" to keep.
+        newest_step.max(starts.len())
+    };
+    if protect_last_tokens == 0 {
+        return turn_bound;
     }
-    // One turn: protect the newest step. Walk back from the end to the last assistant message —
-    // that message and every tool result answering it are the step in progress.
-    let newest_step = history
+    let floor = newest_step_start(history).max(turn_bound);
+    let mut protected = floor;
+    let mut spend: usize = history[floor..].iter().map(estimate_message_tokens).sum();
+    // Walk backwards over step boundaries (`User` or `Assistant`) down to `turn_bound`, never
+    // splitting an assistant tool-call message from its tool results.
+    let step_starts: Vec<usize> = history
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.role == Role::Assistant)
+        .filter(|(i, m)| {
+            *i >= turn_bound && *i < floor && matches!(m.role, Role::User | Role::Assistant)
+        })
         .map(|(i, _)| i)
-        .next_back()
-        .unwrap_or(history.len());
-    // A history with no assistant message at all has nothing to protect but the ask: everything
-    // after it is already the marathon, and there is no "newest step" to keep.
-    newest_step.max(starts.len())
+        .collect();
+    for &idx in step_starts.iter().rev() {
+        let step_cost: usize = history[idx..protected]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum();
+        if spend + step_cost > protect_last_tokens {
+            break;
+        }
+        spend += step_cost;
+        protected = idx;
+    }
+    protected
 }
 
 /// Run one pass against a trial copy and commit it only when it reclaims at least `floor_tokens`.
@@ -419,7 +488,10 @@ fn stub_results(
         let Some(text) = out[i].content.clone() else {
             continue;
         };
-        if estimate_message_tokens(&out[i]) <= floor_tokens {
+        // `#3204`: gate Pass 3 on text tokens alone, not `estimate_message_tokens`, so a tool
+        // result carrying an image and short text (e.g. `"ok"`) is left for Pass 4 (`retire_pictures`)
+        // instead of replacing `"ok"` with a longer text stub.
+        if estimate_text_tokens(&text) <= floor_tokens {
             continue;
         }
         let Some(path) = spill(&text, out[i].seq) else {
@@ -1018,5 +1090,85 @@ mod tests {
                 .is_some_and(|t| t.contains("kept the first"))),
             "the head-and-tail stub is still what an undigested result gets"
         );
+    }
+
+    /// `#3254`: with `protect_last_tokens > 0`, a multi-turn session with `<= protect_last_n`
+    /// turns (e.g. 2 turns where turn 2 is a 20-tool-call marathon) prunes older tool steps while
+    /// keeping the newest step verbatim.
+    #[test]
+    fn protect_last_tokens_prunes_older_steps_inside_marathon_multi_turn_sessions() {
+        let big = body();
+        let mut h = vec![
+            Message::user("check status"),
+            call("c0"),
+            tool("c0", &format!("step-0: {big}")),
+            Message::assistant("looks good"),
+            Message::user("go"),
+        ];
+        for i in 1..=20 {
+            h.push(call(&format!("c{i}")));
+            h.push(tool(&format!("c{i}"), &format!("step-{i}: {big}")));
+        }
+        let cfg = PruneConfig {
+            protect_last_n: 6,
+            protect_last_tokens: 2_000,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..PruneConfig::default()
+        };
+        let (pruned, done) = prune(&h, &cfg, &always("/tmp/s.txt"));
+        assert!(
+            done.results_stubbed > 10,
+            "older steps inside the 2-turn marathon should be stubbed: {done:?}"
+        );
+        // The newest step (last assistant + its tool result) stays byte-identical.
+        let n = h.len();
+        assert_eq!(pruned[n - 2], h[n - 2]);
+        assert_eq!(pruned[n - 1], h[n - 1]);
+    }
+
+    /// `#3204`: a prunable tool result with an image and short text (`"ok"`) must NOT be stubbed
+    /// by Pass 3 (which would grow its text into a longer stub) — images belong to Pass 4 alone.
+    #[test]
+    fn stub_results_ignores_image_tokens_and_leaves_short_text_untouched() {
+        let big = body();
+        let mut h = vec![
+            Message::user("turn 0"),
+            call("c0"),
+            Message::tool_result_with(
+                "c0",
+                "ok",
+                vec![crate::message::ImagePart::new(
+                    "shot.png",
+                    "image/png",
+                    "data:image/png;base64,AAAA",
+                )],
+            ),
+            Message::user("turn 1"),
+            call("c1"),
+            tool("c1", &big),
+            Message::user("turn 2"),
+            call("c2"),
+            tool("c2", "recent"),
+        ];
+        let cfg = PruneConfig {
+            protect_last_n: 1,
+            tool_result_floor_tokens: 400,
+            min_reclaim_tokens: 1,
+            pass_floor_tokens: 1,
+            ..PruneConfig::default()
+        };
+        let (pruned, done) = prune(&h, &cfg, &always("/tmp/s.txt"));
+        assert_eq!(
+            done.results_stubbed, 1,
+            "only the large text result (c1) is stubbed, not the short image result (c0): {done:?}"
+        );
+        assert_eq!(
+            pruned[2].content.as_deref(),
+            Some("ok"),
+            "short text on image-bearing tool result stays intact"
+        );
+        // Keep `h` mut-free warning clean if needed.
+        let _ = &mut h;
     }
 }

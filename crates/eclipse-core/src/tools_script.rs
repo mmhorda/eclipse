@@ -228,10 +228,35 @@ pub fn list_scripts(dir: &Path) -> Result<Listing, String> {
 /// directory from turning `list` into a walk of ten thousand files.
 const MAX_LIST_DEPTH: usize = 3;
 
+/// Cache and build directories skipped by [`collect_names`] (`#3252`).
+const SKIP_DIRS: &[&str] = &[
+    "__pycache__",
+    "node_modules",
+    "venv",
+    "target",
+    "dist",
+    "build",
+];
+
+/// Compiled bytecode and editor-backup files skipped by [`collect_names`] (`#3252`).
+fn is_noise_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
+        || lower.ends_with(".so")
+        || lower.ends_with(".o")
+        || lower.ends_with(".a")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".tmp")
+        || lower.ends_with('~')
+}
+
 /// The script names under `dir`, as a caller would type them: `run.sh`, `backup/run.sh`.
 ///
-/// A dot-name is skipped at every level (`.git`, a swap file), and so is anything the walk cannot
-/// read — the listing is a convenience and must not fail because one directory is unreadable.
+/// A dot-name is skipped at every level (`.git`, a swap file), as are build/cache directories
+/// (`__pycache__`, `node_modules`) and bytecode/backup files (`*.pyc`, `*~`) (`#3252`), and so is
+/// anything the walk cannot read — the listing is a convenience and must not fail because one
+/// directory is unreadable.
 fn collect_names(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -244,6 +269,12 @@ fn collect_names(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) 
                 return None;
             }
             let is_dir = e.file_type().ok()?.is_dir();
+            if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+                return None;
+            }
+            if !is_dir && is_noise_file(&name) {
+                return None;
+            }
             Some((name, is_dir))
         })
         .collect();
@@ -635,9 +666,13 @@ name is a bare file name: no path, no `..`.",
     match list_scripts(dir) {
         Ok(listing) if !listing.scripts.is_empty() => {
             let total = listing.scripts.len() + listing.omitted;
+            // `#3252`: prefer executable scripts in the prompt preview (since `script` refuses to
+            // run non-executable files), falling back to all entries only if none are executable.
+            let has_exec = listing.scripts.iter().any(|s| s.executable);
             let names: Vec<&str> = listing
                 .scripts
                 .iter()
+                .filter(|s| !has_exec || s.executable)
                 .take(MAX_NAMED_IN_DESCRIPTION)
                 .map(|s| s.name.as_str())
                 .collect();
@@ -1529,5 +1564,40 @@ mod tests {
             "string"
         );
         assert!(d.parameters.get("required").is_none());
+    }
+
+    /// `#3252`: `__pycache__/*.pyc`, `node_modules/`, and non-executable docs must not crowd out
+    /// runnable scripts in the tool's prompt description.
+    #[cfg(unix)]
+    #[test]
+    fn collect_names_skips_pycache_and_description_prefers_executable_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("__pycache__")).unwrap();
+        std::fs::write(
+            tmp.path().join("__pycache__/foo.cpython-313.pyc"),
+            b"\x00\x01",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(tmp.path().join("node_modules/pkg/index.js"), "hi").unwrap();
+        write_script(tmp.path(), "README.md", "# docs\n", 0o644);
+        write_script(tmp.path(), "deploy.sh", "#!/bin/sh\necho ok\n", 0o755);
+
+        let listing = list_scripts(tmp.path()).unwrap();
+        let names: Vec<&str> = listing.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.contains("__pycache__")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("node_modules")),
+            "{names:?}"
+        );
+        assert!(names.contains(&"deploy.sh"), "{names:?}");
+
+        let desc = tool(tmp.path()).description().to_string();
+        assert!(desc.contains("deploy.sh"), "{desc}");
+        assert!(!desc.contains("__pycache__"), "{desc}");
+        assert!(!desc.contains("README.md"), "{desc}");
     }
 }
