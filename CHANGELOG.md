@@ -4,6 +4,30 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [0.42.13] — 2027-01-01
+
+A seven-issue token-efficiency and output-handling release (`#3251`, `#3252`, `#3254`, `#3255`, `#3256`, `#3257`, `#3204`, merged in `#3258`), and no config key moved. No shape step happens here; the config shape does not move, and this release ships **42**.
+
+### Complete shell spill files, head+tail truncation, and terminal sanitization (`#3257`, `#3251`)
+
+- Foreground `shell` calls now capture up to `MAX_CAPTURE_BYTES` (2 MiB per stream) rather than dropping the pipe at `tools.max_output_bytes`, eliminating premature `SIGPIPE` (`exit code: 141`) exits and ensuring spill files under `state/tool-output/` hold the full captured output.
+- `shell` and `process` outputs strip ANSI escape sequences and collapse carriage-return (`\r`) progress-bar redraws before entering context.
+- `truncate_spilling` now retains both the head (30%) and tail (70%) around the spill notice so trailing errors and summaries survive truncation.
+
+### Incremental background `process` polling without `SIGPIPE` (`#3255`)
+
+`ProcessTable` continuously drains background stdout/stderr into a rolling tail buffer (avoiding `SIGPIPE` and frozen 32 KiB prefixes) and tracks per-job read cursors so repeated `process status` / `wait` polls emit only new output since the previous read — or a compact one-line `no new output` status when idle.
+
+### Token-bounded context pruning and image-token gating (`#3254`, `#3204`)
+
+- `prune::protected_from` now honours `[context] protect_last_tokens` (wired via `Agent::tail_budget()`), allowing multi-turn sessions with `<= protect_last_n` turns and marathon tool turns to prune older steps while always keeping the live step verbatim.
+- Pass 3 (`stub_results`) now gates on `estimate_text_tokens(&text)` rather than `estimate_message_tokens` (which counted image tokens), leaving short-text image results for Pass 4 (`retire_pictures`).
+
+### Cleaner `fetch` HTML extraction and `script` schema discovery (`#3256`, `#3252`)
+
+- `html::to_text` skips `<nav>`, `<footer>`, and `<aside>` boilerplate by default (with an automatic fallback for pages whose main content lives inside landmarks).
+- `tools_script::collect_names` skips `__pycache__`, `node_modules`, `venv`, `target`, `dist`, `build`, and bytecode/backup artifacts (`*.pyc`, `*.pyo`, etc.), and prefers executable scripts in the `script` tool schema description.
+
 ## [0.42.12] — 2027-01-01
 
 Atomic multi-hunk editing in `patch` (`#3242`), and no config key moved. No shape step happens here; the config shape does not move, and this release ships **42**.
