@@ -52,8 +52,12 @@ async fn read_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, Tool
 
 /// Lines of the file to show on either side of an edit.
 const CONTEXT: usize = 2;
-/// How many separate edits a `replace_all` reports in full before summarising the rest.
+/// How many separate edits a single-hunk `replace_all` reports in full before summarising the rest.
 const MAX_HUNKS: usize = 3;
+/// How many separate hunks a multi-hunk `edits` call reports in full before summarising the rest.
+const MAX_MULTI_HUNKS: usize = 8;
+/// Maximum number of entries allowed in one `edits` array (`#3242`).
+const MAX_EDITS: usize = 64;
 
 /// How many line numbers the ambiguity error lists before it counts the rest. `replace_all` of a
 /// one-byte needle over a multi-megabyte file has millions of hits, and formatting all of them into
@@ -180,7 +184,7 @@ pub(crate) fn hits(hay: &str, needle: &str) -> Vec<Hit> {
 pub(crate) fn splice(before: &str, hits: &[Hit], replacement: &str) -> String {
     // A hint, not the truth: `replacement.len() * hits.len()` overflows and, before that, asks for
     // tens of gigabytes on a `replace_all` that can never be written (#843). `Patch::call` refuses
-    // such an edit up front with [`spliced_len`]; this keeps the reservation bounded for the other
+    // such an edit up front with [`spliced_len_spans`]; this keeps the reservation bounded for the other
     // caller (`skill_manage patch`), so neither can abort the process on an allocation.
     let wanted = before
         .len()
@@ -200,19 +204,6 @@ pub(crate) fn splice(before: &str, hits: &[Hit], replacement: &str) -> String {
     }
     out.push_str(&before[cursor..]);
     out
-}
-
-/// The exact length `splice` would produce, or `None` when the arithmetic overflows `usize`.
-///
-/// `replace_all` with a one-byte `old_string` on a 4 MiB file is four million hits, and each one
-/// gets `new_string` put in its place: the product is what `String::with_capacity` was asked for,
-/// which is an abort in a TUI or a gateway process rather than an error the model can read (#843).
-pub(crate) fn spliced_len(before: &str, hits: &[Hit], replacement: &str) -> Option<usize> {
-    let added = replacement.len().checked_mul(hits.len())?;
-    let removed = hits
-        .iter()
-        .try_fold(0usize, |sum, hit| sum.checked_add(hit.end - hit.start))?;
-    before.len().checked_sub(removed)?.checked_add(added)
 }
 
 /// The leading whitespace of the line that byte `at` is on.
@@ -288,6 +279,203 @@ fn with_newline(line: &str) -> String {
     }
 }
 
+/// One validated edit request parsed from either top-level args or an entry in `edits` (`#3242`).
+struct EditSpec<'a> {
+    old: &'a str,
+    new: &'a str,
+    replace_all: bool,
+}
+
+/// One resolved, non-overlapping byte span ready for single-pass splicing (`#3242`).
+struct PlannedSpan {
+    /// 1-based index into the caller's `edits` array (always 1 for single-hunk calls).
+    edit_index: usize,
+    hit: Hit,
+    replacement: String,
+}
+
+/// Prefix an error with `edit {idx}/{total}: ` when a call carried an `edits` array.
+fn prefix_edit_err(err: ToolError, idx: usize, total: usize, is_multi: bool) -> ToolError {
+    if !is_multi {
+        return err;
+    }
+    match err {
+        ToolError::InvalidArgs(msg) => ToolError::InvalidArgs(format!("edit {idx}/{total}: {msg}")),
+        ToolError::Failed(msg) => ToolError::Failed(format!("edit {idx}/{total}: {msg}")),
+        other => other,
+    }
+}
+
+/// Parse either the single-hunk shape (`old_string`/`new_string`) or the multi-hunk shape
+/// (`edits: [{old_string, new_string, replace_all?}, ...]`), refusing mixed or empty inputs
+/// before the file is touched (`#3242`).
+fn parse_edits(args: &Value) -> Result<(Vec<EditSpec<'_>>, bool), ToolError> {
+    let has_edits = args.get("edits").is_some_and(|v| !v.is_null());
+    let has_single = args.get("old_string").is_some_and(|v| !v.is_null())
+        || args.get("new_string").is_some_and(|v| !v.is_null())
+        || args.get("replace_all").is_some_and(|v| !v.is_null());
+
+    if has_edits {
+        if has_single {
+            return Err(ToolError::InvalidArgs(
+                "pass either `edits` or `old_string`/`new_string`, not both".into(),
+            ));
+        }
+        let Some(list) = args["edits"].as_array() else {
+            return Err(ToolError::InvalidArgs(
+                "`edits` must be a list of `{old_string, new_string}` objects".into(),
+            ));
+        };
+        if list.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "`edits` is empty; pass at least one edit".into(),
+            ));
+        }
+        if list.len() > MAX_EDITS {
+            return Err(ToolError::InvalidArgs(format!(
+                "`edits` has {} entries, over the {MAX_EDITS}-edit limit",
+                list.len()
+            )));
+        }
+        let total = list.len();
+        let mut specs = Vec::with_capacity(total);
+        for (i, item) in list.iter().enumerate() {
+            let idx = i + 1;
+            if !item.is_object() {
+                return Err(ToolError::InvalidArgs(format!(
+                    "edit {idx}/{total}: must be an object with `old_string` and `new_string`"
+                )));
+            }
+            let old =
+                str_arg(item, "old_string").map_err(|e| prefix_edit_err(e, idx, total, true))?;
+            let new =
+                str_arg(item, "new_string").map_err(|e| prefix_edit_err(e, idx, total, true))?;
+            let replace_all = crate::argtypes::bool_arg(item, "replace_all")
+                .map_err(|e| prefix_edit_err(e, idx, total, true))?;
+            if old.is_empty() {
+                return Err(ToolError::InvalidArgs(format!(
+                    "edit {idx}/{total}: `old_string` is empty; there is nothing to find"
+                )));
+            }
+            if old == new {
+                return Err(ToolError::InvalidArgs(format!(
+                    "edit {idx}/{total}: `old_string` and `new_string` are the same; the file would not change"
+                )));
+            }
+            specs.push(EditSpec {
+                old,
+                new,
+                replace_all,
+            });
+        }
+        return Ok((specs, true));
+    }
+
+    let old = str_arg(args, "old_string")?;
+    let new = str_arg(args, "new_string")?;
+    // `#1461`: `"replace_all": "True"` is the model asking for every occurrence, and this used
+    // to read it as `false` — the opposite, silently. A present value that is not a boolean is
+    // refused with the field named instead of defaulting.
+    let replace_all = crate::argtypes::bool_arg(args, "replace_all")?;
+    if old.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "`old_string` is empty; there is nothing to find".into(),
+        ));
+    }
+    if old == new {
+        return Err(ToolError::InvalidArgs(
+            "`old_string` and `new_string` are the same; the file would not change".into(),
+        ));
+    }
+    Ok((
+        vec![EditSpec {
+            old,
+            new,
+            replace_all,
+        }],
+        false,
+    ))
+}
+
+/// Exact output length for a set of sorted, non-overlapping spans, or `None` on overflow (`#3242`).
+fn spliced_len_spans(before: &str, spans: &[PlannedSpan]) -> Option<usize> {
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    for span in spans {
+        removed = removed.checked_add(span.hit.end - span.hit.start)?;
+        added = added.checked_add(span.replacement.len())?;
+    }
+    before.len().checked_sub(removed)?.checked_add(added)
+}
+
+/// Single-pass cursor splice over sorted, non-overlapping spans (`#3242`).
+fn splice_spans(before: &str, spans: &[PlannedSpan], expected_len: usize) -> String {
+    let mut out = String::with_capacity(expected_len.min(before.len().saturating_add(MAX_BYTES)));
+    let mut cursor = 0;
+    for span in spans {
+        debug_assert!(
+            span.hit.start >= cursor,
+            "an edit at {} begins inside the one before it (cursor {}) — `#3242`",
+            span.hit.start,
+            cursor
+        );
+        out.push_str(&before[cursor..span.hit.start]);
+        out.push_str(&span.replacement);
+        cursor = span.hit.end;
+    }
+    out.push_str(&before[cursor..]);
+    out
+}
+
+/// Render unified hunks for sorted, non-overlapping spans, adjusting `+new_start` by the
+/// cumulative line delta of earlier hunks so multi-hunk line numbers stay accurate (`#3242`).
+fn render_diff_spans(before: &str, spans: &[PlannedSpan], max_hunks: usize) -> String {
+    let lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let shown = spans.len().min(max_hunks);
+    let mut out = String::new();
+    let mut line_delta: isize = 0;
+
+    for span in &spans[..shown] {
+        let hit = &span.hit;
+        let old = &before[hit.start..hit.end];
+        let old_n = line_count(old).max(1);
+        let new_n = line_count(&span.replacement);
+        let head = (hit.line - 1).saturating_sub(CONTEXT);
+        let tail = (hit.line - 1 + old_n + CONTEXT).min(lines.len());
+        let old_start = head + 1;
+        let new_start = (old_start as isize + line_delta).max(1) as usize;
+
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start,
+            tail - head,
+            new_start,
+            (tail - head) - old_n + new_n
+        ));
+        for line in &lines[head..hit.line - 1] {
+            out.push(' ');
+            out.push_str(&with_newline(line));
+        }
+        for line in old.split_inclusive('\n') {
+            out.push('-');
+            out.push_str(&with_newline(line));
+        }
+        for line in span.replacement.split_inclusive('\n') {
+            out.push('+');
+            out.push_str(&with_newline(line));
+        }
+        for line in &lines[(hit.line - 1 + old_n).min(lines.len())..tail] {
+            out.push(' ');
+            out.push_str(&with_newline(line));
+        }
+        line_delta += new_n as isize - old_n as isize;
+    }
+    if spans.len() > shown {
+        out.push_str(&format!("… {} more edit(s)\n", spans.len() - shown));
+    }
+    out
+}
+
 /// One unified hunk per edit: the lines a person would look at to see that it landed.
 ///
 /// Not a general diff — the edit is known, so there is nothing to compute. A match that starts
@@ -346,24 +534,55 @@ impl Tool for Patch {
     }
 
     fn description(&self) -> &str {
-        "Replace one piece of a text file in place. `old_string` must occur exactly once — pass \
-         enough of the surrounding lines to be unique — or set `replace_all`. Returns a small \
-         unified diff. Indentation and trailing spaces are forgiven when nothing matches \
-         verbatim, and the result says so when that happens. The file must already exist: use \
-         `write_file` to create one."
+        "Replace one or more pieces of a text file in place. Pass `old_string`/`new_string` for a \
+         single edit, or `edits: [{old_string, new_string, replace_all?}, ...]` to apply multiple \
+         non-overlapping edits atomically in one call (all-or-nothing, one format pass). Each \
+         `old_string` must occur exactly once — pass enough surrounding lines to be unique — or \
+         set `replace_all`. Returns a small unified diff. Indentation and trailing spaces are \
+         forgiven when nothing matches verbatim, and the result says so when that happens. The \
+         file must already exist: use `write_file` to create one."
     }
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
             "path":{"type":"string","description":"Path relative to the workspace, or an absolute path inside the scripts directory"},
-            "old_string":{"type":"string","description":"The text to replace, copied exactly. Long enough to be unique."},
-            "new_string":{"type":"string","description":"What to put there instead. Empty deletes the text."},
-            "replace_all":{"type":"boolean","description":"Replace every occurrence instead of requiring exactly one. Default false."}
-        },"required":["path","old_string","new_string"]})
+            "old_string":{"type":"string","description":"Single-edit mode: the text to replace, copied exactly. Long enough to be unique."},
+            "new_string":{"type":"string","description":"Single-edit mode: what to put there instead. Empty deletes the text."},
+            "replace_all":{"type":"boolean","description":"Single-edit mode: replace every occurrence instead of requiring exactly one. Default false."},
+            "edits":{
+                "type":"array",
+                "description":"Multi-edit mode (mutually exclusive with top-level `old_string`/`new_string`): non-overlapping edits applied atomically in one write.",
+                "items":{
+                    "type":"object",
+                    "properties":{
+                        "old_string":{"type":"string","description":"The text to replace, copied exactly. Long enough to be unique."},
+                        "new_string":{"type":"string","description":"What to put there instead. Empty deletes the text."},
+                        "replace_all":{"type":"boolean","description":"Replace every occurrence instead of requiring exactly one. Default false."}
+                    },
+                    "required":["old_string","new_string"]
+                }
+            }
+        },"required":["path"]})
     }
 
     fn describe_call(&self, args: &Value) -> String {
         let path = args["path"].as_str().unwrap_or("?");
+        if let Some(list) = args["edits"].as_array().filter(|list| !list.is_empty()) {
+            let old_lines: usize = list
+                .iter()
+                .map(|e| line_count(e["old_string"].as_str().unwrap_or("")).max(1))
+                .sum();
+            let new_lines: usize = list
+                .iter()
+                .map(|e| line_count(e["new_string"].as_str().unwrap_or("")))
+                .sum();
+            return format!(
+                "patch {path}: {} edit(s), {} line(s) → {} line(s)",
+                list.len(),
+                old_lines,
+                new_lines
+            );
+        }
         let old = args["old_string"].as_str().unwrap_or("");
         let new = args["new_string"].as_str().unwrap_or("");
         format!(
@@ -380,23 +599,7 @@ impl Tool for Patch {
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path_arg = str_arg(&args, "path")?;
-        let old = str_arg(&args, "old_string")?;
-        let new = str_arg(&args, "new_string")?;
-        // `#1461`: `"replace_all": "True"` is the model asking for every occurrence, and this used
-        // to read it as `false` — the opposite, silently. A present value that is not a boolean is
-        // refused with the field named instead of defaulting.
-        let replace_all = crate::argtypes::bool_arg(&args, "replace_all")?;
-
-        if old.is_empty() {
-            return Err(ToolError::InvalidArgs(
-                "`old_string` is empty; there is nothing to find".into(),
-            ));
-        }
-        if old == new {
-            return Err(ToolError::InvalidArgs(
-                "`old_string` and `new_string` are the same; the file would not change".into(),
-            ));
-        }
+        let (specs, is_multi) = parse_edits(&args)?;
 
         let (path, _root) = self.files.resolve(path_arg)?;
         // Held from before the read to after the rename (#779): two concurrent edits of one file
@@ -440,80 +643,122 @@ impl Tool for Patch {
         let before = String::from_utf8(bytes)
             .map_err(|_| ToolError::Failed(format!("{}: not valid UTF-8", path.display())))?;
 
-        let found = hits(&before, old);
-        if found.is_empty() {
-            // The commonest failure is the right block with a wrong first line, so point at
-            // where that first line does appear.
-            let first = old.lines().next().unwrap_or("").trim().to_string();
-            let near: Vec<String> = before
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| !first.is_empty() && line.trim() == first)
-                .map(|(i, _)| (i + 1).to_string())
-                .take(5)
-                .collect();
-            let hint = if near.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " Its first line is at line {} — the rest of `old_string` differs from what \
-                     is there.",
-                    near.join(", ")
-                )
-            };
-            return Err(ToolError::Failed(format!(
-                "`old_string` not found in {}. Read the file and copy the text exactly.{hint}",
-                path.display()
-            )));
+        // `#3242`: resolve and validate every edit against `before` before writing a single byte,
+        // so any missing, ambiguous, or overlapping edit leaves the file on disk untouched.
+        let total_specs = specs.len();
+        let mut planned: Vec<PlannedSpan> = Vec::with_capacity(total_specs);
+        for (i, spec) in specs.iter().enumerate() {
+            let idx = i + 1;
+            let found = hits(&before, spec.old);
+            if found.is_empty() {
+                // The commonest failure is the right block with a wrong first line, so point at
+                // where that first line does appear.
+                let first = spec.old.lines().next().unwrap_or("").trim().to_string();
+                let near: Vec<String> = before
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !first.is_empty() && line.trim() == first)
+                    .map(|(i, _)| (i + 1).to_string())
+                    .take(5)
+                    .collect();
+                let hint = if near.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Its first line is at line {} — the rest of `old_string` differs from what \
+                         is there.",
+                        near.join(", ")
+                    )
+                };
+                return Err(prefix_edit_err(
+                    ToolError::Failed(format!(
+                        "`old_string` not found in {}. Read the file and copy the text exactly.{hint}",
+                        path.display()
+                    )),
+                    idx,
+                    total_specs,
+                    is_multi,
+                ));
+            }
+            if found.len() > 1 && !spec.replace_all {
+                let listed: Vec<String> = found
+                    .iter()
+                    .take(MAX_LISTED_LINES)
+                    .map(|h| h.line.to_string())
+                    .collect();
+                let more = if found.len() > MAX_LISTED_LINES {
+                    format!(" and {} more", found.len() - MAX_LISTED_LINES)
+                } else {
+                    String::new()
+                };
+                return Err(prefix_edit_err(
+                    ToolError::Failed(format!(
+                        "`old_string` appears {} times in {} (lines {}{more}). Include more of the surrounding \
+                         text to say which one, or pass `replace_all` to change all of them.",
+                        found.len(),
+                        path.display(),
+                        listed.join(", ")
+                    )),
+                    idx,
+                    total_specs,
+                    is_multi,
+                ));
+            }
+            let replacement = reindent(&before, &found, spec.old, spec.new)
+                .map_err(|e| prefix_edit_err(e, idx, total_specs, is_multi))?;
+            for hit in found {
+                planned.push(PlannedSpan {
+                    edit_index: idx,
+                    hit,
+                    replacement: replacement.clone(),
+                });
+            }
         }
-        if found.len() > 1 && !replace_all {
-            let listed: Vec<String> = found
-                .iter()
-                .take(MAX_LISTED_LINES)
-                .map(|h| h.line.to_string())
-                .collect();
-            let more = if found.len() > MAX_LISTED_LINES {
-                format!(" and {} more", found.len() - MAX_LISTED_LINES)
-            } else {
-                String::new()
-            };
-            return Err(ToolError::Failed(format!(
-                "`old_string` appears {} times in {} (lines {}{more}). Include more of the surrounding \
-                 text to say which one, or pass `replace_all` to change all of them.",
-                found.len(),
-                path.display(),
-                listed.join(", ")
-            )));
+
+        planned.sort_by_key(|s| (s.hit.start, s.hit.end, s.edit_index));
+        for pair in planned.windows(2) {
+            if pair[0].hit.end > pair[1].hit.start {
+                return Err(ToolError::Failed(format!(
+                    "edit {}/{} (line {}) overlaps edit {}/{} (line {}) in {}; nothing was written",
+                    pair[0].edit_index,
+                    total_specs,
+                    pair[0].hit.line,
+                    pair[1].edit_index,
+                    total_specs,
+                    pair[1].hit.line,
+                    path.display()
+                )));
+            }
         }
 
         // The size of what would be written, before anything is written: `MAX_BYTES` bounds the
-        // input, and a `replace_all` can turn a small input into an unwritable output (#843).
-        let replacement = reindent(&before, &found, old, new)?;
-        match spliced_len(&before, &found, &replacement) {
-            Some(len) if len <= MAX_BYTES => {}
+        // input, and `replace_all` or a multi-hunk batch can turn a small input into an unwritable
+        // output (#843, #3242).
+        let final_len = match spliced_len_spans(&before, &planned) {
+            Some(len) if len <= MAX_BYTES => len,
             Some(len) => {
+                let added_bytes: usize = planned.iter().map(|s| s.replacement.len()).sum();
                 return Err(ToolError::Failed(format!(
                     "{}: this edit would write {len} bytes, over the {MAX_BYTES}-byte limit for \
-                     `patch` ({} edit(s) of {} byte(s) into {} bytes). Narrow `old_string` or \
-                     `replace_all`, or make the change with a program through `shell`",
+                     `patch` ({} edit(s), {added_bytes} replacement byte(s) into {} bytes). \
+                     Narrow `old_string` or `replace_all`, or make the change with a program \
+                     through `shell`",
                     path.display(),
-                    found.len(),
-                    replacement.len(),
+                    planned.len(),
                     before.len()
-                )))
+                )));
             }
             None => {
                 return Err(ToolError::Failed(format!(
-                    "{}: this edit would be larger than this tool can measure ({} edit(s) of {} \
-                     byte(s)); narrow `old_string` or `replace_all`",
+                    "{}: this edit would be larger than this tool can measure ({} edit(s)); \
+                     narrow `old_string` or `replace_all`",
                     path.display(),
-                    found.len(),
-                    replacement.len()
-                )))
+                    planned.len()
+                )));
             }
-        }
+        };
 
-        let after = splice(&before, &found, &replacement);
+        let after = splice_spans(&before, &planned, final_len);
         // The write is `canonicalize` + a temp file + a rename, all synchronous (#779): on a slow
         // or network filesystem it used to block a worker for the length of the write, and the
         // event loop shares that runtime. The edit lock above is still held across it.
@@ -557,24 +802,51 @@ impl Tool for Patch {
                 &post,
             )
             .await;
-        let relaxed = found.iter().any(|h| h.relaxed);
-        Ok(format!(
-            "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.{}{}\n{}",
-            path.display(),
-            found.len(),
-            line_count(old).max(1),
-            line_count(new),
-            if relaxed {
-                ", matched ignoring indentation and trailing spaces"
-            } else {
-                ""
-            },
-            note.map(|note| format!(" {note}")).unwrap_or_default(),
-            verdict
-                .map(|verdict| format!(" {verdict}"))
-                .unwrap_or_default(),
-            render_diff(&before, &found, &replacement)
-        ))
+        let relaxed = planned.iter().any(|s| s.hit.relaxed);
+        let relaxed_note = if relaxed {
+            ", matched ignoring indentation and trailing spaces"
+        } else {
+            ""
+        };
+        let fmt_note = note.map(|n| format!(" {n}")).unwrap_or_default();
+        let lsp_note = verdict.map(|v| format!(" {v}")).unwrap_or_default();
+        if !is_multi {
+            let spec = &specs[0];
+            let single_hits: Vec<Hit> = planned
+                .iter()
+                .map(|s| Hit {
+                    start: s.hit.start,
+                    end: s.hit.end,
+                    line: s.hit.line,
+                    relaxed: s.hit.relaxed,
+                })
+                .collect();
+            let single_rep = planned
+                .first()
+                .map(|s| s.replacement.as_str())
+                .unwrap_or(spec.new);
+            Ok(format!(
+                "patched {} — {} edit(s), {} line(s) → {} line(s) each{relaxed_note}.{fmt_note}{lsp_note}\n{}",
+                path.display(),
+                planned.len(),
+                line_count(spec.old).max(1),
+                line_count(spec.new),
+                render_diff(&before, &single_hits, single_rep)
+            ))
+        } else {
+            let old_lines: usize = planned
+                .iter()
+                .map(|s| line_count(&before[s.hit.start..s.hit.end]).max(1))
+                .sum();
+            let new_lines: usize = planned.iter().map(|s| line_count(&s.replacement)).sum();
+            Ok(format!(
+                "patched {} — {} edit(s) across {} hunk(s), {old_lines} line(s) → {new_lines} line(s){relaxed_note}.{fmt_note}{lsp_note}\n{}",
+                path.display(),
+                planned.len(),
+                specs.len(),
+                render_diff_spans(&before, &planned, MAX_MULTI_HUNKS)
+            ))
+        }
     }
 }
 
@@ -1049,5 +1321,191 @@ mod tests {
         assert!(diff.contains("+2\n"), "{diff}");
         // The untouched rest of the line is not invented as context.
         assert!(!diff.contains("let x"), "{diff}");
+    }
+
+    /// `#3242`: multiple non-overlapping edits land in one atomic write, regardless of the order
+    /// they were listed in, with each hunk's `+new_start` reflecting earlier line-count deltas.
+    #[tokio::test]
+    async fn multi_hunk_edits_apply_atomically_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n\nfn c() {\n    let z = 3;\n}\n";
+        write(dir.path(), "a.rs", before).await;
+        let out = tool(dir.path())
+            .call(json!({
+                "path": "a.rs",
+                "edits": [
+                    {"old_string": "    let z = 3;\n", "new_string": ""},
+                    {"old_string": "let x = 1;", "new_string": "let x = 10;\n    let x2 = 11;"},
+                    {"old_string": "\tlet y = 2;", "new_string": "\tlet y = 20;"}
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("3 edit(s) across 3 hunk(s)"),
+            "multi-hunk summary reports edit and hunk counts: {out}"
+        );
+        assert!(
+            out.contains("ignoring indentation"),
+            "relaxed match on any hunk is reported: {out}"
+        );
+        assert_eq!(
+            contents(dir.path(), "a.rs").await,
+            "fn a() {\n    let x = 10;\n    let x2 = 11;\n}\n\nfn b() {\n    let y = 20;\n}\n\nfn c() {\n}\n"
+        );
+        // Three unified hunks rendered, and `present::patch_verdict` counts all three.
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("@@")).count(),
+            3,
+            "{out}"
+        );
+    }
+
+    /// `#3242`: if a later edit fails to match, the file on disk is left byte-identical and the
+    /// error names the 1-based failing edit index.
+    #[tokio::test]
+    async fn a_failing_later_edit_leaves_the_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "one\ntwo\nthree\n";
+        write(dir.path(), "a.txt", before).await;
+        let err = tool(dir.path())
+            .call(json!({
+                "path": "a.txt",
+                "edits": [
+                    {"old_string": "one", "new_string": "ONE"},
+                    {"old_string": "missing", "new_string": "MISSING"}
+                ]
+            }))
+            .await
+            .expect_err("a missing second edit must fail the whole call");
+        assert!(
+            err.to_string().contains("edit 2/2"),
+            "error names the failing edit index: {err}"
+        );
+        assert_eq!(
+            contents(dir.path(), "a.txt").await,
+            before,
+            "the first edit must not have been written"
+        );
+    }
+
+    /// `#3242`: overlapping spans between two edits in `edits` are refused before writing.
+    #[tokio::test]
+    async fn overlapping_edits_are_refused_and_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "alpha\nbeta\ngamma\n";
+        write(dir.path(), "a.txt", before).await;
+        let err = tool(dir.path())
+            .call(json!({
+                "path": "a.txt",
+                "edits": [
+                    {"old_string": "alpha\nbeta", "new_string": "A\nB"},
+                    {"old_string": "beta\ngamma", "new_string": "B2\nG"}
+                ]
+            }))
+            .await
+            .expect_err("overlapping edits must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("overlaps"), "{msg}");
+        assert!(
+            msg.contains("edit 1/2") && msg.contains("edit 2/2"),
+            "{msg}"
+        );
+        assert_eq!(contents(dir.path(), "a.txt").await, before);
+    }
+
+    /// `#3242`: mixing `edits` with top-level `old_string`/`new_string`, passing an empty `edits`
+    /// array, or passing a non-array `edits` returns `InvalidArgs`.
+    #[tokio::test]
+    async fn mixing_edits_with_old_string_or_passing_empty_edits_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tool(dir.path());
+        let mixed = t
+            .call(json!({
+                "path": "a.txt",
+                "old_string": "a",
+                "new_string": "b",
+                "edits": [{"old_string": "a", "new_string": "b"}]
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(mixed, ToolError::InvalidArgs(_)), "{mixed}");
+        assert!(mixed.to_string().contains("not both"), "{mixed}");
+
+        let empty = t
+            .call(json!({"path": "a.txt", "edits": []}))
+            .await
+            .unwrap_err();
+        assert!(matches!(empty, ToolError::InvalidArgs(_)), "{empty}");
+        assert!(empty.to_string().contains("empty"), "{empty}");
+
+        let wrong_type = t
+            .call(json!({"path": "a.txt", "edits": "nope"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wrong_type, ToolError::InvalidArgs(_)),
+            "{wrong_type}"
+        );
+    }
+
+    /// `#3242`: combined output across all hunks in `edits` is checked against `MAX_BYTES` before
+    /// allocation or write.
+    #[tokio::test]
+    async fn multi_hunk_edits_that_outgrow_the_patch_cap_are_refused_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = format!("{}\n{}", "a".repeat(40_000), "b".repeat(40_000));
+        write(dir.path(), "a.txt", &before).await;
+        let big = "x".repeat(64);
+        let err = tool(dir.path())
+            .call(json!({
+                "path": "a.txt",
+                "edits": [
+                    {"old_string": "a", "new_string": big, "replace_all": true},
+                    {"old_string": "b", "new_string": big, "replace_all": true}
+                ]
+            }))
+            .await
+            .expect_err("combined expansion past MAX_BYTES must be refused");
+        assert!(
+            err.to_string().contains("over the") && err.to_string().contains("limit for `patch`"),
+            "{err}"
+        );
+        assert_eq!(contents(dir.path(), "a.txt").await, before);
+    }
+
+    /// `#3242`: multi-hunk `patch` runs `rustfmt` once after splicing all hunks and `describe_call`
+    /// summarises the edit count cleanly.
+    #[tokio::test]
+    async fn multi_hunk_patch_formats_once_and_describes_its_edit_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\n",
+        )
+        .unwrap();
+        let before = "fn main() {\n    let a = 1;\n    let b = 2;\n    println!(\"{a} {b}\");\n}\n";
+        std::fs::write(dir.path().join("a.rs"), before).unwrap();
+        let args = json!({
+            "path": "a.rs",
+            "edits": [
+                {"old_string": "let a = 1;", "new_string": "let a=10;"},
+                {"old_string": "let b = 2;", "new_string": "let b=20;"}
+            ]
+        });
+        let t = tool(dir.path());
+        assert_eq!(
+            t.describe_call(&args),
+            "patch a.rs: 2 edit(s), 2 line(s) → 2 line(s)"
+        );
+        let out = t.call(args).await.unwrap();
+        assert!(
+            out.lines().next().unwrap().contains("rustfmt:"),
+            "single format pass runs after splicing: {out}"
+        );
+        assert_eq!(
+            contents(dir.path(), "a.rs").await,
+            "fn main() {\n    let a = 10;\n    let b = 20;\n    println!(\"{a} {b}\");\n}\n"
+        );
     }
 }

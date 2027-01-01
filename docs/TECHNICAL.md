@@ -127,7 +127,7 @@ never learns exists.
 | `vision` | `#346`: what a turn does with a picture — `native` (the turn's own model, refused before the turn starts when it cannot see), `text` (a describe route) and `auto` — and the cloud gate the describe route keeps. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `ask` by default (prompting on tainted writes). |
 | `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, `flare_registry` / `flare_write_registry`, and `describe_children` for the readout. |
-| `tools_patch` | `patch` — an edit rather than a rewrite: the text to replace and the text to put there instead, so a one-line change to a 200-line file costs one line of output. |
+| `tools_patch` | `patch` — an edit rather than a rewrite: single-hunk (`old_string`/`new_string`) or atomic multi-hunk (`edits: [...]`), so changing one or several regions of a large file stays bounded and formats once. |
 | `tools_search` | `search_files` and `find_files` in one tool, because they answer the same question — where is this? — and a model made to choose between them chooses wrong at least once a session. |
 | `tools_exec` | `execute_code`: code the model writes for one job and does not keep, leaving nothing behind — the other half of `script`, which is for a program that earns a name. |
 | `tools_compose` | `#1639`: the licence one `execute_code` execution holds. A scripted call has nowhere to pause, so before this an `ask` tool reached from inside a script was refused; now the licence the run granted is what the script spends. |
@@ -5172,26 +5172,31 @@ observed failure: asked for "edit file", a tool whose description says "text fil
 nothing, and a model that gets nothing concludes there is nothing. A listing shows the first
 sentence, capped at 100 characters — it is for scanning, not reading.
 
-### `patch`: one edit, one place
+### `patch`: one or more edits, atomically
 
-`patch` is the same side effect as `write_file` with a smaller blast radius: it takes
-`old_string`/`new_string` and replaces exactly that text. It exists because the alternative —
-re-emitting a whole file to change a line — costs output tokens in proportion to file size and
-carries one chance per line to drop something the model never meant to touch.
+`patch` is the same side effect as `write_file` with a smaller blast radius: it takes either a
+single `old_string`/`new_string` pair or an `edits: [{old_string, new_string, replace_all?}, ...]`
+array (`#3242`) and applies all non-overlapping hunks in one atomic write, one format pass, and one
+LSP sync. It exists because the alternative — re-emitting a whole file to change a line, or
+spending N sequential turns and N `rustfmt` passes on one file — wastes output tokens and risks
+drifting anchors between hunks.
 
-Three rules, in `tools_patch.rs`:
+Four rules, in `tools_patch.rs`:
 
-- **One place or nothing.** More than one match is an error naming the line numbers; `replace_all`
-  is the only way to mean several. Zero matches writes nothing at all, so there is never a
-  half-applied edit. "Several" is counted leftmost-first and non-overlapping, like `str::matches`: a
-  needle of repeated lines that would match again inside the match before it (`x\nx\n` in
-  `x\nx\nx\n`) is one match, not two — and the walk that applies them can never meet a hit that
-  begins before the one it just applied (`#367`).
+- **All or nothing, no overlaps.** Every edit is matched and validated against the original file
+  before a single byte is written: more than one match without `replace_all` is an error naming the
+  line numbers, a missing or overlapping edit names the failing edit index, and zero bytes touch
+  disk so there is never a half-applied patch. "Several" (`replace_all`) is counted leftmost-first
+  and non-overlapping, like `str::matches`: a needle of repeated lines that would match again
+  inside the match before it (`x\nx\n` in `x\nx\nx\n`) is one match, not two — and the walk that
+  applies them can never meet a hit that begins before the one it just applied (`#367`).
 - **Exact first, then indentation-blind.** When the verbatim match fails, the text is looked for
   line by line with `trim()` on both sides — a model re-indenting a block it quoted from a read
   is the commonest near miss. The span is cut to the needle's shape, so a needle without a
   trailing newline does not swallow the file's newline and cannot join two lines. The result
   says the match was relaxed.
+- **Combined byte cap before allocation.** `MAX_BYTES` (4 MiB) bounds both the input file and the
+  combined spliced output across all hunks before allocating (`#843`, `#3242`).
 - **Written through `replace_file`**, the temp-and-rename helper, so a crash mid-write leaves the
   old file.
 

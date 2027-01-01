@@ -379,6 +379,10 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
             .with_preview(preview_of(arg(&args, "content"))),
         "patch" => {
             let path = arg(&args, "path").unwrap_or("a file");
+            // `#3242`: multi-hunk `edits` states how many edits the call carries.
+            if let Some(edits) = args["edits"].as_array().filter(|list| list.len() > 1) {
+                return phrase(icon, "Editing ", path, &format!(", {} edits", edits.len()));
+            }
             // `#1461`: this is a presentation path, so there is no call to refuse — but the line has
             // to agree with the one that ran. `present::call` is handed the JSON the model wrote
             // (a transcript row, a recorded call), never the coerced value, so it reads the
@@ -1110,6 +1114,17 @@ mod tests {
     /// `#1461`: a recorded call is drawn from the JSON the model wrote, never from the coerced
     /// value, so this line has to read the argument the way the dispatch pass does — otherwise a
     /// call that edits every occurrence is drawn as an ordinary patch.
+    /// `#3242`: a multi-hunk `patch` call states how many edits it carries.
+    #[test]
+    fn a_multi_hunk_patch_call_names_its_edit_count() {
+        let drawn = call(
+            "patch",
+            r#"{"path":"a.rs","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}"#,
+            None,
+        );
+        assert_eq!(drawn.words, "Editing a.rs, 2 edits");
+    }
+
     #[test]
     fn a_replace_all_written_as_a_word_draws_what_the_call_will_do() {
         let drawn = call("patch", r#"{"path":"a.txt","replace_all":"True"}"#, None);
