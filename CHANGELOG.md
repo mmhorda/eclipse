@@ -4,6 +4,22 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [0.42.12] — 2027-01-01
+
+Atomic multi-hunk editing in `patch` (`#3242`), and no config key moved. No shape step happens here; the config shape does not move, and this release ships **42**.
+
+### Atomic multi-hunk edits in `patch` (`#3242`)
+
+`patch` (`crates/eclipse-core/src/tools_patch.rs`) now accepts an optional
+`edits: [{old_string, new_string, replace_all?}, ...]` array alongside the existing single-hunk
+`old_string`/`new_string` shape (mutually exclusive, capped at 64 entries). Every edit is matched
+and validated against the pre-edit file before a single byte is written: missing, ambiguous,
+overlapping, or `MAX_BYTES`-exceeding batches fail cleanly naming the 1-based edit index and leave
+the file on disk untouched. Non-overlapping spans are sorted, spliced in a single cursor pass,
+written once through `replace_file`, formatted once (`format = "auto"`), and synced once to LSP,
+with cumulative line deltas reflected in multi-hunk diff headers and `present::call` reporting
+the edit count (`Editing <path>, N edits`).
+
 ## [0.42.11] — 2027-01-01
 
 An audit sweep, a cache repair, and no config key moved. Three merged batches close **29** audit findings — nine in the runtime's turn loop (`#3114`, `#3115`, `#3116`, `#3117`, `#3118`, `#3119`, `#3120`, `#3121`, `#3122`), ten across flares, redaction, the channel contract and delivery (`#3134`, `#3135`, `#3136`, `#3151`, `#3152`, `#3153`, `#3162`, `#3163`, `#3207`, `#3208`), and ten in the risk classifier, the sudo path, the verify gate, cgroup reaping, ComfyUI cancellation and the config migration (`#3113`, `#3123`, `#3125`, `#3126`, `#3145`, `#3195`, `#3197`, `#3202`, `#3206`, `#3216`) — and `#3245` repairs the last three turns of a capped run, which were throwing the whole KV prefix cache away three times in a row. No shape step happens here; the config shape does not move, and this release ships **42**.
