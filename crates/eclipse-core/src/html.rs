@@ -31,8 +31,11 @@ pub fn looks_like_html(content_type: Option<&str>, body: &str) -> bool {
     head.starts_with("<!doctype html") || head.starts_with("<html")
 }
 
-/// Elements whose whole content is dropped.
-const SKIPPED: &[&str] = &["script", "style", "template", "svg", "noscript"];
+/// Elements whose whole content is always dropped.
+const SKIPPED_ALWAYS: &[&str] = &["script", "style", "template", "svg", "noscript"];
+
+/// Non-content page chrome skipped on the primary extraction pass (`#3256`).
+const SKIPPED_CHROME: &[&str] = &["nav", "footer", "aside"];
 
 /// Elements that start and end a paragraph (blank line around them).
 const BLOCKS: &[&str] = &[
@@ -128,7 +131,23 @@ impl Out {
 
 /// Convert an HTML document or fragment to plain text. Never fails; malformed input just
 /// produces less tidy output.
+///
+/// `#3256`: non-content landmark chrome (`<nav>`, `<footer>`, `<aside>`) is skipped on the primary
+/// pass so boilerplate menus do not crowd out real content inside `tools.max_output_bytes`. If a
+/// page put its primary content inside those landmarks (stripped output `< 200` chars and less
+/// than half of the full extraction), we fall back to the full body extraction.
 pub fn to_text(html: &str) -> String {
+    let cleaned = to_text_with(html, true);
+    if cleaned.len() < 200 {
+        let full = to_text_with(html, false);
+        if full.len() > cleaned.len().saturating_mul(2) {
+            return full;
+        }
+    }
+    cleaned
+}
+
+fn to_text_with(html: &str, skip_chrome: bool) -> String {
     let mut out = Out::default();
     let mut pre_depth = 0usize;
     let mut links: Vec<Option<String>> = Vec::new();
@@ -170,7 +189,10 @@ pub fn to_text(html: &str) -> String {
         let name = body[..name_end].to_ascii_lowercase();
         let attrs = &body[name_end..];
 
-        if !closing && SKIPPED.contains(&name.as_str()) {
+        if !closing
+            && (SKIPPED_ALWAYS.contains(&name.as_str())
+                || (skip_chrome && SKIPPED_CHROME.contains(&name.as_str())))
+        {
             rest = skip_element(rest, &name);
             continue;
         }
@@ -459,5 +481,32 @@ mod tests {
             to_text("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>"),
             "a b\nc"
         );
+    }
+
+    /// `#3256`: landmark boilerplate (`<nav>`, `<footer>`, `<aside>`) is dropped on normal pages
+    /// while preserving `<article><header>` titles, and pages whose only content lives in a
+    /// landmark fall back cleanly to full extraction.
+    #[test]
+    fn skips_nav_footer_and_aside_chrome_with_small_page_fallback() {
+        let body_text = "Release notes: ".to_string() + &"details about the change. ".repeat(12);
+        let html = format!(
+            "<html><body><nav><a href=\"/login\">Sign in</a><a href=\"/pricing\">Pricing</a></nav>\
+             <main><article><header><h1>v0.12.0</h1></header><p>{body_text}</p></article></main>\
+             <aside>Related ads</aside><footer>Copyright 2027</footer></body></html>"
+        );
+        let text = to_text(&html);
+        assert!(text.contains("v0.12.0"), "{text}");
+        assert!(text.contains("Release notes:"), "{text}");
+        assert!(!text.contains("Sign in"), "nav chrome dropped: {text}");
+        assert!(!text.contains("Related ads"), "aside dropped: {text}");
+        assert!(!text.contains("Copyright 2027"), "footer dropped: {text}");
+
+        // Fallback when the page's real content sits inside an <aside>/<footer>.
+        let fallback_html = format!(
+            "<html><body><aside>{}</aside></body></html>",
+            "Important notice text. ".repeat(15)
+        );
+        let fallback = to_text(&fallback_html);
+        assert!(fallback.contains("Important notice text."), "{fallback}");
     }
 }

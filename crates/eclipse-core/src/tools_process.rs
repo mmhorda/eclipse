@@ -12,13 +12,104 @@
 //! What it does not do is grow without bound: finished jobs are evicted oldest-first past
 //! [`MAX_JOBS`], and a table of live jobs refuses a new one (`#2385`).
 
-use crate::tools::{call_timeout, cap_lines, str_arg, Drain, Tool, ToolError, DRAIN_GRACE};
+use crate::tools::{
+    call_timeout, cap_lines, sanitize_terminal_output, str_arg, Tool, ToolError, DRAIN_GRACE,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Minimum rolling tail retained per background stream (`#3255`) so jobs producing more than
+/// `max_bytes` keep draining without `SIGPIPE` and always preserve their newest output.
+const PROCESS_TAIL_FLOOR: usize = 256 * 1024;
+
+struct RollingBuf {
+    /// Rolling tail of the newest `<= cap` bytes.
+    data: Vec<u8>,
+    /// Total bytes ever received from this pipe (monotonic).
+    total_bytes: u64,
+}
+
+/// Continuously drains a background child's pipe to EOF without closing it (avoiding `SIGPIPE`),
+/// retaining the newest `cap` bytes in memory so `process status`/`wait` can serve incremental
+/// deltas and always see the job's tail (`#3255`).
+struct RollingStream {
+    buf: Arc<Mutex<RollingBuf>>,
+    task: tokio::task::JoinHandle<()>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+impl RollingStream {
+    fn start<R: AsyncRead + Unpin + Send + 'static>(pipe: Option<R>, cap: usize) -> Self {
+        let keep = cap.max(PROCESS_TAIL_FLOOR);
+        let buf = Arc::new(Mutex::new(RollingBuf {
+            data: Vec::new(),
+            total_bytes: 0,
+        }));
+        let (done, done_rx) = tokio::sync::watch::channel(false);
+        let task = {
+            let buf = Arc::clone(&buf);
+            tokio::spawn(async move {
+                if let Some(mut pipe) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match pipe.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut state = buf.lock().unwrap_or_else(|e| e.into_inner());
+                                state.total_bytes += n as u64;
+                                state.data.extend_from_slice(&chunk[..n]);
+                                if state.data.len() > keep {
+                                    let drop_n = state.data.len() - keep;
+                                    state.data.drain(..drop_n);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = done.send(true);
+            })
+        };
+        Self {
+            buf,
+            task,
+            done: done_rx,
+        }
+    }
+
+    fn eof(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.done.clone()
+    }
+
+    /// Return only bytes produced since `*cursor`, advancing `*cursor` to `total_bytes`.
+    /// Returns `(sanitized_text, total_bytes, skipped_bytes)` where `skipped_bytes > 0` means the
+    /// stream produced more than the rolling window since the last read.
+    fn take_delta(&self, cursor: &mut u64) -> (String, u64, u64) {
+        let state = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let start = *cursor;
+        let end = state.total_bytes;
+        *cursor = end;
+        if end <= start {
+            return (String::new(), end, 0);
+        }
+        let avail_start = end.saturating_sub(state.data.len() as u64);
+        let skipped = avail_start.saturating_sub(start);
+        let from = start.max(avail_start);
+        let offset = (from - avail_start) as usize;
+        let raw = String::from_utf8_lossy(&state.data[offset..]);
+        (sanitize_terminal_output(&raw), end, skipped)
+    }
+}
+
+impl Drop for RollingStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// How many jobs the table tracks at once.
 ///
@@ -81,8 +172,12 @@ struct Job {
     /// the job is killed or exits, so `memory.max`, `pids.max` and `cgroup.kill` hold for a
     /// background job exactly as they do for a foreground call (`#2384`).
     cgroup: Option<crate::cgroup::CallCgroup>,
-    out: Drain,
-    err: Drain,
+    out: RollingStream,
+    err: RollingStream,
+    /// Byte offset already delivered to the model by previous `status`/`wait` polls (`#3255`).
+    out_cursor: u64,
+    err_cursor: u64,
+    polled: bool,
 }
 
 /// How long a `process` wait poll sleeps before re-checking for exit.
@@ -210,9 +305,9 @@ impl ProcessTable {
             cg.after_spawn();
         }
         let pgid = child.id().unwrap_or(0);
-        let out = Drain::start(child.stdout.take(), max_bytes);
-        let err = Drain::start(child.stderr.take(), max_bytes);
-        // Taken now, while the readers are still here: the table never lends its `Drain` out
+        let out = RollingStream::start(child.stdout.take(), max_bytes);
+        let err = RollingStream::start(child.stderr.take(), max_bytes);
+        // Taken now, while the readers are still here: the table never lends its stream out
         // across an `.await` (`#2382`).
         let mut out_eof = out.eof();
         let mut err_eof = err.eof();
@@ -234,6 +329,9 @@ impl ProcessTable {
                     cgroup,
                     out,
                     err,
+                    out_cursor: 0,
+                    err_cursor: 0,
+                    polled: false,
                 },
             );
             table.order.push(id.clone());
@@ -280,8 +378,8 @@ impl ProcessTable {
                 cg.kill_and_remove_async().await;
             }
             let _ = tokio::time::timeout(DRAIN_GRACE, async {
-                out_eof.eof().await;
-                err_eof.eof().await;
+                let _ = out_eof.wait_for(|done| *done).await;
+                let _ = err_eof.wait_for(|done| *done).await;
             })
             .await;
             let mut guard = table.lock();
@@ -330,21 +428,27 @@ impl ProcessTable {
     }
 
     fn find(&self, id: &str) -> Result<JobSnapshot, ToolError> {
-        let table = self.lock();
-        let Some(job) = table.jobs.get(id) else {
+        let mut table = self.lock();
+        let Some(job) = table.jobs.get_mut(id) else {
             return Err(no_such_job(id));
         };
-        let (out, out_cut) = job.out.take();
-        let (err, err_cut) = job.err.take();
+        let is_delta = job.polled;
+        job.polled = true;
+        let (out, out_total, out_skipped) = job.out.take_delta(&mut job.out_cursor);
+        let (err, err_total, err_skipped) = job.err.take_delta(&mut job.err_cursor);
         Ok(JobSnapshot {
             id: id.to_string(),
             command: job.command.clone(),
             elapsed: job.started.elapsed(),
             exit: job.exit.clone(),
             out,
-            out_cut,
+            out_cut: out_skipped > 0,
             err,
-            err_cut,
+            err_cut: err_skipped > 0,
+            is_delta,
+            out_skipped,
+            err_skipped,
+            total_bytes: out_total + err_total,
         })
     }
 
@@ -408,44 +512,116 @@ struct JobSnapshot {
     out_cut: bool,
     err: String,
     err_cut: bool,
+    is_delta: bool,
+    out_skipped: u64,
+    err_skipped: u64,
+    total_bytes: u64,
+}
+
+/// Keep the tail of `s` within `budget` bytes on a UTF-8 char boundary, snapping to a newline if
+/// nearby, so long background job deltas show the newest lines rather than the stale prefix.
+fn tail_slice(s: &str, budget: usize) -> (&str, bool) {
+    if s.len() <= budget {
+        return (s, false);
+    }
+    let mut start = s.len().saturating_sub(budget);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(nl) = s[start..].find('\n') {
+        if nl < budget / 4 && start + nl < s.len() {
+            start += nl + 1;
+        }
+    }
+    (&s[start..], true)
 }
 
 impl JobSnapshot {
-    /// The job's whole result, bounded at `max` bytes.
+    /// The job's result (or incremental delta on repeat polls, `#3255`), bounded at `max` bytes.
     ///
     /// `command` plus two drained streams could be `1 + 2 * max_bytes` long, and the caller's cut
-    /// would land wherever it fell (`#2385`). This is the tool's own ceiling, on a line boundary,
-    /// with the notice every truncated answer ends with.
+    /// would land wherever it fell (`#2385`). This is the tool's own ceiling, with the notice
+    /// every truncated answer ends with.
     fn render(&self, max: usize) -> String {
         let state = self.exit.as_deref().unwrap_or("running");
-        let note = |cut: bool| if cut { "\n[truncated]" } else { "" };
-        // `#2767`: the three parts used to be formatted into one `String` and only then capped,
-        // so a huge command line plus two `max_bytes` streams was all on the heap before
-        // `cap_lines` looked at it. Each part is cut to the room that is left as it is appended,
-        // and the marker is held back from the budget so a cut answer still ends with it.
+        if self.is_delta
+            && self.out.is_empty()
+            && self.err.is_empty()
+            && self.out_skipped == 0
+            && self.err_skipped == 0
+        {
+            let mut msg = format!(
+                "process {} ({state}, {}s) — no new output ({} bytes total)",
+                self.id,
+                self.elapsed.as_secs(),
+                self.total_bytes
+            );
+            cap_lines(&mut msg, max);
+            return msg;
+        }
+        let note = |cut: bool, skipped: u64| {
+            if skipped > 0 {
+                format!("\n[skipped {skipped} older bytes]")
+            } else if cut {
+                "\n[truncated]".to_string()
+            } else {
+                String::new()
+            }
+        };
         let marker = crate::tools::TRUNCATION_MARKER.len();
-        // `#2767`: a ceiling smaller than the marker cannot hold both the marker and any text, so
-        // the marker is emitted only when it fits — an answer past `max` is worse than an answer
-        // with no notice, because the caller's own cut would land mid-sentence.
         let room = max.saturating_sub(marker);
         let mut text = String::new();
         let mut cut = false;
-        for part in [
+
+        let header = if self.is_delta {
             format!(
-                "process {} ({state}, {}s)\n",
+                "process {} ({state}, {}s, incremental, {} bytes total)\n",
                 self.id,
-                self.elapsed.as_secs()
+                self.elapsed.as_secs(),
+                self.total_bytes
+            )
+        } else {
+            format!(
+                "process {} ({state}, {}s)\ncommand: {}\n",
+                self.id,
+                self.elapsed.as_secs(),
+                self.command
+            )
+        };
+
+        // Keep the newest tail when stdout/stderr exceeds the remaining room so long builds report
+        // their ending/errors instead of a frozen prefix (`#3255`).
+        let stream_budget = room.saturating_sub(header.len()).saturating_sub(48);
+        let (out_view, out_tailed) = tail_slice(&self.out, stream_budget);
+        let out_prefix = if out_tailed {
+            "[earlier output omitted; showing tail]\n"
+        } else {
+            ""
+        };
+        let (err_view, err_tailed) = tail_slice(&self.err, stream_budget);
+        let err_prefix = if err_tailed {
+            "[earlier stderr omitted; showing tail]\n"
+        } else {
+            ""
+        };
+
+        let parts = [
+            header,
+            format!(
+                "stdout:\n{out_prefix}{out_view}{}\n",
+                note(self.out_cut, self.out_skipped)
             ),
-            format!("command: {}\n", self.command),
-            format!("stdout:\n{}{}\n", self.out, note(self.out_cut)),
-            format!("stderr:\n{}{}", self.err, note(self.err_cut)),
-        ] {
+            format!(
+                "stderr:\n{err_prefix}{err_view}{}",
+                note(self.err_cut, self.err_skipped)
+            ),
+        ];
+        for part in parts {
             let left = room.saturating_sub(text.len());
             if part.len() <= left {
                 text.push_str(&part);
                 continue;
             }
-            // Append what fits on a character boundary and stop: the rest would be cut anyway.
             let mut at = left.min(part.len());
             while at > 0 && !part.is_char_boundary(at) {
                 at -= 1;
@@ -781,6 +957,10 @@ mod tests {
             out_cut: false,
             err: "e".repeat(500),
             err_cut: false,
+            is_delta: false,
+            out_skipped: 0,
+            err_skipped: 0,
+            total_bytes: 1000,
         };
         let whole = snap.render(usize::MAX / 2);
         assert!(whole.contains("command:"), "{whole}");
@@ -834,5 +1014,78 @@ mod tests {
                 &AllowAll,
             )
             .await;
+    }
+
+    /// `#3255`: repeated `status` / `wait` polls return only incremental output (or a compact
+    /// "no new output" line when idle), and jobs producing past `max_bytes` keep draining without
+    /// `SIGPIPE` so `wait` sees the tail.
+    #[tokio::test]
+    async fn repeated_polls_return_only_incremental_output_and_never_sigpipe() {
+        let table = Arc::new(ProcessTable::new());
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo first-batch; sleep 0.35; echo second-batch"]);
+        let id = table.spawn(cmd, "incremental".into(), 4096, None).unwrap();
+        let r = registry(table.clone(), 4096);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let p1 = r
+            .dispatch(
+                "process",
+                &json!({"action": "status", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(p1.output.contains("first-batch"), "{}", p1.output);
+
+        let p2 = r
+            .dispatch(
+                "process",
+                &json!({"action": "status", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(
+            p2.output.contains("no new output"),
+            "idle repeat poll must not re-dump prior stdout: {}",
+            p2.output
+        );
+        assert!(!p2.output.contains("first-batch"), "{}", p2.output);
+
+        let waited = r
+            .dispatch(
+                "process",
+                &json!({"action": "wait", "id": id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(waited.output.contains("exit code: 0"), "{}", waited.output);
+        assert!(waited.output.contains("second-batch"), "{}", waited.output);
+        assert!(
+            !waited.output.contains("first-batch"),
+            "wait must not re-emit lines already delivered: {}",
+            waited.output
+        );
+
+        // Noisy background job exceeding `max_bytes` must finish with exit 0 and show its tail.
+        let mut big = tokio::process::Command::new("sh");
+        big.args([
+            "-c",
+            "i=1; while [ $i -le 3000 ]; do echo \"row-$i-xxxxxxxxxxxx\"; i=$((i+1)); done; echo BG_TAIL_MARKER",
+        ]);
+        let big_id = table.spawn(big, "big-bg".into(), 2048, None).unwrap();
+        let r_small = registry(table.clone(), 2048);
+        let done = r_small
+            .dispatch(
+                "process",
+                &json!({"action": "wait", "id": big_id}).to_string(),
+                &AllowAll,
+            )
+            .await;
+        assert!(done.output.contains("exit code: 0"), "{}", done.output);
+        assert!(
+            done.output.contains("BG_TAIL_MARKER"),
+            "background job tail must survive past max_bytes: {}",
+            done.output
+        );
     }
 }

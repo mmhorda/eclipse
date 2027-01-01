@@ -7619,8 +7619,12 @@ impl Agent {
                 // fails, or a session recorded before this build, is an empty map and the prune
                 // shortens what it always shortened.
                 let digests = self.store.tool_digests(session_id).unwrap_or_default();
+                let mut prune_cfg = self.prune;
+                if prune_cfg.protect_last_tokens == 0 {
+                    prune_cfg.protect_last_tokens = self.tail_budget();
+                }
                 let (smaller, done) =
-                    crate::prune::prune_with_digests(&history, &self.prune, &wrote, &digests);
+                    crate::prune::prune_with_digests(&history, &prune_cfg, &wrote, &digests);
                 if !done.is_empty() {
                     let replanned =
                         self.plan_request(&system, &smaller, spec_tokens, forced, overflow);

@@ -1668,6 +1668,79 @@ fn sweep_spill(root: &std::path::Path, keep: &std::path::Path) {
     crate::attachments::sweep_files(root, SPILL_KEEP_FILES, SPILL_KEEP_BYTES, keep);
 }
 
+/// Maximum bytes captured per pipe stream on a foreground `shell` call before dropping the pipe
+/// (`#3257`). Kept well above `[tools] max_output_bytes` so normal commands finish without
+/// `SIGPIPE` (`exit code: 141`) and [`truncate_spilling`] writes the complete output to disk while
+/// keeping the inline model-facing slice bounded by `max_output_bytes`.
+pub const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Strip ANSI escape sequences and collapse carriage-return (`\r`) progress-bar redraws while
+/// preserving standard `\r\n` line endings (`#3251`).
+pub fn sanitize_terminal_output(raw: &str) -> String {
+    if !raw.contains('\u{1b}') && !raw.contains('\r') {
+        return raw.to_string();
+    }
+    let stripped = if raw.contains('\u{1b}') {
+        std::borrow::Cow::Owned(crate::compact::strip_ansi(raw))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    if !stripped.contains('\r') {
+        return stripped.into_owned();
+    }
+    let mut out = String::with_capacity(stripped.len());
+    for (idx, raw_line) in stripped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let kept = match line.rfind('\r') {
+            Some(pos) => &line[pos + 1..],
+            None => line,
+        };
+        out.push_str(kept);
+    }
+    out
+}
+
+/// Truncate to `max` bytes keeping both head (30%) and tail (70%), placing `marker` in the middle
+/// (`#3251`). Falls back to [`truncate_with`] when `max` leaves too little room for a split.
+fn truncate_head_tail(s: String, max: usize, marker: &str) -> String {
+    if s.len() <= max {
+        return s;
+    }
+    let Some(room) = max.checked_sub(marker.len()) else {
+        return truncate_with(s, max, marker);
+    };
+    if room < 64 {
+        return truncate_with(s, max, marker);
+    }
+    let mut head_end = (room * 3 / 10).min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if let Some(nl) = s[..head_end].rfind('\n') {
+        if nl >= head_end / 2 {
+            head_end = nl;
+        }
+    }
+    let tail_budget = room.saturating_sub(head_end);
+    let mut tail_start = s.len().saturating_sub(tail_budget).max(head_end);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(nl) = s[tail_start..].find('\n') {
+        if nl < tail_budget / 4 && tail_start + nl < s.len() {
+            tail_start += nl + 1;
+        }
+    }
+    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(marker);
+    out.push_str(&s[tail_start..]);
+    out
+}
+
 /// Truncate to `max` bytes, naming in the cut text the file that holds what was cut (`#2685`).
 ///
 /// The whole pre-cut string is written to `spill` first, so the path the notice names is one that
@@ -1683,7 +1756,7 @@ pub fn truncate_spilling(s: String, max: usize, spill: Option<&Spill>) -> String
     };
     let path = spill.path(&s);
     let note = format!(
-        "\n[output truncated: the whole {} bytes are in {} — read_file opens it]",
+        "\n[output truncated: the whole {} bytes are in {} — read_file opens it]\n",
         s.len(),
         path.display()
     );
@@ -1695,7 +1768,7 @@ pub fn truncate_spilling(s: String, max: usize, spill: Option<&Spill>) -> String
     if spill.write(&s).is_none() {
         return truncate(s, max);
     }
-    truncate_with(s, max, &note)
+    truncate_head_tail(s, max, &note)
 }
 
 /// Cap a tool's own answer at `max` bytes, cutting on a line boundary and noting the cut.
@@ -3075,9 +3148,6 @@ pub(crate) struct Drain {
     /// Set when the pipe was abandoned with more behind it, so the text says it is short.
     cut: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
-    /// Flipped when the reader stops. Held here so [`Drain::eof`] can hand out a copy without
-    /// touching the task, which cannot be borrowed while the `Drain` sits behind a lock.
-    done: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Drain {
@@ -3087,15 +3157,11 @@ impl Drain {
     ) -> Self {
         let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (done, done_rx) = tokio::sync::watch::channel(false);
         let task = {
             let buf = buf.clone();
             let cut = cut.clone();
             tokio::spawn(async move {
                 drain_into(pipe, cap, buf, cut).await;
-                // Last thing the reader does: whoever holds a [`DrainEof`] can now take the
-                // buffer knowing nothing more will be appended to it (`#2382`).
-                let _ = done.send(true);
             })
         };
         Self {
@@ -3103,17 +3169,7 @@ impl Drain {
             cap,
             cut,
             task,
-            done: done_rx,
         }
-    }
-
-    /// A handle that resolves when this reader has stopped — end of pipe, its cap, or an error.
-    ///
-    /// The `JoinHandle` cannot be handed out: it needs `&mut Drain`, and a `Drain` inside the
-    /// process table (`#2382`) can only be reached through that table's lock, which must not be
-    /// held across an `.await`.
-    pub(crate) fn eof(&self) -> DrainEof {
-        DrainEof(self.done.clone())
     }
 
     /// What has been read so far, and whether that is all of it.
@@ -3133,18 +3189,6 @@ impl Drop for Drain {
     /// pipe open would be the one thing `#368` is about.
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-/// Resolves when the reader behind a [`Drain`] has stopped reading (`#2382`).
-#[derive(Clone)]
-pub(crate) struct DrainEof(tokio::sync::watch::Receiver<bool>);
-
-impl DrainEof {
-    pub(crate) async fn eof(&mut self) {
-        // A closed channel is a reader task that is gone, which is also "nothing more will
-        // arrive"; an aborted one, likewise.
-        let _ = self.0.wait_for(|done| *done).await;
     }
 }
 
@@ -3631,13 +3675,17 @@ impl Shell {
             crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
             crate::sandbox::CgroupAttachment::Unavailable(why) => (None, Some(why)),
         };
+        // `#3257`: capture past `self.max_bytes` so normal commands finish without `SIGPIPE`
+        // (`exit code: 141`) and `runtime.rs::truncate_spilling` writes the complete output to disk
+        // while trimming the model-facing inline slice to `tools.max_output_bytes`.
+        let capture_bytes = self.max_bytes.max(MAX_CAPTURE_BYTES);
         let out = match steer {
             // No front steers this run: the ordinary bounded call.
             None => {
                 run_to_completion_with_stdin(
                     cmd,
                     timeout,
-                    self.max_bytes,
+                    capture_bytes,
                     self.kill_grace,
                     cgroup,
                     stdin,
@@ -3646,7 +3694,7 @@ impl Shell {
             }
             Some(steer) => {
                 let started = std::time::Instant::now();
-                let mut running = spawn_with_stdin(cmd, self.max_bytes, cgroup, stdin)?;
+                let mut running = spawn_with_stdin(cmd, capture_bytes, cgroup, stdin)?;
                 let waited = tokio::time::timeout(timeout, async {
                     tokio::select! {
                         biased;
@@ -4238,7 +4286,12 @@ impl Running {
         self.guard.disarm();
         let (out, out_cut) = self.out.take();
         let (err, err_cut) = self.err.take();
-        (out, out_cut, err, err_cut)
+        (
+            sanitize_terminal_output(&out),
+            out_cut,
+            sanitize_terminal_output(&err),
+            err_cut,
+        )
     }
 
     /// The result text every process tool returns, in one spelling.
@@ -4274,6 +4327,8 @@ impl Running {
         }
         let (out, out_cut) = self.out.take();
         let (err, err_cut) = self.err.take();
+        let out = sanitize_terminal_output(&out);
+        let err = sanitize_terminal_output(&err);
         let note = |cut| if cut { "\n[truncated]" } else { "" };
         let held = if stalled {
             "\n[a process the command started still holds its output pipe; this call did not wait \
@@ -5222,6 +5277,61 @@ mod tests {
             whole,
             "the spilled file holds the whole answer, byte for byte"
         );
+        // `#3251`: head+tail truncation keeps both the start and the trailing line.
+        assert!(
+            cut.contains("last line"),
+            "head+tail spill truncation keeps the trailing error/summary line: {cut:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_terminal_output_strips_ansi_and_collapses_progress_bars() {
+        assert_eq!(
+            sanitize_terminal_output("\x1b[31merror:\x1b[0m failed\n10%\r50%\r100% done\n"),
+            "error: failed\n100% done\n"
+        );
+        assert_eq!(
+            sanitize_terminal_output("line1\r\nline2\r\n"),
+            "line1\nline2\n"
+        );
+        assert_eq!(sanitize_terminal_output("plain text"), "plain text");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_does_not_sigpipe_at_inline_cap_and_spills_full_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = Spill {
+            root: dir.path().join("tool-output"),
+            session: "s-capture".into(),
+        };
+        let r = builtin(dir.path(), |c| {
+            c.max_output_bytes = 2048;
+            c.shell_timeout_secs = 10;
+            c.shell_isolate = crate::config::ShellIsolate::Off;
+        });
+        // Print ~80 KB (> 2048 inline cap, < MAX_CAPTURE_BYTES) with a distinctive final line.
+        let cmd = r#"python3 -c 'for i in range(4000): print(f"line-{i:04d}-xxxxxxxxxx"); print("FINAL_SENTINEL")'"#;
+        let out = r
+            .dispatch("shell", &json!({"command": cmd}).to_string(), &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.starts_with("exit code: 0\n"),
+            "command must finish with exit 0 rather than SIGPIPE (141): {:.200}",
+            out.output
+        );
+        assert!(out.output.contains("FINAL_SENTINEL"));
+        let cut = truncate_spilling(out.output.clone(), 2048, Some(&spill));
+        assert!(cut.len() <= 2048, "cut was {} bytes", cut.len());
+        assert!(cut.starts_with("exit code: 0\n"), "{cut:?}");
+        assert!(cut.contains("FINAL_SENTINEL"), "{cut:?}");
+        let named = cut
+            .rsplit("are in ")
+            .next()
+            .and_then(|rest| rest.split(" — ").next())
+            .expect("spill path named");
+        assert_eq!(std::fs::read_to_string(named).unwrap(), out.output);
     }
 
     /// `#2685`: the same call run twice writes one file — the fingerprint keys it — and no cap of 0
