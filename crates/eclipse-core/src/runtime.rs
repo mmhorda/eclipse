@@ -633,17 +633,14 @@ fn budget_note_with_writes(
     write_capable: bool,
     edits: usize,
 ) -> Option<String> {
-    let mut note = budget_note(turn, budget)?;
+    let note = budget_note(turn, budget)?;
     if write_capable && edits == 0 && budget >= 3 {
-        match budget.saturating_sub(turn) {
-            2 => note.push_str(
-                "\n2 turns left and 0 edits made — apply your patch now or summarize why you are blocked.",
-            ),
-            1 => note.push_str(
-                "\n1 turn left and 0 edits made — apply your change now or state plainly why you are blocked.",
-            ),
-            _ => {}
-        }
+        let prefix = match budget.saturating_sub(turn) {
+            2 => "2 turns left and 0 edits made — apply your patch now or summarize why you are blocked.\n",
+            1 => "1 turn left and 0 edits made — apply your change now or state plainly why you are blocked.\n",
+            _ => return Some(note),
+        };
+        return Some(format!("{prefix}{note}"));
     }
     Some(note)
 }
