@@ -118,18 +118,36 @@ fn shape_steps(section: &str) -> Vec<u32> {
     let mut steps = Vec::new();
     for paragraph in section.split("\n\n") {
         let unwrapped = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Strip inline code spans (`` `...` ``) so prose discussing the parser syntax itself
+        // (such as `` `config shape goes to **N**` ``) is not misread as a malformed release claim.
+        let prose = strip_inline_code(&unwrapped);
         // `to_ascii_lowercase` keeps byte offsets, so the match indices below still index this.
-        let lowered = unwrapped.to_ascii_lowercase();
+        let lowered = prose.to_ascii_lowercase();
         for (at, marker) in lowered.match_indices("config shape goes to **") {
             let rest = &lowered[at + marker.len()..];
-            if let Some((number, _)) = rest.split_once("**") {
-                if let Ok(number) = number.trim().parse() {
-                    steps.push(number);
-                }
-            }
+            let (number, _) = rest.split_once("**").unwrap_or_else(|| {
+                panic!("unclosed config shape claim in paragraph: {unwrapped:?}")
+            });
+            let number = number.trim().parse::<u32>().unwrap_or_else(|e| {
+                panic!("non-numeric config shape claim {number:?} in paragraph {unwrapped:?}: {e}")
+            });
+            steps.push(number);
         }
     }
     steps
+}
+
+fn strip_inline_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    for ch in s.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+        } else if !in_code {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// `#1855`: a release commit resolved a merge in `CHANGELOG.md` and committed the markers. Nothing
@@ -549,13 +567,45 @@ fn what_is_next_names_this_release_and_no_shipped_issue() {
     for issue in &shipped {
         let described = paragraphs
             .iter()
-            .find(|p| p.starts_with("**") && p.contains(issue) && !is_retrospective(p));
+            .find(|p| !is_retrospective(p) && contains_issue(p, issue));
         assert!(
             described.is_none(),
-            "`{issue}` has a paragraph of its own in What is next, and it shipped: {:?}",
+            "`{issue}` is still listed in What is next, and it shipped: {:?}",
             described
         );
     }
+}
+
+/// `#3231`: match `#<digits>` on a non-digit boundary so `#162` never false-matches `#1620`.
+fn contains_issue(text: &str, issue: &str) -> bool {
+    for (at, _) in text.match_indices(issue) {
+        let after = &text[at + issue.len()..];
+        let next_is_digit = after.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !next_is_digit {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+#[should_panic(expected = "unclosed config shape claim")]
+fn shape_steps_panics_on_an_unclosed_bold_claim() {
+    let _ = shape_steps("The config shape goes to **41 and keeps going.");
+}
+
+#[test]
+#[should_panic(expected = "non-numeric config shape claim")]
+fn shape_steps_panics_on_a_non_numeric_shape_claim() {
+    let _ = shape_steps("The config shape goes to **v41**.");
+}
+
+#[test]
+fn contains_issue_matches_list_items_and_prose_on_non_digit_boundaries() {
+    assert!(contains_issue("- #1620 follow-up", "#1620"));
+    assert!(contains_issue("Plain prose citing #1620.", "#1620"));
+    assert!(!contains_issue("- #16200 follow-up", "#1620"));
+    assert!(!contains_issue("Plain prose citing #16205.", "#1620"));
 }
 
 /// `#2045`: the recent-releases table starts at the release this build is.

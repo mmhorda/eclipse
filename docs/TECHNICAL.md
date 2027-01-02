@@ -819,8 +819,9 @@ to write exactly one configured file. Every mutation goes through one path: take
 the budget, write `<file>.tmp<pid>` at `0600`, `rename` over the file. A reader therefore never
 sees half a file, two writers serialise, and a crash leaves either the old file or the new one.
 Refusing past the budget returns the current entries, so the caller can prune instead of
-guessing. `memory` is registered `allow`: it writes the agent's state, not the user's data, and
-every change is reported in the transcript.
+guessing. `memory` is registered with `cfg.tools.memory` (`ask` by default, prompting when a write
+carries a verbatim run from a tool result in the same turn): it writes the agent's state, not the
+user's data, and every change is reported in the transcript.
 
 **The dashboard's editor is the second writer, and it is the same writer.** `context_files::editable`
 returns the three files as `Editable` rows and `write_file` writes one; both are public because

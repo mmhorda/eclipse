@@ -186,7 +186,7 @@ async fn tick(fx: &Fixture, state: &mut loops::State, now: i64) -> bool {
         )
         .await;
     let tick = match run {
-        Ok(_) => Tick::Ran(Some(TICK_REPLY.to_string())),
+        Ok(run) => Tick::Ran(Some(run.reply)),
         Err(e) => Tick::Failed(e.to_string()),
     };
     fx.agent
@@ -553,7 +553,7 @@ async fn an_unreadable_until_answer_keeps_the_loop_going_and_is_recorded() {
         .unwrap();
     state.next_due_ms = 120_000;
     assert!(agent.loop_tick_begin(&root, &mut state, 120_000).unwrap());
-    agent
+    let run = agent
         .run_cancellable_with(
             Some("s1"),
             "go",
@@ -565,12 +565,7 @@ async fn an_unreadable_until_answer_keeps_the_loop_going_and_is_recorded() {
         .await
         .unwrap();
     agent
-        .loop_tick_end(
-            &root,
-            &mut state,
-            120_000,
-            Tick::Ran(Some(TICK_REPLY.into())),
-        )
+        .loop_tick_end(&root, &mut state, 120_000, Tick::Ran(Some(run.reply)))
         .await
         .unwrap();
 

@@ -6855,7 +6855,7 @@ fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let shown = stdout(&run(home.path(), &["config", "show"]));
     assert!(shown.contains("# hooks, in run order"), "{shown}");
     assert!(
-        shown.contains("#   1. redact-secrets @ on_outcome"),
+        shown.contains("#   1. redact-secrets @ on_dispatch, on_outcome, on_run_settled"),
         "{shown}"
     );
     // Shipped but off: `config show` names it so the question "why does a new session carry old
@@ -10963,6 +10963,11 @@ fn typing_at_the_startup_banner_submits_rather_than_echoing() {
     );
 
     let (master, slave) = pty();
+    // `#3217`: duplicate the master fd before moving `master` into the reader thread that closes
+    // it on EOF/error, so writing keystrokes from the test thread never races with `close(master)`.
+    // SAFETY: `dup` of a descriptor this test just opened.
+    let writer = unsafe { libc::dup(master) };
+    assert!(writer >= 0, "could not duplicate the pty master");
     let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .env_clear()
         .env("HOME", home.path())
@@ -11026,10 +11031,10 @@ fn typing_at_the_startup_banner_submits_rather_than_echoing() {
         text.contains("starting mcp servers"),
         "the banner never arrived: {text:?}"
     );
-    // SAFETY: writing to the master side of a pty this test owns.
+    // SAFETY: writing to our own duplicated master fd of a pty this test owns.
     unsafe {
         let typed = b"early boot prompt\r";
-        libc::write(master, typed.as_ptr() as *const _, typed.len());
+        libc::write(writer, typed.as_ptr() as *const _, typed.len());
     }
 
     // The turn is submitted: the provider is asked. The MCP server never settles, so this is the
@@ -11045,6 +11050,8 @@ fn typing_at_the_startup_banner_submits_rather_than_echoing() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // SAFETY: `writer` is a duplicate owned solely by this thread.
+    unsafe { libc::close(writer) };
 
     assert!(
         sent.contains("early boot prompt"),
@@ -11613,6 +11620,11 @@ fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
         .unwrap();
     // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
     unsafe { libc::close(slave) };
+    // `#3217`: duplicate the master fd before moving `master` into the reader thread so
+    // `type_keys` never races with the reader's `close(master)`.
+    // SAFETY: `dup` of a descriptor this test owns.
+    let writer = unsafe { libc::dup(master) };
+    assert!(writer >= 0, "could not duplicate the pty master");
 
     let screen = Arc::new(std::sync::Mutex::new(String::new()));
     {
@@ -11651,8 +11663,8 @@ fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
     }
 
     let type_keys = |text: &str| {
-        // SAFETY: one write of the bytes given to a descriptor this thread owns.
-        let n = unsafe { libc::write(master, text.as_ptr() as *const _, text.len()) };
+        // SAFETY: one write of the bytes given to our own duplicate of the pty master fd.
+        let n = unsafe { libc::write(writer, text.as_ptr() as *const _, text.len()) };
         assert_eq!(n, text.len() as isize, "the pty took the keystrokes");
     };
     let wait_for = |want: &str, secs: u64| -> bool {
@@ -11695,6 +11707,8 @@ fn a_model_pick_before_the_first_turn_pins_the_session_and_repaints() {
     let repainted = wait_for("this session only", 6);
     let _ = child.kill();
     let _ = child.wait();
+    // SAFETY: `writer` is a duplicate owned solely by this thread.
+    unsafe { libc::close(writer) };
     let text = screen.lock().unwrap().clone();
 
     assert!(

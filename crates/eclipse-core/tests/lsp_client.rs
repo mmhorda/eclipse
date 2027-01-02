@@ -6,7 +6,7 @@
 //! waits for a diagnostic nobody publishes.
 //!
 //! Every test that needs an interpreter says so and returns when there is no `python3`: skipped
-//! tests print `skipped:` to stderr — but libtest captures that output for a passing test, so a
+//! tests print `skipped:` to stdout — but libtest captures that output for a passing test, so a
 //! green run with no interpreter in it is only distinguishable with `--nocapture` (`#2672`).
 //! CI has `python3`, so the tests really run there.
 

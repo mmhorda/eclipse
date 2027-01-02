@@ -35,11 +35,6 @@ fn shape_keys(text: &str) -> Vec<String> {
             section = name.to_string();
             continue;
         }
-        // `config_version` is not a setting: it is the stamp this test is about, and it lives
-        // above the first table on purpose.
-        if section.is_empty() {
-            continue;
-        }
         let body = trimmed.strip_prefix('#').map(str::trim).unwrap_or(trimmed);
         let Some((name, _)) = body.split_once('=') else {
             continue;
@@ -48,7 +43,17 @@ fn shape_keys(text: &str) -> Vec<String> {
         if name.is_empty() || name.contains(char::is_whitespace) {
             continue;
         }
-        keys.push(format!("{section}.{name}"));
+        // `config_version` is not a setting: it is the stamp this test is about, and it lives
+        // above the first table on purpose (`#3232`: skip only `config_version`, not arbitrary
+        // top-level keys).
+        if section.is_empty() {
+            if name == "config_version" {
+                continue;
+            }
+            keys.push(name.to_string());
+        } else {
+            keys.push(format!("{section}.{name}"));
+        }
     }
     keys.sort();
     keys
@@ -106,4 +111,14 @@ fn every_shape_this_build_can_be_asked_about_still_has_its_list() {
              means, so they are not deleted when a new one is written"
         );
     }
+}
+
+#[test]
+fn top_level_keys_other_than_config_version_are_recorded_in_shape_keys() {
+    let sample = "config_version = 42\nextra_top_level = true\n[provider]\nmodel = \"m\"\n";
+    let keys = shape_keys(sample);
+    assert_eq!(
+        keys,
+        vec!["extra_top_level".to_string(), "provider.model".to_string()]
+    );
 }
