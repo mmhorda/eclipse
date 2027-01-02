@@ -1174,31 +1174,37 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // snapshot it left a new key — or a generated web token — in a `.env` whose config was never
     // installed.
     let previous_dotenv = std::fs::read_to_string(&dotenv).ok();
-    if let Some(key) = &typed_key {
-        config::save_dotenv_var(&dotenv, &key_env, key)
-            .with_context(|| format!("writing {}", dotenv.display()))?;
-    }
-    if let Some(route) = &second {
-        if let (Some(var), Some(key)) = (&route.api_key_env, &route.typed_key) {
-            config::save_dotenv_var(&dotenv, var, key)
+    // `#869`: kept so a config that will not load can be put back.
+    let previous_text = std::fs::read_to_string(config_path).ok();
+    // `#3185`: wrap every `.env` and `config.toml` write so ANY intermediate error rolls back
+    // `.env` (and `config_path`) instead of leaving partial secrets behind.
+    let mut made_token = false;
+    let write_res: Result<()> = (|| {
+        if let Some(key) = &typed_key {
+            config::save_dotenv_var(&dotenv, &key_env, key)
                 .with_context(|| format!("writing {}", dotenv.display()))?;
         }
+        if let Some(route) = &second {
+            if let (Some(var), Some(key)) = (&route.api_key_env, &route.typed_key) {
+                config::save_dotenv_var(&dotenv, var, key)
+                    .with_context(|| format!("writing {}", dotenv.display()))?;
+            }
+        }
+        if !target.overlay() && config::dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").is_none() {
+            let token = eclipse_core::token::generate()?;
+            config::save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", &token)
+                .with_context(|| format!("writing {}", dotenv.display()))?;
+            made_token = true;
+        }
+        config::save_config_text(config_path, &text)
+            .with_context(|| format!("writing {}", config_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        restore_file(&dotenv, previous_dotenv.as_deref());
+        restore_file(config_path, previous_text.as_deref());
+        return Err(e);
     }
-    // The starter config refers to `${ECLIPSE_WEB_AUTH_TOKEN}`, so a missing token makes the
-    // whole config unloadable — "no dashboard" must not mean "eclipse refuses to start". The
-    // token is written either way; the answer only decides what the wizard sets up and says.
-    let mut made_token = false;
-    if !target.overlay() && config::dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").is_none() {
-        let token = eclipse_core::token::generate()?;
-        config::save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", &token)
-            .with_context(|| format!("writing {}", dotenv.display()))?;
-        made_token = true;
-    }
-    // `#869`: kept so a config that will not load can be put back. `parse_text` above proves the
-    // file parses; only a load proves the install still starts.
-    let previous_text = std::fs::read_to_string(config_path).ok();
-    config::save_config_text(config_path, &text)
-        .with_context(|| format!("writing {}", config_path.display()))?;
 
     // Seed the context files (AGENT.md, USER.md, MEMORY.md) in the effective profile's memory
     // directory: an install whose agent cannot say who it is talking to is not finished.

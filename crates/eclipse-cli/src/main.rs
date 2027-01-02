@@ -1300,14 +1300,13 @@ fn markdown_on(pref: Option<bool>, out: Style) -> bool {
 /// the cursor hidden. The first `SIGTERM` now cancels the same flag `^C` does — which is what the
 /// approval prompts poll — and the second leaves at once, putting the terminal back first.
 fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // `#432`: register the `SIGTERM` handler here, before the wait is spawned. `signal()`
-        // installs it before returning, so a `SIGTERM` that lands in the gap before this future is
-        // first polled is caught rather than taking the default action.
-        #[cfg(unix)]
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    // `#432`, `#3181`: register the `SIGTERM` handler here, BEFORE `tokio::spawn`, so a `SIGTERM`
+    // arriving in the gap before the spawned task is first polled is caught rather than taking the
+    // default termination disposition.
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
+    tokio::spawn(async move {
         let fired = {
             let ctrl_c = tokio::signal::ctrl_c();
             tokio::pin!(ctrl_c);
@@ -2213,7 +2212,8 @@ async fn repl(
     // next run. `#2996`'s key `[tools] always_allow` landed in the 0.42.0 release commit, so the
     // set is now filled from the file: what a previous run's `Always` answer recorded is what this
     // run starts with.
-    let already_allows = AlwaysAllows::from_entries(cfg.tools.always_allow.clone());
+    let already_allows = AlwaysAllows::from_entries(cfg.tools.always_allow.clone())
+        .with_config_path_opt(place.write_target(&process_env));
     // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
     // the line that made it. The file's own default is what the process starts with: the key
     // outlives the process, a keypress does not.
@@ -6636,7 +6636,14 @@ async fn real_main() -> Result<()> {
                     } else if allow_all(cli.yes, &cfg) {
                         Gate::Everything
                     } else {
-                        Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
+                        Gate::Terminal(
+                            SessionAllows::new(),
+                            AlwaysAllows::from_entries(cfg.tools.always_allow.clone())
+                                .with_config_path_opt(
+                                    cfg.where_am_i(&process_env, cli.config.as_deref())
+                                        .write_target(&process_env),
+                                ),
+                        )
                     };
                     run_prompt(
                         &agent,
@@ -7282,7 +7289,15 @@ async fn real_main() -> Result<()> {
                 Box::new(AllowAll)
             } else {
                 Box::new(
-                    TtyApprover::new(err_style, SessionAllows::new()).with_cancel(cancel.clone()),
+                    TtyApprover::new(err_style, SessionAllows::new())
+                        .with_always(
+                            AlwaysAllows::from_entries(cfg.tools.always_allow.clone())
+                                .with_config_path_opt(
+                                    cfg.where_am_i(&process_env, cli.config.as_deref())
+                                        .write_target(&process_env),
+                                ),
+                        )
+                        .with_cancel(cancel.clone()),
                 )
             };
             let opts = eclipse_core::runtime::RunOptions {
@@ -7428,7 +7443,14 @@ async fn real_main() -> Result<()> {
                 // (`the_plain_prompt_still_answers_on_a_pipe`). What was wrong is the two ends:
                 // EOF is already answered as undecided rather than "declined", and a pipe that
                 // never closes is a wait with no ceiling — which wants a timeout, not a demotion.
-                Gate::Terminal(SessionAllows::new(), AlwaysAllows::new())
+                Gate::Terminal(
+                    SessionAllows::new(),
+                    AlwaysAllows::from_entries(cfg.tools.always_allow.clone())
+                        .with_config_path_opt(
+                            cfg.where_am_i(&process_env, cli.config.as_deref())
+                                .write_target(&process_env),
+                        ),
+                )
             };
             let prompt_result = run_prompt(
                 &agent,
