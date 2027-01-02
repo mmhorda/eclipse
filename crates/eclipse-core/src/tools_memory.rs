@@ -316,7 +316,7 @@ impl MemoryTool {
     /// A banked `list` puts the bank's count above this (`#1584`): the two layers are separate
     /// stores, and a listing that named only the bank left the identity layer's own entries
     /// unreadable — as well as unpatchable, since `patch` needs the text of the entry to change.
-    fn list_entries(&self) -> Result<String, ToolError> {
+    fn list_entries_uncapped(&self) -> Result<String, ToolError> {
         let fail = |e: crate::Error| ToolError::Failed(e.to_string());
         let entries = self.memory.read().map_err(fail)?;
         if entries.is_empty() {
@@ -333,14 +333,19 @@ impl MemoryTool {
             self.memory.budget(),
             self.memory.path().display()
         );
+        for (i, entry) in entries.iter().enumerate() {
+            out.push_str(&format!("{}. {entry}\n", i + 1));
+        }
+        Ok(out)
+    }
+
+    fn list_entries(&self) -> Result<String, ToolError> {
+        let mut out = self.list_entries_uncapped()?;
         // `#2770`: `self.max_bytes` was documented as the cap on this answer and never read here, so
         // a listing longer than `tools.max_output_bytes` was handed back whole and the registry cut
         // it mid-line with nothing saying the tool had been cut. `cap_lines` is the cap `plan` and
         // `skill_view` hold themselves to: the marker is counted inside the ceiling and the cut
         // lands on a line boundary, because half a `patch`-able entry is an entry misquoted.
-        for (i, entry) in entries.iter().enumerate() {
-            out.push_str(&format!("{}. {entry}\n", i + 1));
-        }
         crate::tools::cap_lines(&mut out, self.max_bytes);
         Ok(out)
     }
@@ -668,13 +673,17 @@ impl MemoryTool {
                     // Both layers, and which is which: the bank is searched, `MEMORY.md` is in
                     // the prompt — so its entries are printed too, or `patch` has no `old` to
                     // name and the model cannot see what it is told it owns (`#1584`).
-                    Ok(format!(
+                    // `#3130`: prepend the bank header *before* `cap_lines` so the combined
+                    // answer stays inside `self.max_bytes`.
+                    let mut out = format!(
                         "{} holds {} fact(s){when}; MEMORY.md is the identity layer, in every \
                          prompt:\n{}",
                         bank.describe(),
                         stats.facts,
-                        self.list_entries()?
-                    ))
+                        self.list_entries_uncapped()?
+                    );
+                    crate::tools::cap_lines(&mut out, self.max_bytes);
+                    Ok(out)
                 }
                 other => Err(ToolError::InvalidArgs(format!(
                     "unknown action {other:?}: use recall, reflect, add, patch, remove or list"
