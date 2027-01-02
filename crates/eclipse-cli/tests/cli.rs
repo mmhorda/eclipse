@@ -49,7 +49,19 @@ fn git_plugin_repo(dir: &std::path::Path, name: &str, version: &str) -> String {
             .expect("git must run in tests");
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
-    format!("git:{}", repo.display())
+    // `#3159`: `Index::parse` refuses local `git:/path` entries, so map a synthetic `https://`
+    // remote to the local test repo directory via `$HOME/.gitconfig` (`insteadOf`) for offline
+    // `git clone` in tests.
+    let home = dir.parent().expect("plugins dir lives under temp HOME");
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[url \"file://{}/\"]\n\tinsteadOf = https://plugins.example.invalid/\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    format!("git:https://plugins.example.invalid/{name}-{version}")
 }
 
 /// `#2713`: a plugin index — one JSON file at a URL, so a plugin can be found, versioned and
