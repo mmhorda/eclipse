@@ -4,6 +4,23 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [0.42.15] — 2027-01-02
+
+Two core token-efficiency and fan-out reliability enhancements (`#3253`, `#3240`), and no config key moved. No shape step happens here; the config shape does not move, and this release ships **42**.
+
+### Active-window `skill_view` deduplication and spill on truncation (`#3253`)
+
+- `SkillViewTool::call_scoped` now deduplicates identical `(name, path)` skill and linked-file loads already visible verbatim in the active request window, returning a short back-reference naming `message #<seq>` without re-injecting up to 32 KiB or busting the KV prefix cache.
+- Editing a skill on disk or compacting/pruning the earlier load out of the active request window automatically invalidates the entry and reloads the full body.
+- Oversized `skill_view` outputs now spill their full rendered text via `Spill` (`state/tool-output/<session>/<fingerprint>.txt`) and name the spill path for `read_file` while staying inside `max_output_bytes` and preserving the `Linked files` section.
+
+### Verifiable `flares` and `delegate` write fan-out (`#3240`)
+
+- `delegate` and `flares` jobs now accept optional workspace-confined, byte-capped `files` (`path` or `path:start-end`) preloaded into the child's initial prompt so write children can patch on turn 1 without spending turns on cold discovery.
+- `RunWrites` tracks both distinct files written and total edit count; `delegate` footers and `flares` report lines now state exact ledger-backed counts (`0 edits` vs `N edits in M file(s)`) instead of relying on child prose.
+- Write-capable capped children approaching their iteration limit with `0` edits receive a concise ephemeral tail budget nudge without mutating the system prompt, and `write: true` flares default to a 10-turn floor (bounded by `total_iterations`).
+- `write: true` flares now wire worktree-scoped LSP write hooks onto `write_file`/`patch` and include worktree-scoped `diagnostics` in `WRITE_TOOLS` (respecting lead `diagnostics`/`shell` deny/disable while keeping `shell`, `execute_code`, `script`, MCP, plugins, and durable tools excluded).
+
 ## [0.42.14] — 2027-01-02
 
 The full audit-0.42.9 sweep plus two live web-dashboard fixes — **90** issues closed across seven merged PRs (`#3260`–`#3266`), covering `eclipse-core`, `eclipse-gateway`, `eclipse-web`, `eclipse-cli`, documentation, skills, and test guards. No config key moved; no shape step happens here; the config shape does not move, and this release ships **42**.
