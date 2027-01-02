@@ -903,6 +903,9 @@ fn display(path: &Path) -> String {
 pub struct Diagnostics {
     root: PathBuf,
     description: String,
+    /// `#3240`: optional explicit build consent for registries that intentionally omit `shell`
+    /// (such as a `write: true` flare worktree), derived from the lead's `shell` policy.
+    consent_override: Option<crate::verify_gate::Consent>,
 }
 
 impl Diagnostics {
@@ -917,7 +920,15 @@ impl Diagnostics {
                 root.display()
             ),
             root,
+            consent_override: None,
         }
+    }
+
+    /// `#3240`: supply the build consent explicitly when `diagnostics` is registered in a
+    /// restricted registry that intentionally omits `shell` (such as a write-capable flare).
+    pub fn with_consent(mut self, consent: crate::verify_gate::Consent) -> Self {
+        self.consent_override = Some(consent);
+        self
     }
 }
 
@@ -964,7 +975,9 @@ impl Tool for Diagnostics {
     }
 
     async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
-        let consent = crate::verify_gate::consent(scope.registry.policy_and_disabled("shell"));
+        let consent = self.consent_override.unwrap_or_else(|| {
+            crate::verify_gate::consent(scope.registry.policy_and_disabled("shell"))
+        });
         self.answer(
             args,
             Some(&scope.run.writes),

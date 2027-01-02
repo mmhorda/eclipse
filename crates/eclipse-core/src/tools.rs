@@ -321,6 +321,8 @@ impl Default for RunWrites {
 #[derive(Debug, Default)]
 struct Writes {
     paths: Vec<PathBuf>,
+    /// Total successful write/patch calls recorded in this run (`#3240`).
+    edits: usize,
     /// The ledger's length when the `diagnostics` tool last answered for it.
     diagnosed: Option<usize>,
 }
@@ -341,6 +343,7 @@ impl RunWrites {
     /// Record a write that has happened, at the path the tool resolved.
     pub fn push(&self, path: PathBuf) {
         let mut inner = self.lock();
+        inner.edits += 1;
         if !inner.paths.contains(&path) {
             inner.paths.push(path);
         }
@@ -354,6 +357,11 @@ impl RunWrites {
 
     pub fn len(&self) -> usize {
         self.lock().paths.len()
+    }
+
+    /// Total write/patch operations recorded in this run (`#3240`).
+    pub fn edits(&self) -> usize {
+        self.lock().edits
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1006,6 +1014,23 @@ impl ToolRegistry {
 
     pub fn lsp_hook(&self) -> crate::lsp::write::Hook {
         self.lsp.get()
+    }
+
+    /// `#3240`: shared LSP write slot for registries that register worktree-scoped write tools
+    /// (`flare_write_registry`).
+    pub(crate) fn lsp_slot(&self) -> crate::lsp::write::Slot {
+        self.lsp.clone()
+    }
+
+    /// `#3240`: whether this registry offers at least one enabled file-writing tool (`write_file`
+    /// or `patch`), used to gate the zero-edit budget nudge on write-capable child runs.
+    pub fn has_write_tools(&self) -> bool {
+        ["write_file", "patch"].iter().any(|name| {
+            matches!(
+                self.policy_and_disabled(name),
+                Some((policy, false)) if policy != Policy::Deny
+            )
+        })
     }
 
     /// A verdict that missed the write's own budget rides on the next tool result (`#1621`).

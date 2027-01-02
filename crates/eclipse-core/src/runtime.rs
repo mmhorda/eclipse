@@ -401,6 +401,11 @@ pub struct RunResult {
     /// Non-empty only when `ended` is `RunEnd::CallerTools`: Eclipse ran none of them, and the
     /// caller answers them.
     pub caller_calls: Vec<crate::message::ToolCall>,
+    /// `#3240`: distinct files written during this run, read from `RunScope::writes`.
+    pub files_written: usize,
+    /// `#3240`: total file write/patch operations recorded during this run, read from
+    /// `RunScope::writes`.
+    pub edits: usize,
 }
 
 /// One route as the agent holds it: the name it answers to, the settings it was built from and
@@ -617,6 +622,30 @@ move it into place, or say plainly what is done and what is not."
         _ => return None,
     };
     Some(note.to_string())
+}
+
+/// `#3240`: append a concise zero-edit nudge to the ephemeral tail budget note when a
+/// write-capable capped run (such as a `delegate` child or `write: true` flare) is approaching
+/// its iteration limit with zero recorded file writes.
+fn budget_note_with_writes(
+    turn: usize,
+    budget: usize,
+    write_capable: bool,
+    edits: usize,
+) -> Option<String> {
+    let mut note = budget_note(turn, budget)?;
+    if write_capable && edits == 0 && budget >= 3 {
+        match budget.saturating_sub(turn) {
+            2 => note.push_str(
+                "\n2 turns left and 0 edits made — apply your patch now or summarize why you are blocked.",
+            ),
+            1 => note.push_str(
+                "\n1 turn left and 0 edits made — apply your change now or state plainly why you are blocked.",
+            ),
+            _ => {}
+        }
+    }
+    Some(note)
 }
 
 /// `#2596`: how many tool calls may pass with no file write and no plan step moved before the run
@@ -6923,6 +6952,8 @@ Rules, and an answer that breaks them is thrown away whole:
                 run.hops = router.hops();
             }
             run.children = scope.children.runs();
+            run.files_written = scope.writes.len();
+            run.edits = scope.writes.edits();
             run
         })
     }
@@ -7584,7 +7615,12 @@ impl Agent {
             // 200–350K-token cache twice, on the two turns a long run can least afford to re-prefill.
             // The prompt stays byte-identical for the whole run; the note rides at the tail instead.
             let system = system.clone();
-            let budget_warning = budget_note(turn, budget);
+            let budget_warning = budget_note_with_writes(
+                turn,
+                budget,
+                self.tools.has_write_tools(),
+                scope.writes.edits(),
+            );
             // `#3067`: `/compress` state is per session now, so what a request is planned against is
             // read for *this* session_id — a `/compress` typed in another conversation is no claim
             // about this one, and it no longer survives a restart of anything but itself.
@@ -8618,6 +8654,8 @@ impl Agent {
                     children: Vec::new(),
                     ended: RunEnd::Completed,
                     caller_calls: Vec::new(),
+                    files_written: 0,
+                    edits: 0,
                 });
             }
 
@@ -8722,6 +8760,8 @@ impl Agent {
                     children: Vec::new(),
                     ended: RunEnd::CallerTools,
                     caller_calls: caller_called,
+                    files_written: 0,
+                    edits: 0,
                 });
             }
             // Approvals are asked one at a time whatever the gate is: two prompts on screen
@@ -9971,6 +10011,8 @@ fn cap_run_result(session_id: &str, ended: RunEnd, reply: String) -> RunResult {
         children: Vec::new(),
         ended,
         caller_calls: Vec::new(),
+        files_written: 0,
+        edits: 0,
     }
 }
 
