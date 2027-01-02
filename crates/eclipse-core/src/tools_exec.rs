@@ -377,17 +377,48 @@ fn shown_code(code: &str) -> String {
 /// JSON, because that is what the call carried: quoting is what keeps `["/data", "-rf"]` from
 /// reading as the single argument `/data -rf`. A list too long for a card is cut, and the item count
 /// stays, so a cut list cannot read as the whole one.
+///
+/// `#3127`: stream into a bounded `fmt::Write` sink so a huge `args` array never allocates its full
+/// serialized JSON string before slicing to `ARGS_ON_CARD`.
 fn shown_args(args: &Value) -> String {
+    struct CappedWriter {
+        out: String,
+        chars: usize,
+        limit: usize,
+        truncated: bool,
+    }
+
+    impl std::fmt::Write for CappedWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for ch in s.chars() {
+                if self.chars == self.limit {
+                    self.truncated = true;
+                    return Err(std::fmt::Error);
+                }
+                self.out.push(ch);
+                self.chars += 1;
+            }
+            Ok(())
+        }
+    }
+
     let listed = match args.get("args") {
         None | Some(Value::Null) => return String::new(),
         Some(Value::Array(items)) if items.is_empty() => return String::new(),
         Some(value) => value,
     };
-    let text = listed.to_string();
+    let mut cap = CappedWriter {
+        out: String::with_capacity(ARGS_ON_CARD.min(256)),
+        chars: 0,
+        limit: ARGS_ON_CARD,
+        truncated: false,
+    };
+    let _ = std::fmt::write(&mut cap, format_args!("{listed}"));
     let items = listed.as_array().map_or(1, Vec::len);
-    match text.char_indices().nth(ARGS_ON_CARD) {
-        Some((at, _)) => format!(" with arguments {} … [{items} item(s)]", &text[..at]),
-        None => format!(" with arguments {text}"),
+    if cap.truncated {
+        format!(" with arguments {} … [{items} item(s)]", cap.out)
+    } else {
+        format!(" with arguments {}", cap.out)
     }
 }
 
@@ -1436,5 +1467,20 @@ print("answer:" + json.dumps(answer))
         assert!(e.contains("over the") && e.contains("`script`"), "{e}");
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{} left behind", left.len());
+    }
+
+    #[test]
+    fn shown_args_caps_huge_argument_lists_without_losing_the_item_count() {
+        let short = shown_args(&json!({"args": ["a", "b"]}));
+        assert_eq!(short, " with arguments [\"a\",\"b\"]");
+        let big = json!({"args": vec!["x".repeat(500); 5]});
+        let shown = shown_args(&big);
+        assert!(shown.ends_with(" … [5 item(s)]"), "{shown}");
+        let prefix = shown
+            .strip_prefix(" with arguments ")
+            .unwrap()
+            .strip_suffix(" … [5 item(s)]")
+            .unwrap();
+        assert_eq!(prefix.chars().count(), ARGS_ON_CARD);
     }
 }

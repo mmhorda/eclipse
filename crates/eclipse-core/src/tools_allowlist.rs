@@ -398,7 +398,10 @@ pub fn always_grants(entries: &[String], tool: &str, command: Option<&str>) -> b
         .iter()
         .any(|entry| match entry.strip_prefix("shell:") {
             Some(program) => {
+                // `#3146`: enforce `check_entry` here too so a hand-edited `[tools] always_allow`
+                // naming an interpreter, launcher or destructive program cannot bypass the gate.
                 tool == "shell"
+                    && check_entry(program).is_none()
                     && !crate::tools::has_shell_syntax(command)
                     && command.split_whitespace().next() == Some(program)
             }
@@ -639,5 +642,21 @@ mod tests {
             "`script` is refused on both sides, whatever a file says"
         );
         assert!(!always_grants(&[], "web_search", None));
+
+        // `#3146`: a hand-edited `shell:<forbidden>` entry must still fail closed.
+        let forbidden = vec![
+            "shell:python3".to_string(),
+            "shell:sh".to_string(),
+            "shell:rm".to_string(),
+            "shell:/usr/bin/python3".to_string(),
+        ];
+        assert!(!always_grants(&forbidden, "shell", Some("python3 -c 1")));
+        assert!(!always_grants(&forbidden, "shell", Some("sh -c ls")));
+        assert!(!always_grants(&forbidden, "shell", Some("rm -rf build")));
+        assert!(!always_grants(
+            &forbidden,
+            "shell",
+            Some("/usr/bin/python3 x.py")
+        ));
     }
 }

@@ -287,7 +287,9 @@ fn raw_chars(messages: &[Message]) -> usize {
     messages
         .iter()
         .map(|m| {
-            m.content.as_deref().map(|c| c.chars().count()).unwrap_or(0)
+            // `#3157`: measure `text_with_pictures()` so attached image labels and `seen`
+            // descriptions are counted the same way `compact` and `haystack` read them.
+            m.text_with_pictures().chars().count()
                 + m.tool_calls
                     .iter()
                     .map(|tc| {

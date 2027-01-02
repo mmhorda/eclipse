@@ -921,7 +921,16 @@ fn inside(root: &Path, rest: &str) -> Option<PathBuf> {
         return None;
     }
     let real = candidate.canonicalize().ok()?;
-    real.starts_with(&real_root).then_some(real)
+    let rel = real.strip_prefix(&real_root).ok()?;
+    // `#3129`: reject dotfiles after symlink canonicalisation too, so `docs/alias.md -> .secret.md`
+    // cannot bypass the `#2771` dotfile filter.
+    if rel.components().any(|c| match c {
+        Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return None;
+    }
+    Some(real)
 }
 
 /// Every file under `root` that `keep` accepts, in a stable order, bounded by [`MAX_FILES`].
@@ -1687,5 +1696,20 @@ mod tests {
             "read {total} bytes past a {MAX_TOTAL_BYTES} budget"
         );
         assert!(leaves.len() < 9, "the pass stopped: {} files", leaves.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_refuses_a_symlink_to_a_dotfile_inside_the_docs_root() {
+        let dir = tree(&[]);
+        let docs = dir.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join(".secret.md"), "# hidden\n").unwrap();
+        std::os::unix::fs::symlink(docs.join(".secret.md"), docs.join("alias.md")).unwrap();
+        let tool = tool_with(dir.path());
+        assert!(
+            tool.resolve("docs/alias.md").is_none(),
+            "symlink to a dotfile must be refused after canonicalisation"
+        );
     }
 }

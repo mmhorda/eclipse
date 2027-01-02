@@ -711,7 +711,7 @@ pub const SHIPPED: &[HookInfo] = &[
     },
     HookInfo {
         name: "redact-secrets",
-        point: "on_outcome",
+        point: "on_dispatch, on_outcome, on_run_settled",
         settings: &["allow"],
         check: check_redact_settings,
     },
@@ -2278,7 +2278,10 @@ mod tests {
             on[0].contains("redact-secrets is on by default") && on[0].contains("recall-sessions"),
             "{on:?}"
         );
-        assert_eq!(on[1], "#   1. redact-secrets @ on_outcome");
+        assert_eq!(
+            on[1],
+            "#   1. redact-secrets @ on_dispatch, on_outcome, on_run_settled"
+        );
         assert_eq!(on[2], "#   - recall-sessions @ on_completion_call (off)");
         // Naming it in `order` turns it on, and the describe line stops saying `(off)`.
         let back_on = describe(&config("[hooks]\norder = [\"recall-sessions\"]\n").hooks);
