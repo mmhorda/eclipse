@@ -149,15 +149,23 @@ fn quoted_len(s: &str, quote: u8) -> Option<usize> {
     None
 }
 
-/// The byte length of a char literal at the head of `s` — `'a'`, `'\n'`, `'\''`, `'\u{1f}'` —
-/// or `None` for anything else that starts with an apostrophe, a lifetime in particular
-/// (`#2857`).
+/// The byte length of a char literal at the head of `s` — `'a'`, `'\n'`, `'\''`, `'\x1b'`,
+/// `'\u{1f}'` — or `None` for anything else that starts with an apostrophe, a lifetime in
+/// particular (`#2857`, `#3218`).
 fn char_literal_len(s: &str) -> Option<usize> {
     let rest = s.strip_prefix('\'')?;
     let body = if let Some(after) = rest.strip_prefix('\\') {
-        // The escape itself: `\u{…}` is a braced run, every other escape is one char.
+        // The escape itself: `\u{…}` is a braced run, `\xNN` is two hex digits, and every other
+        // escape is one char.
         if let Some(hex) = after.strip_prefix("u{") {
             3 + hex.find('}')? + 1
+        } else if let Some(hex) = after.strip_prefix('x') {
+            let bytes = hex.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_hexdigit() && bytes[1].is_ascii_hexdigit() {
+                1 + 1 + 2
+            } else {
+                return None;
+            }
         } else {
             1 + after.chars().next()?.len_utf8()
         }
@@ -227,6 +235,21 @@ fn a_double_slash_inside_a_string_literal_does_not_hide_the_code_after_it() {
         !code.contains("clipboard::"),
         "a real comment survived: {code:?}"
     );
+}
+
+#[test]
+fn hex_escape_char_literals_are_consumed_as_one_literal() {
+    // `#3218`: `'\x1b'` and `'\x27'` used to return `None` from `char_literal_len`, causing
+    // `without_comments` to scan inside the literal (and treat a `'` after `'\x27'` as opening
+    // another literal).
+    assert_eq!(char_literal_len(r"'\x1b'"), Some(6));
+    assert_eq!(char_literal_len(r"'\x27'"), Some(6));
+    assert_eq!(char_literal_len(r"'\xZZ'"), None);
+
+    let src = "let esc = '\\x1b'; let q = '\\x27'; // clipboard::copy\nlet _ = xclip();\n";
+    let code = without_comments(src);
+    assert!(code.contains("xclip()"), "{code:?}");
+    assert!(!code.contains("clipboard::"), "{code:?}");
 }
 
 /// `#2857`: the doc claimed counting depth stopped an *unbalanced* `/*` from eating the rest of
