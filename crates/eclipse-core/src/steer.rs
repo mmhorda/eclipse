@@ -75,14 +75,17 @@ impl Steer {
     /// already stored on disk are prepended ahead of in-memory entries (up to `STEER_CAP`) so
     /// steers pushed before a crash or defer survive into the resumed run.
     pub fn attach_backing(&self, path: PathBuf) {
+        {
+            let mut backing = self.inner.backing.lock().unwrap_or_else(|e| e.into_inner());
+            if backing.as_ref() == Some(&path) {
+                return;
+            }
+            *backing = Some(path.clone());
+        }
         let persisted: Vec<String> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        {
-            let mut backing = self.inner.backing.lock().unwrap_or_else(|e| e.into_inner());
-            *backing = Some(path);
-        }
         let mut queue = self.lock();
         if !persisted.is_empty() {
             let mut merged = VecDeque::with_capacity(STEER_CAP);
