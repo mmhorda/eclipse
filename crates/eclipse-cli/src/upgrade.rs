@@ -104,6 +104,11 @@ pub struct Out {
 
 pub trait Runner {
     fn run(&self, cmd: &Cmd) -> std::io::Result<Out>;
+
+    /// Run `cmd` with an explicit timeout (`#3184`), defaulting to [`Runner::run`] for test fakes.
+    fn run_within(&self, cmd: &Cmd, _timeout: std::time::Duration) -> std::io::Result<Out> {
+        self.run(cmd)
+    }
 }
 
 /// How long a non-streaming child may run before it is killed. A stuck fetch or a stuck
@@ -132,6 +137,18 @@ impl Runner for SystemRunner {
             });
         }
         run_with_timeout(&mut c, COMMAND_TIMEOUT)
+    }
+
+    fn run_within(&self, cmd: &Cmd, timeout: std::time::Duration) -> std::io::Result<Out> {
+        let mut c = Command::new(&cmd.program);
+        c.args(&cmd.args).stdin(Stdio::null());
+        if let Some(dir) = &cmd.dir {
+            c.current_dir(dir);
+        }
+        if cmd.no_prompt {
+            c.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        run_with_timeout(&mut c, timeout)
     }
 }
 
@@ -858,19 +875,29 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     Ok(Verdict::Upgraded)
 }
 
-/// Run the install's own binary with a deadline (`#2830`).
-///
-/// The module's `//!` rule is that every process it starts goes through [`Runner`] and
-/// [`COMMAND_TIMEOUT`]. The three post-swap helpers — `doctor`, `config migrate`, `config docs` —
-/// spawned `std::process::Command` directly, so a child that hung held `eclipse upgrade` for ever.
+/// Run the install's own binary with a deadline through [`Runner`] and null stdin (`#2830`, `#3184`).
+fn run_install_binary_with(
+    runner: &dyn Runner,
+    binary: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Out> {
+    let cmd = Cmd {
+        program: binary.to_string_lossy().into_owned(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        dir: None,
+        stream: false,
+        no_prompt: false,
+    };
+    runner.run_within(&cmd, timeout)
+}
+
 fn run_install_binary(
     binary: &Path,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> std::io::Result<Out> {
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args(args);
-    run_with_timeout(&mut cmd, timeout)
+    run_install_binary_with(&SystemRunner, binary, args, timeout)
 }
 
 /// `#2715`: after the swap, ask whether the install is now *healthy* — and say so.

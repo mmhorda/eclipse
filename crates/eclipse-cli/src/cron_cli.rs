@@ -470,7 +470,7 @@ pub async fn run(
         // A failed run is not only the model path; a run whose log or delivery could not be
         // written is a failed run, and recording "ok" here would show a clean `cron list`
         // and an `"ok": true` for a job that broke its delivery.
-        let failed = failed || !problems.is_empty();
+        let mut failed = failed || !problems.is_empty();
         // `#1967`: `failed` counts jobs, not the sub-steps that failed inside one, so the summary
         // can never report more failures than jobs that ran.
         if failed {
@@ -492,7 +492,16 @@ pub async fn run(
                 if current.schedule == job.schedule {
                     let mut retired = current;
                     retired.enabled = false;
-                    cron::replace_job(root, &retired)?;
+                    // `#3190`: record a retirement error into `problems` instead of propagating
+                    // `?` out of the tick loop before saving `last_finished_ms`/`last_outcome`
+                    // and running remaining due jobs.
+                    if let Err(e) = cron::replace_job(root, &retired) {
+                        problems.push(format!("could not retire `once` job: {e}"));
+                        if !failed {
+                            failed = true;
+                            failures += 1;
+                        }
+                    }
                 }
             }
         }

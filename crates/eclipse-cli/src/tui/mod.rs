@@ -809,10 +809,21 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
 
-    let mut app = App::new(status, &model, &workspace, profile);
-    // `#3061`: one writer for this interface's lifetime. `try_send` on the UI thread, and the drop
-    // below — on every exit path, error ones included — is the flush.
+    // `#3061`, `#3191`: declare the writer's join guard BEFORE `app` and `tool_log`, so reverse
+    // drop order always drops both senders (`app.tool_log` and `tool_log`) and joins the writer
+    // thread on every exit path, early `?` errors included.
+    struct ToolLogFlush(Option<std::thread::JoinHandle<()>>);
+    impl Drop for ToolLogFlush {
+        fn drop(&mut self) {
+            if let Some(writer) = self.0.take() {
+                let _ = writer.join();
+            }
+        }
+    }
     let (tool_log, tool_log_writer) = toollog::spawn();
+    let _tool_log_flush = ToolLogFlush(tool_log_writer);
+
+    let mut app = App::new(status, &model, &workspace, profile);
     app.tool_log = Some(tool_log.clone());
     app.tool_display = tool_display;
     if let Some((dial, control, config, at, display)) = &reasoning {
@@ -882,7 +893,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         handle: handle.clone(),
         tx: tx.clone(),
         agent: Arc::clone(&agent),
-        always: AlwaysAllows::from_entries(always_allow),
+        always: AlwaysAllows::from_entries(always_allow).with_config_path_opt(
+            app.place
+                .as_ref()
+                .and_then(|p| p.write_target(&eclipse_core::config::process_env))
+                .or_else(|| app.config_path.clone()),
+        ),
         allows: SessionAllows::new(),
         sandbox,
         spawner,
@@ -1973,18 +1989,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     drop(terminal);
     drop(guard);
     farewell::print(clear_on_exit, &farewell);
-    // `#3061`: the log's flush. Dropping this side of the channel — and the App's copy — is what
-    // tells the writer there is nothing more coming; the join is what makes "written before the
-    // process leaves" true rather than likely. It runs on every exit path, because this point is
-    // after the loop and before the signal re-raise, and the two are the only ways out.
+    // `#3061`, `#3191`: drop both senders and join the writer before re-raising any terminating
+    // signal (the RAII guard `_tool_log_flush` also joins on any early `?` error path).
     drop(tool_log);
     app.tool_log = None;
-    if let Some(writer) = tool_log_writer {
-        // Nothing else can observe the writer's end: the channel is closed, so this returns as soon
-        // as the queue is empty. A writer thread that panicked is already gone, and the join says so
-        // rather than hanging — the log is best effort and the exit is not.
-        let _ = writer.join();
-    }
+    drop(_tool_log_flush);
     // `#3063`: last, once the terminal is the reader's again and the farewell is printed. A stop
     // that arrived while the interface was up leaves as that signal did, with its status, instead
     // of returning `Ok(())` and exiting 0.

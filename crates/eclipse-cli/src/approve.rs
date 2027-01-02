@@ -108,15 +108,16 @@ impl SessionAllows {
 /// [`eclipse_core::tools_allowlist::always_grants`], so a `shell` grant answers one program and
 /// never the shell.
 ///
-/// **Where these are stored is the config key `[tools] always_allow`, and that key is owed to the
-/// release commit** (a new key moves `CONFIG_VERSION`, and `tests/docs_claims.rs` requires the
-/// newest versioned CHANGELOG section to name the shape a build ships, so the key, the bump, the
-/// `starter-vN.keys` fixture and the changelog section all land in that one commit together).
-/// This type is the seam it plugs into: the commit that adds the key calls
-/// [`AlwaysAllows::from_entries`] with what the file holds and writes through [`Self::record`],
-/// and nothing else here has to change.
+/// Durable `[tools] always_allow` grants loaded from config and persisted back on `Allow always`
+/// (`#2996`, `#3182`).
 #[derive(Clone, Default)]
-pub struct AlwaysAllows(Arc<Mutex<Vec<String>>>);
+pub struct AlwaysAllows(Arc<Mutex<AlwaysState>>);
+
+#[derive(Default)]
+struct AlwaysState {
+    entries: Vec<String>,
+    config_path: Option<std::path::PathBuf>,
+}
 
 impl AlwaysAllows {
     /// Nothing granted yet: what a config with no `[tools] always_allow` means.
@@ -124,14 +125,35 @@ impl AlwaysAllows {
         Self::from_entries(Vec::new())
     }
 
-    /// The grants a config file holds — the release commit's one new call site.
+    /// The grants a config file holds.
     pub fn from_entries(entries: Vec<String>) -> Self {
-        Self(Arc::new(Mutex::new(entries)))
+        Self(Arc::new(Mutex::new(AlwaysState {
+            entries,
+            config_path: None,
+        })))
+    }
+
+    /// Attach the config file path so [`Self::record`] persists new entries to
+    /// `[tools] always_allow` (`#3182`).
+    pub fn with_config_path(self, path: std::path::PathBuf) -> Self {
+        if let Ok(mut state) = self.0.lock() {
+            state.config_path = Some(path);
+        }
+        self
+    }
+
+    /// Optional variant of [`Self::with_config_path`].
+    pub fn with_config_path_opt(self, path: Option<std::path::PathBuf>) -> Self {
+        if let Some(p) = path {
+            self.with_config_path(p)
+        } else {
+            self
+        }
     }
 
     /// Every entry recorded so far, for the note that names the key it was written to.
     pub fn entries(&self) -> Vec<String> {
-        self.0.lock().map(|e| e.clone()).unwrap_or_default()
+        self.0.lock().map(|s| s.entries.clone()).unwrap_or_default()
     }
 
     /// Whether a durable grant already answers this call — the read the two cards make before they
@@ -139,25 +161,46 @@ impl AlwaysAllows {
     pub fn contains(&self, tool: &str, command: Option<&str>) -> bool {
         self.0
             .lock()
-            .map(|e| eclipse_core::tools_allowlist::always_grants(&e, tool, command))
+            .map(|s| eclipse_core::tools_allowlist::always_grants(&s.entries, tool, command))
             .unwrap_or(false)
     }
 
-    /// Record one `Always` answer, or say why it cannot be recorded (`#2996`).
-    ///
-    /// The refusal is the point: an `Always` on `shell python3 x.py` is not stored, and the person
-    /// is told why in the words `shell_allowlist`'s own validator uses. Nothing is written to
-    /// `shell_allowlist` by any of this — that key flips `shell` into deny-everything-else mode and
-    /// disables `script` and `execute_code`, so a card must never turn it on.
+    /// Record one `Always` answer, persisting to `[tools] always_allow` when a config path is
+    /// configured (`#2996`, `#3182`), or say why it cannot be recorded.
     pub fn record(&self, tool: &str, command: Option<&str>) -> Result<String, String> {
         let entry = eclipse_core::tools_allowlist::always_entry(tool, command)?;
-        if let Ok(mut entries) = self.0.lock() {
-            if !entries.contains(&entry) {
-                entries.push(entry.clone());
+        let (snapshot, path) = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.entries.contains(&entry) {
+                state.entries.push(entry.clone());
             }
+            (state.entries.clone(), state.config_path.clone())
+        };
+        if let Some(path) = path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let rendered = format_toml_string_array(&snapshot);
+            let updated =
+                eclipse_core::config::toml_set_value(&text, "tools", "always_allow", &rendered);
+            eclipse_core::config::save_config_text(&path, &updated).map_err(|e| {
+                format!(
+                    "remembered `{entry}` for this process, but could not persist to {}: {e}",
+                    path.display()
+                )
+            })?;
         }
         Ok(entry)
     }
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}")))
+        .collect();
+    format!("[{}]", inner.join(", "))
 }
 
 /// The command a `Pending` carries, when the tool is `shell` (`#2996`).
