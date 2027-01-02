@@ -4,6 +4,38 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [0.42.14] — 2027-01-02
+
+The full audit-0.42.9 sweep plus two live web-dashboard fixes — **90** issues closed across seven merged PRs (`#3260`–`#3266`), covering `eclipse-core`, `eclipse-gateway`, `eclipse-web`, `eclipse-cli`, documentation, skills, and test guards. No config key moved; no shape step happens here; the config shape does not move, and this release ships **42**.
+
+### Docs, skills, hooks, and test guards (`#3213`, `#3217`, `#3218`, `#3219`, `#3220`, `#3221`, `#3229`, `#3230`, `#3231`, `#3232`, `#3233`, `#3234`, `#3235`, `#3236`)
+
+Merged in `#3260`: aligned `docs/TECHNICAL.md`, `docs/USER.md`, `docs/TODO.md`, and bundled skills (`eclipse-operations`, `code-review`) with current tree facts (`CONFIG_VERSION`, `LoopHook`, `AlwaysAllows`, provider profiles, and gateway limits); wired `docs_claims` to reject malformed shape claims and enforce `TODO.md` retrospective coverage; fixed `hooks::run_shell` child reaping, `loops` tests, and `lsp_client` / `native_terminal` / `cli` test guards.
+
+### Core tools, HTTP safety, cancellation, atomic writes, and allowlists (`#3124`, `#3127`, `#3128`, `#3129`, `#3130`, `#3131`, `#3132`, `#3133`, `#3143`, `#3144`, `#3146`)
+
+Merged in `#3261`: hardened `tools_script`, `tools_exec`, `tools_cron`, `tools_docs`, `tools_memory`, `tools_browser`, `http`, `cancel`, `atomic`, and `tools_allowlist` — tightening argument/path validation, SSRF/redirect and URL redaction checks, atomic write cleanup, cancel flag propagation, and shell allowlist matching.
+
+### Core judge, route health, provider, session, compaction, changes, doctor, and verify (`#3147`, `#3148`, `#3149`, `#3150`, `#3154`, `#3155`, `#3156`, `#3157`, `#3158`, `#3196`, `#3198`)
+
+Merged in `#3262`: repaired route health tracking and failover, provider header/error redaction, session SQLite query and migration invariants, compaction verification, change diff tracking, `doctor` diagnostics, and `verify` process-group cleanup.
+
+### Core plugins, OAuth, LSP, audio, markdown, cron, notices, steer, and worktree (`#3159`, `#3160`, `#3161`, `#3164`, `#3165`, `#3199`, `#3200`, `#3201`, `#3203`, `#3205`, `#3209`, `#3210`, `#3211`, `#3212`, `#3214`, `#3215`)
+
+Merged in `#3263`: validated plugin index origins and `[[channel]]` names/policies, enforced OAuth `state` on refused callbacks, included channels in `declares_only_profiles`, deduplicated `lsp` `shutdown_all` clients and empty extensions, tightened WAV PCM byte ceilings and `ftyp` media sniffing, eliminated quadratic cloning in `md::table_row`, validated `cron::replace_job` and scrubbed `Monitor::Script` environments, normalized/validated `Notice` titles and workspace-relative `Link::Path`, persisted queued steers across restarts/defers in `Steer`, and guarded `worktree` branch deletion on failed `worktree add`.
+
+### Gateway API streaming and Telegram adapter (`#3166`, `#3167`, `#3168`, `#3169`, `#3170`, `#3171`, `#3178`, `#3179`, `#3180`)
+
+Merged in `#3264`: hardened `/v1/chat/completions` streaming cancellation, error/usage accounting, and shutdown handling, and fixed Telegram approval/continue card token lifecycles, Markdown escaping, verdict classification, and reply routing.
+
+### Web server routes and dashboard UI (`#3111`, `#3112`, `#3172`, `#3173`, `#3174`, `#3175`, `#3176`, `#3177`, `#3222`, `#3223`, `#3224`, `#3225`, `#3226`, `#3227`, `#3228`)
+
+Merged in `#3265`: pinned transcript scroll on steer send and avoided duplicate echoed steer bubbles on settle (`#3111`, `#3112`), tightened web auth/SSE/route bounds and error handling (`#3172`–`#3177`), and repaired dashboard DOM, modal, tool card, and keyboard state defects (`#3222`–`#3228`).
+
+### CLI, setup, upgrade, cron, status, and TUI (`#3181`, `#3182`, `#3183`, `#3184`, `#3185`, `#3186`, `#3187`, `#3188`, `#3189`, `#3190`, `#3191`, `#3192`, `#3193`, `#3194`)
+
+Merged in `#3266`: hoisted SIGTERM registration before spawning the interrupt watcher, persisted `AlwaysAllows::record` to `[tools] always_allow` across all CLI/REPL/TUI entrypoints, routed `upgrade` helper invocations through `Runner::run_within` with null stdin, rolled back `.env` and config files on failed `setup`, surfaced `aux` spend and stripped URL userinfo in `status`, redacted `base_url` in `provider_report`, enforced non-Unix timeouts in `scripts_cli`, preserved cron tick loops on `replace_job` errors, flushed the TUI tool log writer via an RAII drop guard, logged `CANCELLED` call states, guarded closed question channels, and capped tool log fields with overflow warnings.
+
 ## [0.42.13] — 2027-01-01
 
 A seven-issue token-efficiency and output-handling release (`#3251`, `#3252`, `#3254`, `#3255`, `#3256`, `#3257`, `#3204`, merged in `#3258`), and no config key moved. No shape step happens here; the config shape does not move, and this release ships **42**.
