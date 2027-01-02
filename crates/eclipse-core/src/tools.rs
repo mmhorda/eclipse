@@ -132,6 +132,163 @@ pub struct RunScope {
     /// tool asks "what did this run write", and the only honest answer is the list the verify gate
     /// already judges — a second copy, or a reconstruction from session history, is a second truth.
     pub writes: RunWrites,
+    /// `#3253`: the session's tool-output spill directory, so tools that cap their own answer
+    /// (`skill_view`) can still write the full text to disk and name the path in the cut notice.
+    pub spill: Option<Spill>,
+    /// `#3253`: skills already loaded verbatim in the active request window, keyed by
+    /// `(name, path)` so repeated `skill_view` calls return a short back-reference instead of
+    /// re-injecting up to 32 KiB.
+    pub loaded_skills: LoadedSkills,
+}
+
+/// Marker embedded in a deduplicated `skill_view` back-reference (`#3253`).
+pub const SKILL_ALREADY_LOADED_MARKER: &str = " — already loaded verbatim at message #";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoadedSkill {
+    seq: u64,
+    full_fingerprint: Option<u64>,
+    displayed_fingerprint: u64,
+}
+
+/// Active-window index of verbatim `skill_view` loads for the current run (`#3253`).
+///
+/// Rebuilt from the assembled request window before tool dispatch so compaction and pruning
+/// automatically invalidate entries that are no longer visible to the model.
+#[derive(Debug, Default)]
+pub struct LoadedSkills {
+    inner: std::sync::Mutex<std::collections::HashMap<(String, Option<String>), LoadedSkill>>,
+}
+
+impl LoadedSkills {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a verbatim skill load directly (primarily for scoped unit tests).
+    pub fn record(&self, name: &str, path: Option<&str>, full_fingerprint: u64, seq: u64) {
+        let mut inner = self.lock();
+        inner.insert(
+            (name.to_string(), path.map(str::to_string)),
+            LoadedSkill {
+                seq,
+                full_fingerprint: Some(full_fingerprint),
+                displayed_fingerprint: full_fingerprint,
+            },
+        );
+    }
+
+    /// Rebuild the index strictly from the messages currently present in the active request window.
+    pub fn sync_from_messages(&self, messages: &[crate::message::Message]) {
+        let mut calls: std::collections::HashMap<&str, (String, Option<String>)> =
+            std::collections::HashMap::new();
+        let mut next: std::collections::HashMap<(String, Option<String>), LoadedSkill> =
+            std::collections::HashMap::new();
+        for msg in messages {
+            match msg.role {
+                crate::message::Role::Assistant => {
+                    for tc in &msg.tool_calls {
+                        if tc.function.name != "skill_view" {
+                            continue;
+                        }
+                        let Ok(args) = serde_json::from_str::<Value>(&tc.function.arguments) else {
+                            continue;
+                        };
+                        let Some(name) = args.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let path = args
+                            .get("path")
+                            .filter(|v| !v.is_null())
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        calls.insert(tc.id.as_str(), (name.to_string(), path));
+                    }
+                }
+                crate::message::Role::Tool => {
+                    let (Some(call_id), Some(seq), Some(text)) =
+                        (msg.tool_call_id.as_deref(), msg.seq, msg.content.as_deref())
+                    else {
+                        continue;
+                    };
+                    let Some(key) = calls.get(call_id) else {
+                        continue;
+                    };
+                    if !text.starts_with("# skill: ") || text.contains(SKILL_ALREADY_LOADED_MARKER)
+                    {
+                        continue;
+                    }
+                    let displayed_fingerprint = crate::memory_bank::fingerprint(text);
+                    let full_fingerprint = extract_spill_fingerprint(text).or_else(|| {
+                        if text.contains(TRUNCATION_MARKER) {
+                            None
+                        } else {
+                            Some(displayed_fingerprint)
+                        }
+                    });
+                    next.insert(
+                        key.clone(),
+                        LoadedSkill {
+                            seq,
+                            full_fingerprint,
+                            displayed_fingerprint,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        *self.lock() = next;
+    }
+
+    /// Look up an already-loaded skill whose active-window content matches the current on-disk
+    /// rendering. Returns the visible message `#seq` when unchanged.
+    pub fn find(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        full_fingerprint: u64,
+        displayed_fingerprint: u64,
+    ) -> Option<u64> {
+        let inner = self.lock();
+        let entry = inner.get(&(name.to_string(), path.map(str::to_string)))?;
+        match entry.full_fingerprint {
+            Some(prev) if prev == full_fingerprint => Some(entry.seq),
+            Some(_) => None,
+            None if entry.displayed_fingerprint == displayed_fingerprint => Some(entry.seq),
+            None => None,
+        }
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(String, Option<String>), LoadedSkill>>
+    {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Recover the 64-bit content fingerprint from a spill notice written by [`Spill::path`].
+fn extract_spill_fingerprint(text: &str) -> Option<u64> {
+    const PREFIX: &str = "[output truncated: the whole ";
+    const MID: &str = " bytes are in ";
+    const SUFFIX: &str = " — read_file opens it]";
+    let start = text.find(PREFIX)?;
+    let rest = &text[start + PREFIX.len()..];
+    let mid = rest.find(MID)?;
+    let after_mid = &rest[mid + MID.len()..];
+    let end = after_mid.find(SUFFIX)?;
+    let path_str = &after_mid[..end];
+    let file_name = path_str.rsplit(['/', '\\']).next()?;
+    let hex = file_name.strip_suffix(".txt")?;
+    if hex.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// The run's write ledger.
@@ -235,7 +392,15 @@ impl RunScope {
             turn_results: Arc::default(),
             writes: RunWrites::new(),
             steer: None,
+            spill: None,
+            loaded_skills: LoadedSkills::new(),
         }
+    }
+
+    /// `#3253`: attach the session's tool-output spill directory to this run scope.
+    pub fn with_spill(mut self, spill: Option<Spill>) -> Self {
+        self.spill = spill;
+        self
     }
 
     /// The same scope, carrying the run's cancellation flag.
@@ -281,6 +446,22 @@ pub struct CallScope<'a> {
     pub call_id: Option<&'a str>,
     /// `#1639`: what this call was granted, and who paid for it.
     pub authority: Authority<'a>,
+}
+
+impl<'a> CallScope<'a> {
+    /// `#3253`: check whether `(name, path)` is already loaded verbatim in the active request
+    /// window with matching content fingerprint.
+    pub fn find_loaded_skill(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        full_fingerprint: u64,
+        displayed_fingerprint: u64,
+    ) -> Option<u64> {
+        self.run
+            .loaded_skills
+            .find(name, path, full_fingerprint, displayed_fingerprint)
+    }
 }
 
 /// What a call may do without asking again, and by whose leave (`#1639`).
