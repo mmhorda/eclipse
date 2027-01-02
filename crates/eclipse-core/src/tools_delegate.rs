@@ -350,8 +350,10 @@ pub(crate) fn edits_summary(edits: usize, files: usize) -> String {
     format!("{edits} {edit_word} in {files} {file_word}")
 }
 
+type FileSlice<'a> = (&'a str, Option<(usize, usize)>);
+
 /// Parse an optional `path` or `path:start-end` / `path:line` specifier (1-indexed inclusive).
-fn parse_file_spec(spec: &str) -> Result<(&str, Option<(usize, usize)>), ToolError> {
+fn parse_file_spec(spec: &str) -> Result<FileSlice<'_>, ToolError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(ToolError::InvalidArgs(
