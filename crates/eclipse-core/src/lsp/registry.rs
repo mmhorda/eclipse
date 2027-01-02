@@ -325,15 +325,21 @@ impl Registry {
     }
 
     /// Stop every client. For the end of a run that spawned one.
+    ///
+    /// `#3199`: acquire `self.gate` before draining (matching `reap_idle`) and deduplicate shared
+    /// multi-root `Arc<Client>` entries by `Arc::ptr_eq` so each server shuts down once.
     pub async fn shutdown_all(&self) {
-        let clients: Vec<Arc<Client>> = self
-            .clients
-            .lock()
-            .await
-            .drain()
-            .map(|(_, client)| client)
-            .collect();
-        self.last_used.lock().await.clear();
+        let clients: Vec<Arc<Client>> = {
+            let _gate = self.gate.lock().await;
+            let mut unique: Vec<Arc<Client>> = Vec::new();
+            for (_, client) in self.clients.lock().await.drain() {
+                if !unique.iter().any(|existing| Arc::ptr_eq(existing, &client)) {
+                    unique.push(client);
+                }
+            }
+            self.last_used.lock().await.clear();
+            unique
+        };
         for client in clients {
             client.shutdown().await;
         }

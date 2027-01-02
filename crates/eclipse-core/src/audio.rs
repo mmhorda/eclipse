@@ -423,10 +423,25 @@ pub fn mime_for(filename: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
-/// The largest number of bytes one second of a speech recording can take: 512 kbit/s, above
-/// Opus at 256k and above MP3 at 320k. Used only to bound an audio file whose duration cannot be
-/// read, where every byte estimate is an upper bound on the truth (`#863`).
+/// The largest number of bytes one second of a compressed speech recording can take: 512 kbit/s,
+/// above Opus at 256k and above MP3 at 320k (`#863`, `#1872`). Enforced unconditionally before
+/// `duration_seconds` so a spoofed header cannot smuggle a huge compressed file past `max_seconds`.
 const BYTES_PER_SECOND_CEILING: u64 = 512_000 / 8;
+
+/// Uncompressed PCM WAV ceiling (`#3201`): 48 kHz × 32-bit × 2 channels = 384,000 B/s. Normal
+/// uncompressed PCM WAVs (e.g. 44.1 kHz 16-bit mono = 88,200 B/s, 48 kHz 16-bit stereo =
+/// 192,000 B/s, 48 kHz 24-bit stereo = 288,000 B/s) exceed the 512 kbit/s compressed ceiling even
+/// when well under `max_seconds`, while forged 25 MiB payloads claiming 1 s under 60 s (`#1872`)
+/// are still caught.
+const PCM_BYTES_PER_SECOND_CEILING: u64 = 384_000;
+
+fn is_wav_container(bytes: &[u8]) -> bool {
+    (bytes.len() >= 12
+        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE")
+        || (bytes.len() >= 16
+            && &bytes[..16] == b"riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00")
+}
 
 /// Check size and duration caps before uploading any bytes to a transcription endpoint.
 pub fn check_upload_caps(
@@ -447,17 +462,26 @@ pub fn check_upload_caps(
             bytes.len()
         ));
     }
-    // `#1872`: the byte ceiling used to be the `else` arm of the duration check, so a container that
-    // parsed at all was believed absolutely — and every duration here is a header the sender wrote.
-    // A 25 MiB file claiming one second passed. Size bounds duration from above without trusting the
-    // file, so the ceiling runs first and unconditionally; the duration check stays as the tighter,
-    // friendlier error when the header is believable.
-    let ceiling = max_seconds.saturating_mul(BYTES_PER_SECOND_CEILING);
+    // `#1872`, `#3201`: size bounds duration from above without trusting the container header.
+    // Uncompressed WAV containers use the PCM ceiling so 44.1/48 kHz WAVs under `max_seconds` are
+    // not rejected ahead of `duration_seconds`.
+    let wav = is_wav_container(bytes);
+    let per_sec = if wav {
+        PCM_BYTES_PER_SECOND_CEILING
+    } else {
+        BYTES_PER_SECOND_CEILING
+    };
+    let ceiling = max_seconds.saturating_mul(per_sec);
     if bytes.len() as u64 > ceiling {
+        let advice = if wav {
+            "Trim or split it."
+        } else {
+            "Convert it to WAV or split it."
+        };
         return Err(format!(
             "`{name}` is {} bytes — over the size that `[audio] max_seconds` ({max_seconds}s) could \
              hold even at the highest bitrate a recording uses ({ceiling} bytes), so it is refused \
-             before upload. Convert it to WAV or split it.",
+             before upload. {advice}",
             bytes.len()
         ));
     }
@@ -999,6 +1023,15 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
         return of("MP3", "audio/mpeg");
     }
     None
+}
+
+/// Whether `bytes` opens with an ISO Base Media File Format (`ftyp`) box (`#3203`).
+///
+/// Distinguishes a short `isom`/`mp42` clip whose `moov` box is absent from truly headerless bytes
+/// (so `transcribe` does not reject it as non-audio and `speak_audio` does not mislabel it as raw
+/// PCM).
+pub(crate) fn is_iso_bmff(bytes: &[u8]) -> bool {
+    bytes.len() > 11 && &bytes[4..8] == b"ftyp"
 }
 
 /// The container name alone, for the tool that reports what it wrote.

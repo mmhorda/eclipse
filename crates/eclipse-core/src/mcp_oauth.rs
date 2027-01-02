@@ -574,6 +574,7 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> 
 /// socket gets a read timeout, because `accept()` does not inherit the listener's non-blocking flag.
 async fn wait_for_callback(
     listener: &std::net::TcpListener,
+    expected_state: &str,
     wait: Duration,
 ) -> Result<(String, String), String> {
     listener
@@ -605,11 +606,13 @@ async fn wait_for_callback(
                         answer(&mut stream, "200 OK", DONE_PAGE);
                         return Ok((code, state));
                     }
-                    Callback::Refused(why) => {
+                    Callback::Refused { why, state }
+                        if state.as_deref() == Some(expected_state) =>
+                    {
                         answer(&mut stream, "200 OK", DONE_PAGE);
                         return Err(why);
                     }
-                    Callback::NotOurs => {
+                    Callback::Refused { .. } | Callback::NotOurs => {
                         strays += 1;
                         answer(&mut stream, "404 Not Found", NOT_HERE_PAGE);
                         if strays >= MAX_STRAYS {
@@ -675,8 +678,9 @@ fn read_request_head(stream: &mut std::net::TcpStream) -> Result<String, String>
 enum Callback {
     /// The authorization redirect, carrying our code and state.
     Code { code: String, state: String },
-    /// The redirect came back with the server's refusal — the flow is over.
-    Refused(String),
+    /// The redirect came back with the server's refusal — only ends the flow when `state` matches
+    /// the flow's minted state (`#3164`).
+    Refused { why: String, state: Option<String> },
     /// Anything else: a favicon, a probe, a client that said nothing.
     NotOurs,
 }
@@ -689,7 +693,11 @@ fn parse_callback(head: &str) -> Callback {
     };
     let params = parse_query(query);
     if let Some(error) = params.get("error") {
-        return Callback::Refused(format!("the server refused the sign-in: {error}"));
+        let state = params.get("state").filter(|s| !s.is_empty()).cloned();
+        return Callback::Refused {
+            why: format!("the server refused the sign-in: {error}"),
+            state,
+        };
     }
     let code = params.get("code").filter(|c| !c.is_empty());
     let state = params.get("state").filter(|s| !s.is_empty());
@@ -1020,7 +1028,7 @@ async fn authorize_async(req: Authorize<'_>) -> Result<TokenFile, String> {
         resource = percent_encode(&meta.resource),
     );
     (req.on_url)(&auth_url);
-    let (code, got_state) = wait_for_callback(&listener, req.wait).await?;
+    let (code, got_state) = wait_for_callback(&listener, &state, req.wait).await?;
     if got_state != state {
         return Err(
             "the callback carried a state this flow did not mint — it was not for us, and the \
@@ -1244,7 +1252,13 @@ mod tests {
         let refused = "GET /callback?error=access_denied&state=ST-1 HTTP/1.1\r\n\r\n";
         assert!(matches!(
             parse_callback(refused),
-            Callback::Refused(why) if why.contains("access_denied")
+            Callback::Refused { why, state }
+                if why.contains("access_denied") && state.as_deref() == Some("ST-1")
+        ));
+        let refused_no_state = "GET /callback?error=access_denied HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            parse_callback(refused_no_state),
+            Callback::Refused { state: None, .. }
         ));
     }
 

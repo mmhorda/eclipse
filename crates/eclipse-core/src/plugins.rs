@@ -358,6 +358,10 @@ pub struct ChannelDef {
     /// Names copied from the agent's environment into the process's (nothing else is).
     #[serde(default)]
     pub env: Vec<String>,
+    /// `#3160`: `deny` disables this channel; otherwise the plugin/channel must be trusted in
+    /// `[plugins] trust` before `ask_channel` will spawn its command.
+    #[serde(default)]
+    pub policy: Option<Policy>,
 }
 
 fn current_api() -> u32 {
@@ -1342,6 +1346,7 @@ fn declares_only_profiles(manifest: &Manifest) -> bool {
         && manifest.prompts.is_empty()
         && manifest.hooks.is_empty()
         && manifest.mcp.is_empty()
+        && manifest.channels.is_empty()
 }
 
 /// Discover and load plugins from `dirs`, in order: the first plugin with a given name wins
@@ -1358,6 +1363,7 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
     };
     let mut loaded: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut seen_channels: std::collections::HashSet<String> = std::collections::HashSet::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -1408,9 +1414,8 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                         kept.push(def.clone());
                     }
                     plugin.manifest.hooks = kept;
-                    // `#3066`: a channel with no command is the same silent no-op a hook without
-                    // one is — the lane would load, be registered, and answer nothing — so it is
-                    // refused here and named, rather than discovered when a message arrives.
+                    // `#3066`, `#3161`: validate channel names (identifier chars, not reserved
+                    // native adapter names, no duplicates) and non-empty command at load time.
                     let mut kept_channels = Vec::with_capacity(plugin.manifest.channels.len());
                     for def in &plugin.manifest.channels {
                         if def.command.iter().all(|part| part.trim().is_empty()) {
@@ -1420,10 +1425,36 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                             ));
                             continue;
                         }
-                        if def.name.trim().is_empty() {
+                        let ch_name = def.name.trim();
+                        if ch_name.is_empty() {
                             out.problems.push(format!(
                                 "plugin `{}`: a [[channel]] entry has an empty `name`",
                                 plugin.name
+                            ));
+                            continue;
+                        }
+                        if !ch_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        {
+                            out.problems.push(format!(
+                                "plugin `{}`: channel {:?}: name may only contain ASCII letters, digits, `-` and `_`",
+                                plugin.name, def.name
+                            ));
+                            continue;
+                        }
+                        if ch_name.eq_ignore_ascii_case("telegram") {
+                            out.problems.push(format!(
+                                "plugin `{}`: channel {:?}: name is reserved for a native adapter",
+                                plugin.name, def.name
+                            ));
+                            continue;
+                        }
+                        let key = ch_name.to_ascii_lowercase();
+                        if !seen_channels.insert(key) {
+                            out.problems.push(format!(
+                                "plugin `{}`: channel {:?}: duplicate channel name",
+                                plugin.name, def.name
                             ));
                             continue;
                         }
@@ -2019,6 +2050,21 @@ impl Plugins {
             return Err(format!(
                 "channel `{channel}` in plugin `{}` has no `command`",
                 lane.plugin
+            ));
+        }
+        // `#3160`: enforce manifest `policy` and `[plugins] trust` before spawning a channel
+        // process, matching the trust model documented on `ChannelDef` and `channel.rs`.
+        if lane.def.policy == Some(Policy::Deny) {
+            return Err(format!(
+                "channel `{channel}` in plugin `{}` is disabled (`policy = \"deny\"`)",
+                lane.plugin
+            ));
+        }
+        if !self.trusts(&lane.plugin, &lane.name) {
+            return Err(format!(
+                "channel `{channel}` in plugin `{}` is not trusted — add `{}` or `{}:{}` to \
+                 `[plugins] trust` to allow it",
+                lane.plugin, lane.plugin, lane.plugin, lane.name
             ));
         }
         let cwd = match lane.def.cwd {
@@ -2647,7 +2693,8 @@ mod tests {
              [[channel]]\nname = \"signal\"\ncommand = [\"sh\", \"chan.sh\"]\n\
              cwd = \"plugin\"\n",
         );
-        let loaded = load(&[tmp.path().join("plugins")], &["lane".into()]);
+        let loaded = load(&[tmp.path().join("plugins")], &["lane".into()])
+            .with_config_mcp(&trusting("lane"));
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         let lanes = loaded.channels();
         assert_eq!(lanes.len(), 1, "one channel, named by its manifest");
@@ -2684,7 +2731,8 @@ mod tests {
              [[channel]]\nname = \"quietlane\"\ncommand = [\"sh\", \"quiet.sh\"]\n\
              cwd = \"plugin\"\n",
         );
-        let loaded = load(&[tmp.path().join("plugins")], &["quiet".into()]);
+        let loaded = load(&[tmp.path().join("plugins")], &["quiet".into()])
+            .with_config_mcp(&trusting("quiet"));
         let inbound = crate::channel::Inbound {
             chat: "c1".into(),
             from: "u1".into(),

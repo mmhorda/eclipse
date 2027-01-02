@@ -136,18 +136,33 @@ impl Index {
                         entry.name
                     ));
                 }
-                // `#2810`: an index is a file somebody else wrote — the module's own `WARN` says
-                // so — and `source` is what `plugins install` hands to `parse_origin`. A local
-                // path there means a remote index picking a directory on *this* machine, and an
-                // arbitrary URL is an origin nobody asked for. Only a `git:` source is installable
-                // from an index; a path is for a person tying out a plugin they have, which is the
-                // command line's business rather than an index entry's.
-                if !v.source.trim().starts_with("git:") {
+                // `#2810`, `#3159`: an index is a file somebody else wrote — the module's own
+                // `WARN` says so — and `source` is what `plugins install` hands to `parse_origin`.
+                // Validate through `parse_origin` here and reject local paths (`git:/...`) as well
+                // as non-git origins, unauthenticated schemes, and git option injection.
+                let trimmed = v.source.trim();
+                if !trimmed.starts_with("git:") {
                     return Err(format!(
                         "index entry `{}` version `{}` has a `source` that is not a `git:` URL: \
                          an index may only point at a repository, never at a path on this machine",
                         entry.name, v.version
                     ));
+                }
+                let origin = crate::skills_install::parse_origin(trimmed).map_err(|e| {
+                    format!(
+                        "index entry `{}` version `{}` has an invalid `source` ({trimmed:?}): {e}",
+                        entry.name, v.version
+                    )
+                })?;
+                match origin {
+                    crate::skills_install::Origin::Git { url, .. } if !url.starts_with('/') => {}
+                    _ => {
+                        return Err(format!(
+                            "index entry `{}` version `{}` has a `source` that is not a remote `git:` URL: \
+                             an index may only point at a remote repository, never at a path on this machine",
+                            entry.name, v.version
+                        ));
+                    }
                 }
             }
         }

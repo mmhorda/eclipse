@@ -19,6 +19,7 @@
 //! dropped is worse than one refused.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// How many steered messages one run will hold before it refuses the next one.
@@ -38,6 +39,9 @@ pub struct Steer {
 #[derive(Debug, Default)]
 struct Inner {
     queue: Mutex<VecDeque<String>>,
+    /// `#3214`: optional sidecar file persisting queued steers across crashes, restarts, and
+    /// approval defers until `drain()` consumes them into the transcript.
+    backing: Mutex<Option<PathBuf>>,
     /// Wakes a tool call that is waiting for a steer while it runs (`#2378`). A message pushed
     /// while a foreground command is blocked is a soft interrupt: the command stops and the
     /// message joins the conversation at the next iteration boundary instead of waiting for the
@@ -57,6 +61,63 @@ pub enum SteerPush {
 impl Steer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a steer queue backed by `path`, loading any unconsumed steers persisted on disk
+    /// (`#3214`).
+    pub fn with_backing(path: PathBuf) -> Self {
+        let steer = Self::new();
+        steer.attach_backing(path);
+        steer
+    }
+
+    /// Attach a sidecar persistence path to an existing queue (`#3214`). Any unconsumed steers
+    /// already stored on disk are prepended ahead of in-memory entries (up to `STEER_CAP`) so
+    /// steers pushed before a crash or defer survive into the resumed run.
+    pub fn attach_backing(&self, path: PathBuf) {
+        {
+            let mut backing = self.inner.backing.lock().unwrap_or_else(|e| e.into_inner());
+            if backing.as_ref() == Some(&path) {
+                return;
+            }
+            *backing = Some(path.clone());
+        }
+        let persisted: Vec<String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut queue = self.lock();
+        if !persisted.is_empty() {
+            let mut merged = VecDeque::with_capacity(STEER_CAP);
+            for item in persisted.into_iter().chain(queue.drain(..)) {
+                if merged.len() >= STEER_CAP {
+                    break;
+                }
+                merged.push_back(item);
+            }
+            *queue = merged;
+        }
+        self.persist_locked(&queue);
+    }
+
+    fn persist_locked(&self, queue: &VecDeque<String>) {
+        let path = self
+            .inner
+            .backing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(path) = path else {
+            return;
+        };
+        if queue.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let items: Vec<&String> = queue.iter().collect();
+        if let Ok(json) = serde_json::to_string(&items) {
+            let _ = crate::atomic::write_file_atomically(&path, &json);
+        }
     }
 
     /// Hold `text` for the run's next boundary.
@@ -85,6 +146,7 @@ impl Steer {
         }
         let pending = {
             queue.push_back(text.to_string());
+            self.persist_locked(&queue);
             queue.len()
         };
         drop(queue);
@@ -112,7 +174,9 @@ impl Steer {
     /// takes is gone, so the same words cannot reach a second request.
     pub fn drain(&self) -> Vec<String> {
         let mut queue = self.lock();
-        queue.drain(..).collect()
+        let out: Vec<String> = queue.drain(..).collect();
+        self.persist_locked(&queue);
+        out
     }
 
     /// Everything waiting, oldest first, without taking it.
@@ -141,6 +205,7 @@ impl Steer {
         let mut queue = self.lock();
         let dropped = queue.len();
         queue.clear();
+        self.persist_locked(&queue);
         dropped
     }
 
@@ -161,6 +226,7 @@ impl Steer {
         match queue.iter().position(|held| held == text) {
             Some(at) => {
                 queue.remove(at);
+                self.persist_locked(&queue);
                 true
             }
             None => false,
@@ -304,5 +370,34 @@ mod tests {
         steer.push("  check the tests  ");
         assert!(steer.remove("check the tests\n"));
         assert!(steer.is_empty());
+    }
+
+    #[test]
+    fn backed_steer_persists_queued_messages_across_restarts_until_drained() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.steer.json");
+        {
+            let steer = Steer::with_backing(path.clone());
+            assert_eq!(
+                steer.push("first correction"),
+                SteerPush::Queued { pending: 1 }
+            );
+            assert_eq!(
+                steer.push("second correction"),
+                SteerPush::Queued { pending: 2 }
+            );
+            assert!(path.is_file(), "backing file persists queued steers");
+        }
+        let resumed = Steer::new();
+        resumed.attach_backing(path.clone());
+        assert_eq!(
+            resumed.waiting(),
+            vec!["first correction", "second correction"]
+        );
+        assert_eq!(
+            resumed.drain(),
+            vec!["first correction", "second correction"]
+        );
+        assert!(!path.exists(), "backing file removed once queue is drained");
     }
 }

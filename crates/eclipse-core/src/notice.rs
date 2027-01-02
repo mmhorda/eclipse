@@ -62,6 +62,9 @@ pub const SOURCE_TURN: &str = "turn";
 /// characters: enough for a sentence that names what happened and where, not enough for a page.
 pub const BODY_CAP: usize = 240;
 
+/// `#3211`: how much of a notice's `title` is kept — one short line across every surface.
+pub const TITLE_CAP: usize = 120;
+
 /// `#2853`: a body is one line of at most `limit` characters. Whitespace — newlines included —
 /// collapses to one space, and a body past the cap is cut on a character boundary with an ellipsis,
 /// so no surface has to guess where the text ends.
@@ -79,7 +82,7 @@ fn one_line(body: String, limit: usize) -> String {
 pub const SOURCE_UPGRADE: &str = "upgrade";
 
 /// One notice: what happened, how bad it is, and where to go.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Notice {
     /// Stable identity, and the dedupe key. Two notices with one id are one notice: the second
     /// raises `count` and moves `at_ms` instead of adding a row.
@@ -108,6 +111,46 @@ pub struct Notice {
     pub count: u32,
 }
 
+impl<'de> Deserialize<'de> for Notice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawNotice {
+            id: String,
+            severity: Severity,
+            source: Source,
+            title: String,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            link: Option<Link>,
+            at_ms: u64,
+            #[serde(default)]
+            ack_ms: Option<u64>,
+            #[serde(default = "one")]
+            count: u32,
+        }
+        let raw = RawNotice::deserialize(deserializer)?;
+        if let Some(Link::Path { ref path }) = raw.link {
+            if !Link::is_valid_workspace_path(path) {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid workspace-relative notice link path: {path:?}"
+                )));
+            }
+        }
+        Ok(Notice {
+            id: raw.id,
+            severity: raw.severity,
+            source: raw.source,
+            title: one_line(raw.title, TITLE_CAP),
+            body: one_line(raw.body, BODY_CAP),
+            link: raw.link,
+            at_ms: raw.at_ms,
+            ack_ms: raw.ack_ms,
+            count: raw.count,
+        })
+    }
+}
+
 fn one() -> u32 {
     1
 }
@@ -125,7 +168,7 @@ impl Notice {
             id: id.into(),
             severity,
             source: source.into(),
-            title: title.into(),
+            title: one_line(title.into(), TITLE_CAP),
             body: String::new(),
             link: None,
             at_ms,
@@ -145,6 +188,13 @@ impl Notice {
     }
 
     pub fn with_link(mut self, link: Link) -> Self {
+        // `#3212`: reject non-workspace-relative paths (absolute, traversal, URI schemes).
+        if let Link::Path { ref path } = link {
+            if !Link::is_valid_workspace_path(path) {
+                self.link = None;
+                return self;
+            }
+        }
         self.link = Some(link);
         self
     }
@@ -199,6 +249,28 @@ pub enum Link {
 }
 
 impl Link {
+    /// `#3212`: validate that a `Link::Path` is a safe workspace-relative path (no leading `/` or
+    /// `\`, no `..` traversal component, no `:` scheme/drive prefix, and no control chars).
+    pub fn is_valid_workspace_path(path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains(':')
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return false;
+        }
+        !std::path::Path::new(trimmed).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    }
+
     /// The value a surface routes on.
     pub fn target(&self) -> &str {
         match self {
@@ -526,5 +598,48 @@ mod tests {
         assert_eq!(back.count, 1);
         assert_eq!(back.ack_ms, None);
         assert_eq!(back.headline(), "t");
+    }
+
+    #[test]
+    fn title_and_body_are_normalized_and_invalid_path_links_rejected() {
+        let long_title = format!("line1\nline2 {}", "x".repeat(200));
+        let notice = Notice::new("id", Severity::Warn, "p", long_title, 1);
+        assert!(!notice.title.contains('\n'));
+        assert!(notice.title.chars().count() <= TITLE_CAP);
+
+        let raw = serde_json::json!({
+            "id": "n1",
+            "severity": "info",
+            "source": "plugin",
+            "title": "hello\nworld",
+            "body": format!("a\nb {}", "z".repeat(400)),
+            "at_ms": 10
+        });
+        let de: Notice = serde_json::from_value(raw).unwrap();
+        assert_eq!(de.title, "hello world");
+        assert!(!de.body.contains('\n'));
+        assert!(de.body.chars().count() <= BODY_CAP);
+
+        for bad in ["javascript:alert(1)", "../../etc/passwd", "/etc/passwd"] {
+            let n = Notice::new("id", Severity::Info, "p", "t", 1)
+                .with_link(Link::Path { path: bad.into() });
+            assert!(n.link.is_none(), "with_link must reject {bad:?}");
+            let bad_json = serde_json::json!({
+                "id": "n1",
+                "severity": "info",
+                "source": "plugin",
+                "title": "t",
+                "link": {"kind": "path", "path": bad},
+                "at_ms": 10
+            });
+            assert!(
+                serde_json::from_value::<Notice>(bad_json).is_err(),
+                "Deserialize must reject {bad:?}"
+            );
+        }
+        let ok_link = Notice::new("id", Severity::Info, "p", "t", 1).with_link(Link::Path {
+            path: "docs/README.md".into(),
+        });
+        assert!(ok_link.link.is_some());
     }
 }
