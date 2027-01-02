@@ -26,6 +26,9 @@ pub struct CronTool {
 
 impl CronTool {
     pub fn new(root: PathBuf, workspace: PathBuf) -> Self {
+        // `#3131`: `confine()` expects a canonical workspace root; canonicalize here (falling back
+        // if the directory does not exist yet).
+        let workspace = std::fs::canonicalize(&workspace).unwrap_or(workspace);
         Self {
             root,
             workspace,
@@ -124,7 +127,8 @@ fn in_workspace(workspace: &Path, key: &str, requested: &str) -> Result<String, 
             workspace.display()
         )));
     }
-    crate::tools::confine(workspace, requested)
+    let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    crate::tools::confine(&canonical_ws, requested)
         .map(|checked| checked.to_string_lossy().into_owned())
         .map_err(|e| match e {
             ToolError::Failed(why) => ToolError::InvalidArgs(format!("`{key}` {why}")),
@@ -205,6 +209,14 @@ just this conversation."
                 "schema": {
                     "type": "object",
                     "description": "For add: a JSON schema the reply must be shaped like. It goes into the request as `response_format`, and a reply that is not a JSON document fails the job — useful when something downstream parses the log."
+                },
+                "max_iterations": {
+                    "type": "integer",
+                    "description": "For add: optional turn ceiling for this job instead of the default `[agent] max_iterations`."
+                },
+                "session": {
+                    "type": "string",
+                    "description": "For add: optional existing session id or name to resume on each tick instead of starting a fresh session."
                 }
             },
             "required": ["action"]
@@ -278,6 +290,14 @@ just this conversation."
                             line.push_str(&format!("; {key} {v}"));
                         }
                     }
+                }
+                if let Some(session) = args["session"].as_str().map(str::trim) {
+                    if !session.is_empty() {
+                        line.push_str(&format!("; session {session:?}"));
+                    }
+                }
+                if let Some(max_iterations) = args["max_iterations"].as_u64() {
+                    line.push_str(&format!("; max_iterations {max_iterations}"));
                 }
                 match args["skills"].as_array() {
                     Some(skills) if !skills.is_empty() => {
@@ -942,5 +962,57 @@ mod tests {
         );
         assert!(cron::load(&root).unwrap().is_empty(), "nothing was written");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_card_and_schema_include_session_and_max_iterations() {
+        let (t, root) = tool();
+        let props = &t.parameters()["properties"];
+        assert!(props.get("session").is_some(), "schema declares session");
+        assert!(
+            props.get("max_iterations").is_some(),
+            "schema declares max_iterations"
+        );
+        let card = t.describe_call(&json!({
+            "action": "add",
+            "name": "nightly",
+            "schedule": "daily 02:00",
+            "prompt": "check",
+            "session": "ops-thread\nsecond-line",
+            "max_iterations": 12
+        }));
+        assert!(!card.contains('\n'), "card stays single-line: {card}");
+        assert!(
+            card.contains("session \"ops-thread\\nsecond-line\""),
+            "{card}"
+        );
+        assert!(card.contains("max_iterations 12"), "{card}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cron_tool_accepts_paths_inside_a_symlinked_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_ws = tmp.path().join("real-ws");
+        std::fs::create_dir_all(real_ws.join("sub")).unwrap();
+        let link_ws = tmp.path().join("link-ws");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+        let root = tmp.path().join("eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let t = CronTool::new(root.clone(), link_ws);
+        let out = t
+            .call(json!({
+                "action": "add",
+                "name": "symjob",
+                "schedule": "hourly",
+                "prompt": "go",
+                "workdir": "sub",
+                "deliver": "sub/out.md"
+            }))
+            .await
+            .expect("symlinked workspace should confine valid relative paths");
+        assert!(out.contains("symjob"), "{out}");
     }
 }

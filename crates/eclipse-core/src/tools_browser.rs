@@ -288,20 +288,52 @@ impl Endpoint {
         Ok((address, response))
     }
 
+    /// Read a response body in chunks up to `limit` bytes, returning `(text, exceeded)` so neither
+    /// `get_json` nor `post_json` ever buffers an unbounded response on the heap (`#3133`).
+    async fn read_text_capped(
+        raw: &str,
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<(String, bool), String> {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut over = false;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                let take = limit.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                over = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), over))
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value, String> {
+        const MAX_JSON_BYTES: usize = 1024 * 1024;
+        const MAX_ERR_BYTES: usize = 4096;
         let (raw, response) = self.send(reqwest::Method::GET, path, None, None).await?;
         let status = response.status();
-        // `#2049`: a body error is a `reqwest::Error` too, and it carries the address it was
-        // reading — so it is quoted through `quiet`, not verbatim.
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?;
+        let limit = if status.is_success() {
+            MAX_JSON_BYTES
+        } else {
+            MAX_ERR_BYTES
+        };
+        let (body, over) = Self::read_text_capped(&raw, response, limit).await?;
         if !status.is_success() {
             return Err(format!(
                 "{raw} answered {status} — {}. A container that is up but not debugging answers \
                  like this; the endpoint has to be the port that speaks the browser's protocol.",
                 clip(&body, 200)
+            ));
+        }
+        if over {
+            return Err(format!(
+                "{raw}: the JSON answer is larger than the {MAX_JSON_BYTES} bytes this call reads"
             ));
         }
         serde_json::from_str(&body).map_err(|e| {
@@ -311,6 +343,8 @@ impl Endpoint {
 
     /// One `POST` with a JSON body — camoufox's shape for every verb but a screenshot.
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        const MAX_JSON_BYTES: usize = 1024 * 1024;
+        const MAX_ERR_BYTES: usize = 4096;
         let payload = serde_json::to_vec(body)
             .map_err(|e| format!("{}: {e}", crate::http::shown(&self.http(path))))?;
         let (raw, response) = self
@@ -322,12 +356,14 @@ impl Endpoint {
             )
             .await?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| format!("{raw}: {}", crate::http::quiet(&e.to_string())))?;
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let limit = if status.is_success() {
+            MAX_JSON_BYTES
+        } else {
+            MAX_ERR_BYTES
+        };
+        let (text, over) = Self::read_text_capped(&raw, response, limit).await?;
         if !status.is_success() {
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             // A container states its refusals as JSON with the sentence in `error` (camoufox
             // answers `422 {error, retryable, code, recovery}`); quoting that field is what keeps a
             // model from reading a body of JSON at all.
@@ -338,6 +374,12 @@ impl Endpoint {
                 .unwrap_or_else(|| clip(&text, 200));
             return Err(format!("{raw} answered {status} — {said}"));
         }
+        if over {
+            return Err(format!(
+                "{raw}: the JSON answer is larger than the {MAX_JSON_BYTES} bytes this call reads"
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if parsed.is_null() {
             return Err(format!("{raw} did not answer JSON: {}", clip(&text, 200)));
         }
@@ -2328,5 +2370,36 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert_eq!(description, "The address to open: http or https");
+    }
+
+    #[tokio::test]
+    async fn get_json_and_post_json_reject_oversized_responses() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let payload = format!("{{\"pad\":\"{}\"}}", "a".repeat(1024 * 1024 + 512));
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(payload.as_bytes());
+            }
+        });
+        let ep = Endpoint {
+            base: format!("http://{addr}"),
+            token: None,
+            timeout: Duration::from_secs(5),
+        };
+        let err_get = ep.get_json("/json/version").await.unwrap_err();
+        assert!(err_get.contains("larger than"), "{err_get}");
+        let err_post = ep.post_json("/tabs", &json!({})).await.unwrap_err();
+        assert!(err_post.contains("larger than"), "{err_post}");
+        let _ = handle.join();
     }
 }

@@ -19,8 +19,8 @@ each hunk **in its file**, because a diff hides the context that decides whether
 whether an error is already handled above, whether a lock is held, whether the branch is reachable.
 
 ```bash
-git diff --stat origin/develop...HEAD
-git diff origin/develop...HEAD -- path/to/file
+git diff --stat origin/main...HEAD
+git diff origin/main...HEAD -- path/to/file
 ```
 
 Then read the callers of anything whose signature or behaviour changed. A renamed parameter is a
