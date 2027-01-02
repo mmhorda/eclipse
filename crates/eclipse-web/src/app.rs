@@ -430,11 +430,11 @@ impl TickedRun {
         // `#3087`: the per-call registry comes from here, so the run and this row are handed the
         // same one — a registry built inside the run is a map no `×` on a card can reach.
         let calls = eclipse_core::cancel::CallCancels::new();
-        // One id per tick, from the same counter the chat routes take theirs from: two ticks of
-        // one session overlap only when they are on different sessions, but the row is keyed by id
-        // and a repeated key would replace a live handle.
+        // `#3172`: mint a hex run id (matching chat runs) so `POST /api/runs/:id/{cancel,calls/:call_id/cancel,steer,steer/remove}`
+        // accept the `run_id` returned by `POST /api/sessions/:id/resume` without `400 invalid run id`.
         let serial = state.approvals.next_run.fetch_add(1, Ordering::Relaxed);
-        let token = format!("tick-{serial}");
+        let token =
+            eclipse_core::token::random_hex(16).unwrap_or_else(|_| format!("{serial:016x}"));
         state
             .cancels
             .lock()
@@ -1567,6 +1567,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/runs/:id/cancel", post(cancel_run))
         // `#3087`: stop one call inside a run that carries on — the `×` on a tool card.
         .route("/api/runs/:id/calls/:call_id/cancel", post(cancel_call))
+        .route(
+            "/api/sessions/:id/calls/:call_id/cancel",
+            post(cancel_session_call),
+        )
         .route("/api/runs/:id/steer", post(steer_run))
         // `#1633`: take one queued message back. A separate route rather than a word on the one
         // above, because the two requests mean different things — one adds words the run will read,
@@ -5046,10 +5050,16 @@ async fn get_session(
                     // than the rule. `#3087`: and the cancelled column beside it — always a real
                     // answer from the store, so a cancelled call never reads as a success.
                     let mark = marks.get(id).copied();
-                    // `#3087`: the column when it says yes, and `None` when it says no — that is
-                    // the fallback for a row written before the column existed, where the sentence
-                    // the cancel path writes is the only record left.
-                    let stopped = cancelled.contains(id).then_some(true);
+                    // `#3087`, `#3175`: pass `Some(true)` when `cancelled = 1`, `Some(false)` when
+                    // an explicit `tool_outcomes` row exists with `cancelled = 0`, and `None` only
+                    // for legacy rows written before `tool_outcomes` existed.
+                    let stopped = if cancelled.contains(id) {
+                        Some(true)
+                    } else if mark.is_some() {
+                        Some(false)
+                    } else {
+                        None
+                    };
                     results.entry(id).or_insert((text, mark, stopped));
                 }
             }
@@ -5773,9 +5783,10 @@ struct BulkOutcome {
 /// answer is one row per id with what happened, because a rail of ticks that says only "done"
 /// after half the ids were refused is a rail that lies about what it did.
 ///
-/// The HTTP status is the best of the outcomes: `200` when nothing was refused, `409` when at
-/// least one session was held by a run, `400` when nothing at all went through. A page that reads
-/// only the status still learns that *something* did not happen.
+/// The HTTP status reflects the combined outcome: `200` when nothing was refused, `409` when at
+/// least one session was held by a run, `207 Multi-Status` when some succeeded and others were
+/// refused without conflict, and `400` when nothing at all went through. A page that reads only
+/// the status still learns that *something* did not happen.
 async fn bulk_sessions(State(st): State<Shared>, Json(body): Json<BulkBody>) -> Response {
     if body.ids.is_empty() {
         return error(StatusCode::BAD_REQUEST, "no sessions named").into_response();
@@ -5928,7 +5939,9 @@ async fn bulk_sessions(State(st): State<Shared>, Json(body): Json<BulkBody>) -> 
     } else if refused_conflict {
         StatusCode::CONFLICT
     } else {
-        StatusCode::OK
+        // `#3177`: partial failure without conflict reports `207 Multi-Status` so status-only
+        // readers learn that some IDs were refused while `r.ok` remains true for the UI.
+        StatusCode::MULTI_STATUS
     };
     let body = json!({
         "act": act,
@@ -9682,11 +9695,21 @@ async fn cancel_call(
     if !session.is_empty() {
         let store = st.store.clone();
         let parked = call_id.clone();
-        let cleared = blocking(move || store.clear_call(&session, &parked).unwrap_or(0))
-            .await
-            .unwrap_or(0);
-        if cleared > 0 {
-            return Json(json!({ "cancelled": true, "parked": cleared })).into_response();
+        match blocking(move || store.clear_call(&session, &parked)).await {
+            Some(Ok(cleared)) if cleared > 0 => {
+                return Json(json!({ "cancelled": true, "parked": cleared })).into_response();
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            None => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the store did not answer",
+                )
+                .into_response();
+            }
         }
     }
     error(
@@ -9694,6 +9717,37 @@ async fn cancel_call(
         "no such call in that run (it has already settled, or this run never made it)",
     )
     .into_response()
+}
+
+/// `POST /api/sessions/:id/calls/:call_id/cancel` (`#3174`): clear a call parked at the approval
+/// gate directly by session id even after the deferring run has exited `st.cancels`.
+async fn cancel_session_call(
+    State(st): State<Shared>,
+    Path((id, call_id)): Path<(String, String)>,
+) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    if call_id.is_empty() || call_id.len() > 200 {
+        return error(StatusCode::BAD_REQUEST, "invalid call id").into_response();
+    }
+    let store = st.store.clone();
+    let session = id.clone();
+    let parked = call_id.clone();
+    match blocking(move || store.clear_call(&session, &parked)).await {
+        Some(Ok(cleared)) if cleared > 0 => {
+            Json(json!({ "cancelled": true, "parked": cleared })).into_response()
+        }
+        Some(Ok(_)) => {
+            error(StatusCode::NOT_FOUND, "no such parked call in that session").into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
 }
 
 /// `POST /api/runs/:id/cancel` stops a chat run. The id is the `run_id` from the `session`
@@ -10787,6 +10841,10 @@ impl RenderCtx {
                         .and_then(|parts| parts.get(key).cloned())
                         .unwrap_or(serde_json::Value::Null)
                 };
+                // `#3176`: compute the outcome once and gate `"file"` on `Outcome::Ok`, matching
+                // `get_session`, so cancelled or refused calls with `is_error: false` never attach
+                // a downloadable file link on the live SSE frame.
+                let state = calls::outcome(&output, Some(is_error), None);
                 let mut body = json!({
                     "call_id": call_id,
                     "name": name,
@@ -10801,7 +10859,7 @@ impl RenderCtx {
                     // `#3087`: `None` for the third input, so a cancelled call reads as cancelled
                     // off the sentence the loop wrote — the same rule the reload uses, and the one
                     // function decides both (`calls::outcome`).
-                    "state": calls::outcome(&output, Some(is_error), None).as_str(),
+                    "state": state.as_str(),
                     // `#1179`: what the tool did, counted — the same string the lane prints
                     // under the call, so the two surfaces cannot describe one result twice.
                     "verdict": eclipse_core::present::verdict(&name, &output, is_error),
@@ -10815,13 +10873,8 @@ impl RenderCtx {
                         &output,
                         checkpoints.as_deref(),
                     ),
-                    // `#812`: the file this call produced, when it produced one and the call
-                    // worked. A failed write offers nothing: "here is your file" over a
-                    // refusal is a lie told with confidence.
-                    // `#1033`: a tool that *names* the file it wrote (`speak` writes
-                    // `speech-ab12.mp3` and says so) delivers it as surely as a `write_file`
-                    // whose argument was the path.
-                    "file": if is_error {
+                    // `#812`, `#3176`: the file this call produced, only when `state == Outcome::Ok`.
+                    "file": if state != calls::Outcome::Ok {
                         None
                     } else {
                         files
@@ -11277,9 +11330,34 @@ async fn resume_session(
         .into_response();
     }
     // The resumed turn is a real run: registered so `/stop`, the cancel route and the session's
-    // live-run lookup all reach it, exactly as a chat run is (`#775`'s guard, same reason).
+    // live-run lookup all reach it, exactly as a chat run is (`#775`'s guard, `#3173`).
     let (guard, cancel, calls) = TickedRun::register(&st, &id, eclipse_core::steer::Steer::new());
     let run_id = guard.token.to_string();
+    let start_seq = {
+        let store = st.store.clone();
+        let sid = id.clone();
+        blocking(move || {
+            store
+                .load(&sid)
+                .map(|msgs| msgs.last().and_then(|m| m.seq).map_or(0, |seq| seq + 1))
+        })
+        .await
+        .and_then(Result::ok)
+        .unwrap_or(0)
+    };
+    let hub = Arc::new(Hub::new(run_id.clone(), id.clone(), start_seq));
+    hub.push(Frame::new(
+        "session",
+        json!({
+            "session_id": id,
+            "run_id": run_id,
+            "start_seq": start_seq,
+        }),
+    ));
+    st.hubs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.clone(), hub.clone());
     let opts = eclipse_core::runtime::RunOptions {
         resume: true,
         // `#3087`: a replayed call has its own flag too, or a reload after a per-call cancel paints
@@ -11298,8 +11376,29 @@ async fn resume_session(
     };
     let state = st.clone();
     let resumed = id.clone();
+    let hub_run_id = run_id.clone();
     tokio::spawn(async move {
         let _guard = guard;
+        struct FinishHub {
+            state: Shared,
+            run_id: String,
+            hub: Arc<Hub>,
+        }
+        impl Drop for FinishHub {
+            fn drop(&mut self) {
+                self.hub.finish();
+                self.state
+                    .hubs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.run_id);
+            }
+        }
+        let _hub_guard = FinishHub {
+            state: state.clone(),
+            run_id: hub_run_id,
+            hub,
+        };
         // The empty prompt is the CLI's own: with `resume: true` no user row is appended and the
         // request is built from the history that already holds the question.
         let result = agent
@@ -27793,7 +27892,12 @@ mod tests {
             Some(TEST_CSRF),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::MULTI_STATUS,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
         let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(said["done"], json!(1), "{said}");
         assert_eq!(said["refused"], json!(1), "{said}");
