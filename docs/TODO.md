@@ -389,32 +389,23 @@ a run's last three turns. No shape step: this build ships **42**.
 
 **0.42.10 is released**: a route's flare lane count comes from the profile that serves the backend (`#3238`), and six `[provider.roles]` defects go with it (`#3137`, `#3138`, `#3139`, `#3140`, `#3141`, `#3142`). The config shape goes to **42**.
 
-`#3087`: a per-call registry — `CallCancels`, keyed by the model's `call_id` — sits on the run, the
-loop registers a call before dispatching it and races that dispatch on the call's own flag, so a
-`×` on one card drops that call and the rest of the batch runs on. A cancelled call is its own
-state (`Outcome::Cancelled`, `■` warn) rather than a failure, kept in a `tool_outcomes.cancelled`
-column because `is_error` is a bool and holds neither reading; a delegate's `×` stops the child and
-leaves the parent run going; `POST /api/runs/:id/calls/:call_id/cancel` and the terminal's `Ctrl-X`
-are the two doors.
-
-`#3107`: the rail's selection is a `Set` of ids rather than the tick on a row that `refreshSessions`
-throws away every few seconds, so a rebuilt row comes back ticked and a collapsed section's rows
-are selectable too; each date heading carries its own select-all with a real tri-state and a
-sentence for a name; and **active** (the title's weight) and **selected** (the accent fill) are two
-treatments, with the tick keeping its column and the live ember moving aside for it.
-
-`provider.max_parallel` is a new key, so the config shape moves and this build ships **42**.
+**0.42.9 is released**: `#3087` adds a per-call registry (`CallCancels`, keyed by the model's
+`call_id`) on the run so a `×` on one card drops that call and the rest of the batch runs on
+(`Outcome::Cancelled`, `■` warn, stored in `tool_outcomes.cancelled`, with `POST /api/runs/:id/calls/:call_id/cancel`
+and `Ctrl-X` as the two doors, and a delegate's `×` stopping only the child); and `#3107` turns the
+rail's selection into a `Set` of ids that survives `refreshSessions`, adds a tri-state select-all
+on every date heading, and separates active (weight) from selected (accent fill).
 
 What is open is one issue, and it is filed: **yield-not-kill** (`#3109`). The `×` that 0.42.9 put
 on every card and on `Ctrl-X` **kills** the call — a stopped 20-minute build is gone, not parked —
-and `#3087` §10 deliberately left the other operation out so `×` would not mean two things. The
-background registry it would hand a running command to already exists (`background: true` and the
-`process` tool, `tools_process.rs`), so the work is a transfer, not a subsystem. Two asks wait
-without an issue because no reason has arrived: a config-driven `[[provider.policy]]` table
-(out of scope for `#3000`'s hook by decision — a policy that needs configuration belongs in a
-plugin hook) and retiring Telegram's native adapter in favour of its `[[channel]]` manifest, which
-waits for a channel plugin proven against the adapter's own suite. `[provider.roles]` no longer
-belongs in this list: it shipped in 0.42.0 (`#3007`), a route per role with the own-key precedence.
+and the 0.42.9 per-call cancel design deliberately left the other operation out so `×` would not
+mean two things. The background registry it would hand a running command to already exists
+(`background: true` and the `process` tool, `tools_process.rs`), so the work is a transfer, not a
+subsystem. Two asks wait without an issue because no reason has arrived: a config-driven
+`[[provider.policy]]` table (out of scope for the `on_model_select` hook by decision — a policy
+that needs configuration belongs in a plugin hook) and retiring Telegram's native adapter in favour
+of its `[[channel]]` manifest, which waits for a channel plugin proven against the adapter's own
+suite.
 
 **0.42.8 is released**: a repair to 0.42.7, which shipped `#3099` and `#3103` wired but not drawn
 — `drawCallLabel` appended the muted verb, the coloured target and the tail and then rewrote
@@ -603,9 +594,9 @@ already shipped.
 
 Nothing here has a design yet; each is a request kept so it is not lost in a chat log.
 
-The browser was the last entry here and is no longer: `#1725` landed on `develop` for 0.35.0 as five
-`browser_*` tools over a container's DevTools port (decision 23). What is left is the open issues on
-GitHub — `#3109` (yield-not-kill) is the only one.
+The browser was the last entry here and is no longer: it landed for 0.35.0 as five `browser_*`
+tools over a container's DevTools port (decision 23). What is left is the open issues on GitHub —
+`#3109` (yield-not-kill) is the only one.
 
 ### The tails
 
