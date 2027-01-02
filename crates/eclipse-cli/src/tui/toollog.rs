@@ -30,6 +30,27 @@ use std::path::PathBuf;
 /// answer and stalling the frame is not.
 pub const QUEUE: usize = 256;
 
+/// `#3194`: per-field byte ceiling for queued `ToolLine` strings so 256 buffered entries cannot
+/// accumulate multi-megabyte outputs in RAM when the writer lags.
+pub const MAX_FIELD_BYTES: usize = 256 * 1024;
+
+/// Truncate `s` on a UTF-8 char boundary to at most [`MAX_FIELD_BYTES`] bytes (`#3194`).
+pub fn cap_field(s: &str) -> String {
+    if s.len() <= MAX_FIELD_BYTES {
+        return s.to_string();
+    }
+    const MARKER: &str = "\n… [truncated for tool log]";
+    let budget = MAX_FIELD_BYTES.saturating_sub(MARKER.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&s[..end]);
+    out.push_str(MARKER);
+    out
+}
+
 /// One entry: what a tool was called with and what it printed, ready to be written.
 ///
 /// Owned rather than borrowed, because it crosses a thread boundary; the UI thread formats nothing
@@ -41,16 +62,24 @@ pub struct ToolLine {
     pub args: String,
     pub output: String,
     pub is_error: bool,
+    /// `#3192`: true when the tool call was cancelled rather than ok/error.
+    pub cancelled: bool,
 }
 
 impl ToolLine {
     /// The bytes this entry appends, formatted here rather than in the writer so a test can assert
     /// the exact shape without a file — and so the one place the format lives is not inside a task.
     pub fn body(&self, stamp: u64) -> String {
+        let state = if self.cancelled {
+            "CANCELLED"
+        } else if self.is_error {
+            "ERROR"
+        } else {
+            "ok"
+        };
         format!(
             "--- {stamp} {name} {state} ---\n{name}({args})\n{output}\n",
             name = self.name,
-            state = if self.is_error { "ERROR" } else { "ok" },
             args = self.args,
             output = self.output.trim_end(),
         )
@@ -115,6 +144,7 @@ mod tests {
             args: r#"{"command":"ls"}"#.into(),
             output: output.into(),
             is_error: false,
+            cancelled: false,
         }
     }
 
@@ -134,6 +164,12 @@ mod tests {
         assert!(
             failed.body(1700).contains("shell ERROR"),
             "a failed call says so in the header"
+        );
+        let mut cancelled = l.clone();
+        cancelled.cancelled = true;
+        assert!(
+            cancelled.body(1700).contains("shell CANCELLED"),
+            "a cancelled call says CANCELLED in the header (#3192)"
         );
     }
 
@@ -183,6 +219,7 @@ mod tests {
             args: "{}".into(),
             output: "hi".into(),
             is_error: false,
+            cancelled: false,
         };
         // The directory tree does not exist: creating it is the writer's job, so a `try_send` that
         // succeeds is proof that no `create_dir_all` ran on this thread.
@@ -220,6 +257,7 @@ mod tests {
                 args: "{}".into(),
                 output: "out".into(),
                 is_error: false,
+                cancelled: false,
             })
             .is_err(),
             "a closed writer is reported, not waited on"
@@ -232,6 +270,7 @@ mod tests {
             args: "{}".into(),
             output: "out".into(),
             is_error: false,
+            cancelled: false,
         };
         assert!(tx2.try_send(one.clone()).is_ok(), "the first fits");
         assert!(

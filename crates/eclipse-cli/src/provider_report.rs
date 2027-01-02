@@ -37,12 +37,16 @@ pub struct Report {
 }
 
 impl Report {
+    fn safe_base_url(&self) -> String {
+        eclipse_core::config::redact_url(&self.base_url).unwrap_or_else(|| self.base_url.clone())
+    }
+
     pub fn as_json(&self) -> serde_json::Value {
         serde_json::json!({
             "profile": self.profile,
             "source": self.source,
             "model": self.model,
-            "base_url": self.base_url,
+            "base_url": self.safe_base_url(),
             "reasoning": self.reasoning,
             "effort": self.effort,
             "vision": self.vision,
@@ -68,7 +72,7 @@ impl Report {
             style.dim("provider profile:"),
             style.cyan(&head),
             self.model,
-            self.base_url
+            self.safe_base_url()
         ));
         out.push(format!("{} {}", style.dim("reasoning:"), self.reasoning));
         if let Some(effort) = &self.effort {
@@ -129,7 +133,9 @@ pub fn report(cfg: &Config) -> Report {
     let from_plugins = loaded.provider_profiles();
     let name = cfg.provider.profile.clone().unwrap_or_default();
     let model = cfg.provider.model.clone();
-    let base_url = cfg.provider.base_url.clone();
+    // `#3187`: redact embedded URL userinfo/credentials before storing or printing `base_url`.
+    let base_url = eclipse_core::config::redact_url(&cfg.provider.base_url)
+        .unwrap_or_else(|| cfg.provider.base_url.clone());
 
     // `resolve` is exactly what the provider does, so an unknown name is reported the same way it
     // will be reported when a request is attempted.

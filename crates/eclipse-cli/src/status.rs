@@ -583,6 +583,11 @@ impl Status {
                 }
             ),
         );
+        // `#3186`: surface auxiliary housekeeping spend (judge, titles, smart approvals) in
+        // `/status` just as `Status::line` renders it.
+        if let Some(aux) = self.aux.aux_text() {
+            row("aux", aux);
+        }
         if let Some(last) = &self.last {
             row(
                 "last request",
@@ -615,14 +620,18 @@ impl Status {
     }
 }
 
-/// `https://host:port/v1` → `host:port`.
+/// `https://user:pass@host:port/v1` → `host:port` (`#3188`: strip embedded URL userinfo).
 fn endpoint_host(url: &str) -> String {
-    url.split("://")
+    let authority = url
+        .split("://")
         .last()
         .unwrap_or(url)
         .split('/')
         .next()
-        .unwrap_or(url)
+        .unwrap_or(url);
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
         .to_string()
 }
 

@@ -618,6 +618,8 @@ pub struct App {
     /// thread that paints. `None` in a test that has no log to write, and then nothing is recorded —
     /// which is what "best effort" has always meant here.
     pub tool_log: Option<std::sync::mpsc::SyncSender<crate::tui::toollog::ToolLine>>,
+    /// `#3194`: emit at most one warning note when the tool-log writer drops or disconnects.
+    tool_log_warned: bool,
     /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
     /// run ends, so a second run in one session counts from its own start rather than from the
     /// moment the TUI was launched — which is what `Status::started` means.
@@ -1359,6 +1361,7 @@ impl App {
             running: false,
             budget_ended: false,
             tool_log: None,
+            tool_log_warned: false,
             run_started: None,
             queued: Vec::new(),
             profile,
@@ -1994,20 +1997,44 @@ impl App {
     ///
     /// `pub(crate)` because the proof of the offload has to call *this* method, not the queue it
     /// feeds: a test that exercised `try_send` would pass against the inline writer too.
+    #[cfg(test)]
     pub(crate) fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
+        let _ = self.try_enqueue_tool_log(name, args, output, is_error, false);
+    }
+
+    /// `#3192`, `#3194`: cap `args`/`output` to `toollog::MAX_FIELD_BYTES`, carry `cancelled`,
+    /// and return `Err(reason)` if the bounded queue is full or disconnected so the caller can
+    /// surface a one-time warning note.
+    fn try_enqueue_tool_log(
+        &self,
+        name: &str,
+        args: &str,
+        output: &str,
+        is_error: bool,
+        cancelled: bool,
+    ) -> Result<(), &'static str> {
         let Some(tx) = &self.tool_log else {
-            return;
+            return Ok(());
         };
         let Some(path) = self.tool_log_path() else {
-            return;
+            return Ok(());
         };
-        let _ = tx.try_send(crate::tui::toollog::ToolLine {
+        tx.try_send(crate::tui::toollog::ToolLine {
             path,
             name: name.to_string(),
-            args: args.to_string(),
-            output: output.to_string(),
+            args: crate::tui::toollog::cap_field(args),
+            output: crate::tui::toollog::cap_field(output),
             is_error,
-        });
+            cancelled,
+        })
+        .map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => {
+                "tool log queue is full; some tool outputs were not written to disk"
+            }
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                "tool log writer stopped; tool outputs are no longer being written to disk"
+            }
+        })
     }
 
     /// The reply that is still being streamed, wherever it sits in the list.
@@ -2156,22 +2183,30 @@ impl App {
                         // `#3087`: a call a person stopped is its own state — not `Failed`, which
                         // draws a break on the terminal for a call nothing broke — and the sentence
                         // the loop wrote is what says so (`ToolOutcome::cancelled`).
-                        *state = if eclipse_core::cancel::is_cancelled_sentence(&output) {
+                        let was_cancelled = eclipse_core::cancel::is_cancelled_sentence(&output);
+                        *state = if was_cancelled {
                             ToolState::Cancelled
                         } else if is_error {
                             ToolState::Failed
                         } else {
                             ToolState::Ok
                         };
-                        logged = Some(args.clone());
+                        logged = Some((args.clone(), was_cancelled));
                         *o = output.clone();
                         *diff = rows;
                     }
                 }
                 // The transcript prints one line per call, so this file is the only place the
-                // output is kept in full.
-                if let Some(args) = logged {
-                    self.log_tool(&name, &args, &output, is_error);
+                // output is kept in full (`#3192`, `#3194`).
+                if let Some((args, was_cancelled)) = logged {
+                    if let Err(reason) =
+                        self.try_enqueue_tool_log(&name, &args, &output, is_error, was_cancelled)
+                    {
+                        if !self.tool_log_warned {
+                            self.tool_log_warned = true;
+                            self.note(NoteKind::Warn, reason);
+                        }
+                    }
                 }
                 self.activity = Activity::Requesting;
             }
@@ -2465,16 +2500,27 @@ impl App {
             self.approval = Some(next);
             return;
         }
-        if let Some(next) = self.pending_questions.pop_front() {
+        // `#3193`: skip queued questions whose reply channel already closed (matching
+        // `pending_approvals`), so stale questions from cancelled runs are never shown.
+        while let Some(next) = self.pending_questions.pop_front() {
+            if next.reply.is_closed() {
+                continue;
+            }
             self.asking = Some(next);
+            return;
         }
     }
 
-    /// `#714`: answer the model's question and close the panel. A closed receiver means the run
-    /// was cancelled meanwhile, which is the same as nobody answering it.
+    /// `#714`, `#3193`: answer the model's question and close the panel. Surface a warning note if
+    /// the receiver already closed instead of silently discarding the user's answer.
     pub fn answer_asking(&mut self, answer: eclipse_core::question::Answer) {
         if let Some(a) = self.asking.take() {
-            let _ = a.reply.send(answer);
+            if a.reply.is_closed() || a.reply.send(answer).is_err() {
+                self.note(
+                    NoteKind::Warn,
+                    "that question expired before your answer could be delivered",
+                );
+            }
         }
         self.show_next_card();
     }

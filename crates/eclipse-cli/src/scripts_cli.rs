@@ -197,13 +197,30 @@ fn run_with_timeout(
     script: &std::path::Path,
     args: &[String],
     name: &str,
-    _timeout: Duration,
+    timeout: Duration,
 ) -> Result<i32> {
-    let status = tools_script::command(dir, script, args)
-        .status()
+    // `#3189`: enforce the timeout ceiling on non-Unix platforms too instead of ignoring it.
+    let mut child = tools_script::command(dir, script, args)
+        .spawn()
         .map_err(|e| anyhow::anyhow!(tools_script::start_error(&e)))
         .with_context(|| format!("script {name:?}"))?;
-    Ok(exit_code(status))
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .with_context(|| format!("waiting on script {name:?}"))?
+        {
+            Some(status) => return Ok(exit_code(status)),
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(TIMED_OUT);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// SIGTERM to the group, a short grace, then SIGKILL — the same two-step the tool's own timeout
