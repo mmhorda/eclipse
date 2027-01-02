@@ -1440,6 +1440,11 @@ fn execute(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
+                // `#3198`: stop the process group and join the drain threads before returning,
+                // matching the cancel and timeout teardown paths.
+                end_group(&mut child);
+                let _ = joined(out);
+                let _ = joined(err);
                 return PhaseOutcome {
                     phase,
                     command: Some(command.to_string()),
@@ -1448,7 +1453,7 @@ fn execute(
                     duration_ms: started.elapsed().as_millis() as u64,
                     output_tail: String::new(),
                     note: Some(format!("could not wait for the command: {e}")),
-                }
+                };
             }
         }
         // `#1456`: the group is what a cancelled recipe is waiting on — `cargo test`, `npm test` —

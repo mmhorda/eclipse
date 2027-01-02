@@ -180,11 +180,9 @@ impl Ruling {
 /// not understand is not permission. `deny` keeps its reason, since that sentence is what teaches
 /// the model something; a `deny` with no reason still denies.
 pub fn parse_reply(text: &str) -> Ruling {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
+    let mut non_empty = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = non_empty.next().unwrap_or_default();
+    let has_extra_lines = non_empty.next().is_some();
     let cleaned = line
         .trim_start_matches(['"', '\'', '`', '*', '-', ' '])
         .trim();
@@ -201,7 +199,9 @@ pub fn parse_reply(text: &str) -> Ruling {
         // `allow` takes no reason — the prompt says so — so a line that says it and keeps talking is
         // not one of the three answers. `allowed: false` and `allow: but it deletes the repo` are a
         // judge refusing, and reading them as consent ran a gated call with no card (`#551`).
-        "allow" | "allowed" if rest.is_empty() => Ruling::Allow,
+        // `#3147`: the same rule applies across lines — a multi-line reply starting with `allow`
+        // followed by a qualification or retraction must escalate rather than allow.
+        "allow" | "allowed" if rest.is_empty() && !has_extra_lines => Ruling::Allow,
         "deny" | "denied" => Ruling::Deny(if rest.is_empty() {
             "the judge refused this call".to_string()
         } else {
@@ -1879,5 +1879,20 @@ mod tests {
             user.len()
         );
         assert!(user.ends_with('…') || user.contains('…'));
+    }
+
+    /// `#3147`: a multi-line reply starting with `allow` followed by extra non-empty lines
+    /// violates the single-line contract and must escalate instead of allowing.
+    #[test]
+    fn a_multiline_allow_reply_escalates_instead_of_allowing() {
+        assert_eq!(parse_reply("allow\n\n"), Ruling::Allow);
+        assert!(matches!(
+            parse_reply("allow\nbut it deletes the repository"),
+            Ruling::Escalate(_)
+        ));
+        assert!(matches!(
+            parse_reply("allow\ndeny: outside scope"),
+            Ruling::Escalate(_)
+        ));
     }
 }

@@ -80,6 +80,9 @@ pub struct CallCancels {
 struct Slot {
     flag: Cancel,
     who: Who,
+    /// `#3143`: reference count of active [`CallGuard`]s for this `call_id`, so dropping an
+    /// earlier guard while another guard is still live does not remove the slot.
+    refs: usize,
 }
 
 impl CallCancels {
@@ -96,10 +99,14 @@ impl CallCancels {
         let mut inner = self.lock();
         // A second registration of one id keeps the first flag: a person who pressed `×` between
         // the two must not lose the cancel to a reset.
-        let slot = inner.entry(call_id.to_string()).or_insert(Slot {
-            flag: flag.clone(),
-            who: Who::User,
-        });
+        let slot = inner
+            .entry(call_id.to_string())
+            .and_modify(|s| s.refs += 1)
+            .or_insert(Slot {
+                flag: flag.clone(),
+                who: Who::User,
+                refs: 1,
+            });
         CallGuard {
             registry: self.clone(),
             call_id: call_id.to_string(),
@@ -146,7 +153,13 @@ impl CallCancels {
     }
 
     fn forget(&self, call_id: &str) {
-        self.lock().remove(call_id);
+        let mut inner = self.lock();
+        if let Some(slot) = inner.get_mut(call_id) {
+            slot.refs = slot.refs.saturating_sub(1);
+            if slot.refs == 0 {
+                inner.remove(call_id);
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Slot>> {
@@ -300,6 +313,25 @@ mod tests {
         );
         drop((first, second));
         assert!(!calls.is_running("c"));
+    }
+
+    /// `#3143`: dropping one guard while a second guard for the same id is still live must keep
+    /// the slot registered, cancellable, and attributed until the last guard drops.
+    #[test]
+    fn dropping_the_first_guard_keeps_the_slot_live_until_the_second_drops() {
+        let calls = CallCancels::new();
+        let first = calls.register("c");
+        let second = calls.register("c");
+        drop(first);
+        assert!(
+            calls.is_running("c"),
+            "slot stays live while second guard exists"
+        );
+        assert!(calls.cancel_as("c", Who::User));
+        assert!(second.flag().is_cancelled());
+        assert_eq!(calls.who("c"), Who::User);
+        drop(second);
+        assert!(!calls.is_running("c"), "slot removed once refcount hits 0");
     }
 
     /// The sentence names both facts the model has to know: whether the call had acted, and who

@@ -109,7 +109,9 @@ where
 {
     // `#2419`: write through a symlink instead of over it.
     let path = &resolve_symlinks(path);
-    if let Some(parent) = path.parent() {
+    // `#3144`: a bare relative filename (`Path::new("config.toml")`) has `parent() == Some("")`,
+    // and `create_dir_all("")` fails with `NotFound`. Skip empty parents just like `sync_dir` below.
+    if let Some(parent) = parent_to_create(path) {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = scratch(
@@ -149,6 +151,10 @@ where
         _ => Path::new("."),
     };
     sync(parent)
+}
+
+fn parent_to_create(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Make a directory's entries durable.
@@ -390,5 +396,14 @@ mod tests {
                 dir.path().display()
             ),
         }
+    }
+
+    #[test]
+    fn bare_relative_filename_has_no_parent_directory_to_create() {
+        assert_eq!(parent_to_create(Path::new("config.toml")), None);
+        assert_eq!(
+            parent_to_create(Path::new("sub/config.toml")),
+            Some(Path::new("sub"))
+        );
     }
 }

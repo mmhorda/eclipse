@@ -3315,13 +3315,13 @@ impl SessionStore {
         let body = serde_json::to_string(verdict)
             .map_err(|e| Error::Session(format!("a turn's verdict did not encode: {e}")))?;
         self.with_db(|db| {
-            // `#2803`: a verdict is a settled fact with a time on it, so a later write cannot
-            // walk it backwards — a resumed or out-of-order writer replaying an older ending
-            // leaves the newer one in place. And a write that matches no row is a session that
-            // is not there, which `set_pinned` and `set_archived` refuse the same way rather
-            // than answering `Ok(())` over nothing.
-            let stored: Option<Option<String>> = db
+            // `#2803`, `#3155`: a verdict is a settled fact with a time on it, so a later write
+            // cannot walk it backwards — run the check and update inside an IMMEDIATE transaction
+            // so concurrent processes cannot race and overwrite a newer settled verdict.
+            let tx = db
                 .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored: Option<Option<String>> = tx
                 .query_row(
                     "SELECT last_verdict FROM sessions WHERE id = ?1",
                     params![id],
@@ -3336,13 +3336,14 @@ impl SessionStore {
                 .and_then(|raw| serde_json::from_str::<crate::verdict::TurnVerdict>(raw).ok())
                 .map(|v| v.at_ms)
                 .unwrap_or(0);
-            if newest > verdict.at_ms {
+            if newest >= verdict.at_ms {
                 return Ok(());
             }
-            db.conn.execute(
+            tx.execute(
                 "UPDATE sessions SET last_verdict = ?2 WHERE id = ?1",
                 params![id, body],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -4912,9 +4913,14 @@ impl SessionStore {
         Ok((found, read))
     }
 
+    /// Whether full-text search is available, propagating store open/lock errors (`#3156`).
+    pub fn try_has_fts(&self) -> Result<bool> {
+        self.with_db(|db| Ok(db.fts))
+    }
+
     /// Whether full-text search is available (the bundled library normally has it).
     pub fn has_fts(&self) -> bool {
-        self.with_db(|db| Ok(db.fts)).unwrap_or(false)
+        self.try_has_fts().unwrap_or(false)
     }
 }
 

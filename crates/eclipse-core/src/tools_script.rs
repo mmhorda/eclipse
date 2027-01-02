@@ -763,12 +763,26 @@ impl Tool for ScriptTool {
     ///
     /// `#3013`: a script named in `[tools] script_allow` runs without a card either. The global
     /// `[tools] script` stays the rule for every other one, so granting `backup/run.sh` never
-    /// widens `deploy.sh` — and a name that is not a script in this directory grants nothing,
-    /// because the match is on the name the call asks for and a listing is never asked about.
+    /// widens `deploy.sh` — and a name that is not a script in this directory grants nothing.
+    ///
+    /// `#3124`: resolve symlinks inside the scripts directory before comparing against `self.allow`
+    /// so a symlink `backup/run.sh -> deploy.sh` cannot skip approval for `deploy.sh`.
     fn needs_approval(&self, args: &Value) -> bool {
         match parse(args) {
             Ok(Action::List) => false,
-            Ok(Action::Run { name, .. }) => !self.allow.contains(&name),
+            Ok(Action::Run { name, .. }) => {
+                let Ok(canonical_dir) = std::fs::canonicalize(&self.dir) else {
+                    return true;
+                };
+                let Ok(canonical_file) = locate_file(&self.dir, &name) else {
+                    return true;
+                };
+                let Ok(rel) = canonical_file.strip_prefix(&canonical_dir) else {
+                    return true;
+                };
+                let canonical_name = rel.to_string_lossy().replace('\\', "/");
+                !self.allow.contains(&canonical_name)
+            }
             // A call that will not parse is not a script anybody granted, and the old answer
             // for it was "ask" — unchanged, so no existing test or habit moves.
             Err(_) => true,
@@ -934,6 +948,27 @@ mod tests {
         // A listing is still never asked about, and an ungranted tool still asks.
         assert!(!granted.needs_approval(&json!({"list": true})));
         assert!(tool(&scripts).needs_approval(&json!({"name": "run.sh"})));
+    }
+
+    /// `#3124`: a symlink named in `script_allow` that points to an ungranted script inside the
+    /// scripts directory must still ask for approval.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_script_allow_pointing_at_an_ungranted_script_still_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        write_script(&scripts, "deploy.sh", "#!/bin/sh\necho deploy\n", 0o700);
+        std::fs::create_dir_all(scripts.join("backup")).unwrap();
+        std::os::unix::fs::symlink(
+            scripts.join("deploy.sh"),
+            scripts.join("backup").join("run.sh"),
+        )
+        .unwrap();
+        let granted = tool(&scripts).with_allow(vec!["backup/run.sh".to_string()]);
+        assert!(
+            granted.needs_approval(&json!({"name": "backup/run.sh"})),
+            "symlink resolving to ungranted deploy.sh must require approval"
+        );
     }
 
     /// `#1951`: `script` runs a file `write_file` (`Allow`) may have written a moment ago, and the

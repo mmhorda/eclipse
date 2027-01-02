@@ -262,7 +262,11 @@ pub async fn download(
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut written = 0u64;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{}: {}", shown(url.as_str()), quiet(&e.to_string())))?
+    {
         written += chunk.len() as u64;
         if written > cap {
             return Err(format!(
@@ -481,5 +485,37 @@ mod tests {
         .expect_err("a hop into the LAN must be refused");
         assert!(err.contains("blocked"), "{err}");
         assert!(err.contains("10.0.0.7"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_scrubs_credentials_from_mid_stream_chunk_errors() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // Promise 10_000 bytes, send 10, then drop the socket so `resp.chunk()` fails mid-body.
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n0123456789",
+            );
+            let _ = stream.flush();
+        });
+
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("t.tgz");
+        let err = download(
+            &format!("http://alice:supersecret@{addr}/t.tgz?token=signedtok"),
+            Duration::from_secs(5),
+            100_000,
+            &path,
+        )
+        .await
+        .expect_err("truncated body must fail");
+        let _ = handle.join();
+        assert!(!err.contains("supersecret"), "password leaked: {err}");
+        assert!(!err.contains("signedtok"), "query token leaked: {err}");
+        assert!(err.contains("<redacted>"), "URL should be redacted: {err}");
     }
 }
