@@ -2105,10 +2105,14 @@ pub fn window_from_ollama_show(body: &serde_json::Value) -> Option<usize> {
         {
             return Some(n);
         }
-        // Nested: `{"<arch>": {"context_length": …}}` — the same rule, and the same skip.
+        // Nested: `{"<arch>": {"context_length": …}}` — the same rule, and the same skip (`#3154`).
         if let Some(n) = info
             .iter()
-            .filter(|(k, _)| !k.starts_with("clip.") && !k.starts_with("mmproj."))
+            .filter(|(k, _)| {
+                !matches!(k.as_str(), "clip" | "mmproj")
+                    && !k.starts_with("clip.")
+                    && !k.starts_with("mmproj.")
+            })
             .filter_map(|(_, v)| v.get("context_length"))
             .filter_map(positive)
             .max()
@@ -5873,5 +5877,24 @@ response_format = false
             )
             .expect("a 413 carries a hint");
         assert!(capped.contains("over 10.0 MB"), "{capped}");
+    }
+
+    #[test]
+    fn nested_clip_and_mmproj_keys_are_skipped_by_window_from_ollama_show() {
+        let only_proj = serde_json::json!({
+            "model_info": {
+                "clip": { "context_length": 512 },
+                "mmproj": { "context_length": 1024 }
+            }
+        });
+        assert_eq!(window_from_ollama_show(&only_proj), None);
+
+        let mixed = serde_json::json!({
+            "model_info": {
+                "clip": { "context_length": 999_999 },
+                "llama": { "context_length": 32768 }
+            }
+        });
+        assert_eq!(window_from_ollama_show(&mixed), Some(32768));
     }
 }

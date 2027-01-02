@@ -931,27 +931,39 @@ fn check_route_rails(cfg: &Config, found: &mut Vec<Finding>) {
     for route in &cfg.provider.route {
         let rail = route.config.context_budget_tokens;
         let window = route.config.window_tokens;
-        if rail == 0 || window == 0 || rail < window {
+        if rail == 0 || window == 0 {
             continue;
         }
-        found.push(
-            Finding::new(
-                Level::Warn,
-                "context",
-                format!(
-                    "route `{}` states `context_budget_tokens = {rail}` against its own window of \
-                     {window}: the rail is the whole window, so the provider refuses the request \
-                     before anything is compacted and `context.compact_at` cannot fire on this \
-                     route at all",
-                    route.name
-                ),
+        let share = rail as f64 / window as f64;
+        if share < 0.9 {
+            continue;
+        }
+        // `#3196`: warn at `share >= 0.9` just like `check_context_rail`, keeping the whole-window
+        // wording when `rail >= window` and the free-headroom wording when `rail < window`.
+        let summary = if rail >= window {
+            format!(
+                "route `{}` states `context_budget_tokens = {rail}` against its own window of \
+                 {window}: the rail is the whole window, so the provider refuses the request \
+                 before anything is compacted and `context.compact_at` cannot fire on this \
+                 route at all",
+                route.name
             )
-            .fix(format!(
-                "lower this route's `context_budget_tokens` to about {} ({shipped} of its \
+        } else {
+            format!(
+                "route `{}` states `context_budget_tokens = {rail}` against its own window of \
+                 {window} ({:.0}% of it) — the rail leaves {:.0}% of the window free, and the \
+                 estimator's error has nowhere to go. A request can grow past the rail before \
+                 anything is compacted",
+                route.name,
+                share * 100.0,
+                (1.0 - share) * 100.0
+            )
+        };
+        found.push(Finding::new(Level::Warn, "context", summary).fix(format!(
+            "lower this route's `context_budget_tokens` to about {} ({shipped} of its \
                  window), or drop it and let `context.compact_at` take a share",
-                (window as f64 * shipped) as usize
-            )),
-        );
+            (window as f64 * shipped) as usize
+        )));
     }
 }
 
@@ -1668,8 +1680,14 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     n
                 ),
             };
-            if !store.has_fts() {
-                detail.push_str("; full-text search is unavailable in this build (LIKE is used instead)");
+            match store.try_has_fts() {
+                Ok(true) => {}
+                Ok(false) => detail.push_str(
+                    "; full-text search is unavailable in this build (LIKE is used instead)",
+                ),
+                Err(e) => detail.push_str(&format!(
+                    "; could not check full-text search availability ({e})"
+                )),
             }
             found.push(Finding::ok("sessions", detail));
         }
@@ -5700,5 +5718,27 @@ for line in sys.stdin:
         sorted.dedup();
         assert_eq!(sorted, AREAS, "AREAS is sorted and has no duplicate");
         let _ = dir;
+    }
+
+    #[test]
+    fn check_route_rails_warns_when_route_budget_leaves_less_than_ten_percent_headroom() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+[[provider.route]]
+name = "tight"
+base_url = "http://127.0.0.1:8080/v1"
+model = "m"
+window_tokens = 327680
+context_budget_tokens = 320000
+"#,
+        )
+        .unwrap();
+
+        let mut found = Vec::new();
+        check_route_rails(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].level, Level::Warn);
+        assert!(found[0].detail.contains("tight"), "{}", found[0].detail);
+        assert!(found[0].detail.contains("free"), "{}", found[0].detail);
     }
 }
