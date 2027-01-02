@@ -5154,6 +5154,8 @@ impl Agent {
                 calls: waiting,
             }));
         }
+        // `#3253`: keep `loaded_skills` aligned with the active history before replaying calls.
+        scope.loaded_skills.sync_from_messages(history);
         for (call, approved) in decided {
             // The same guard the live loop keeps: a resumed replay is work done for this run, so a
             // cancel that lands between two replayed calls stops it, and the remaining rows stay
@@ -6683,7 +6685,8 @@ Rules, and an answer that breaks them is thrown away whole:
         let scope = crate::tools::RunScope::new(&session_id)
             .cancellable(cancel)
             .with_calls(&opts.calls)
-            .steered(opts.steer.clone());
+            .steered(opts.steer.clone())
+            .with_spill(self.tool_spill(&session_id));
         let route_name = run_provider
             .router
             .as_ref()
@@ -7939,6 +7942,10 @@ impl Agent {
                 });
             }
             last_trimmed = trimmed;
+            // `#3253`: sync the active request window's verbatim `skill_view` index before the
+            // model's next tool batch runs so compaction/pruning automatically invalidates stale
+            // skill loads and duplicate loads return a short back-reference.
+            scope.loaded_skills.sync_from_messages(&messages);
             // `#2582`: the re-planned request of a recovery is measured against the one the endpoint
             // refused before anything is sent. A plan that dropped nothing, or one that saved less
             // than a twentieth, would be sent to be refused again — a request spent to hear the same
@@ -25765,6 +25772,95 @@ memory = {memory:?}
                 .unwrap()
                 .contains("queued"),
             "and the store's own column says cancelled"
+        );
+    }
+
+    /// `#3253`: inside a real `Agent` run, calling `skill_view` twice in the active uncompacted
+    /// request window returns the full (or spilled) skill body on call 1 and a short
+    /// back-reference naming `message #seq` on call 2; after compaction drops the earlier load,
+    /// call 3 reloads the full body.
+    #[tokio::test]
+    async fn skill_view_deduplicates_across_turns_and_spills_in_agent_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let skills_dir = dir.path().join("skills/deploy");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        let body = format!(
+            "{}DEPLOY_TAIL_SENTINEL\n",
+            "step of the deployment runbook\n".repeat(120)
+        );
+        std::fs::write(
+            skills_dir.join("SKILL.md"),
+            format!("---\nname: deploy\ndescription: Deploy service.\n---\n{body}"),
+        )
+        .unwrap();
+
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), ws);
+        tools.register(
+            Arc::new(
+                crate::tools_skills::SkillViewTool::new(vec![crate::skills::Root {
+                    dir: dir.path().join("skills"),
+                    source: crate::skills::Source::Shared,
+                }])
+                .with_max_bytes(1024),
+            ),
+            crate::config::Policy::Allow,
+        );
+
+        let ask_skill = |id: &str| {
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "skill_view".into(),
+                        arguments: r#"{"name":"deploy"}"#.into(),
+                    },
+                }],
+            )
+        };
+        let p = Scripted::new(vec![
+            ask_skill("sv-1"),
+            ask_skill("sv-2"),
+            Message::assistant("done"),
+        ]);
+        let mut a = Agent::new(
+            p,
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+        a.state_dir = Some(dir.path().join("state"));
+
+        let run = a
+            .run(None, "load deploy twice", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        let stored = a.store().load(&run.session_id).unwrap();
+        let sv1 = stored
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("sv-1"))
+            .expect("first skill_view result");
+        let sv2 = stored
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("sv-2"))
+            .expect("second skill_view result");
+        let sv1_text = sv1.content.as_deref().unwrap_or_default();
+        let sv2_text = sv2.content.as_deref().unwrap_or_default();
+        let sv1_seq = sv1.seq.expect("sv-1 seq");
+
+        assert!(sv1_text.len() <= 1024, "{}", sv1_text.len());
+        assert!(sv1_text.contains("read_file opens it]"), "{sv1_text}");
+        assert_eq!(
+            sv2_text,
+            format!(
+                "# skill: deploy — already loaded verbatim at message #{sv1_seq} in this session \
+                 (unchanged on disk); refer to it there."
+            )
         );
     }
 }

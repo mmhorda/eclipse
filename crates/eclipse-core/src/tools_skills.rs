@@ -12,7 +12,9 @@
 //! ever read or write inside its own directory, and a refusal says which skill and why.
 
 use crate::skills::{self, Found, Root, Source, SKILL_FILE, SUPPORT_DIRS};
-use crate::tools::{replace_file, str_arg, Tool, ToolError};
+use crate::tools::{
+    replace_file, str_arg, CallScope, Spill, Tool, ToolError, SKILL_ALREADY_LOADED_MARKER,
+};
 use crate::tools_patch as patch_tool;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -79,6 +81,42 @@ impl SkillViewTool {
         self.max_bytes = max_bytes;
         self
     }
+
+    async fn load(&self, args: Value, scope: Option<&CallScope<'_>>) -> Result<String, ToolError> {
+        let name = str_arg(&args, "name")?;
+        // `#779`: `discover_only` re-reads every `SKILL.md` under every root. On a slow or network
+        // filesystem that is a worker held for the length of the walk, and the TUI shares this
+        // runtime — so the walk goes to the blocking pool and only the answer comes back.
+        let report = {
+            let roots = self.roots.clone();
+            let only = self.only.clone();
+            match tokio::task::spawn_blocking(move || {
+                skills::discover_only(&roots, only.as_deref())
+            })
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => return Err(failed(format!("the skill library could not be read: {e}"))),
+            }
+        };
+        let found = report.get(name).ok_or_else(|| {
+            failed(format!(
+                "no skill named {name:?}. Available: {}",
+                available(&report)
+            ))
+        })?;
+        if let Some(reason) = found.broken_reason() {
+            return Err(failed(format!(
+                "skill {name:?} is broken and cannot be loaded: {reason} ({})",
+                found.path.display()
+            )));
+        }
+        match args.get("path").filter(|v| !v.is_null()) {
+            None => Ok(render_skill_scoped(found, self.max_bytes, scope)),
+            Some(Value::String(path)) => read_linked_scoped(found, path, self.max_bytes, scope),
+            Some(_) => Err(invalid("`path` must be a string".into())),
+        }
+    }
 }
 
 #[async_trait]
@@ -119,50 +157,21 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let name = str_arg(&args, "name")?;
-        // `#779`: `discover_only` re-reads every `SKILL.md` under every root. On a slow or network
-        // filesystem that is a worker held for the length of the walk, and the TUI shares this
-        // runtime — so the walk goes to the blocking pool and only the answer comes back.
-        let report = {
-            let roots = self.roots.clone();
-            let only = self.only.clone();
-            match tokio::task::spawn_blocking(move || {
-                skills::discover_only(&roots, only.as_deref())
-            })
-            .await
-            {
-                Ok(report) => report,
-                Err(e) => return Err(failed(format!("the skill library could not be read: {e}"))),
-            }
-        };
-        let found = report.get(name).ok_or_else(|| {
-            failed(format!(
-                "no skill named {name:?}. Available: {}",
-                available(&report)
-            ))
-        })?;
-        if let Some(reason) = found.broken_reason() {
-            return Err(failed(format!(
-                "skill {name:?} is broken and cannot be loaded: {reason} ({})",
-                found.path.display()
-            )));
-        }
-        match args.get("path").filter(|v| !v.is_null()) {
-            None => Ok(render_skill(found, self.max_bytes)),
-            Some(Value::String(path)) => read_linked(found, path, self.max_bytes),
-            Some(_) => Err(invalid("`path` must be a string".into())),
-        }
+        self.load(args, None).await
+    }
+
+    async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
+        self.load(args, Some(scope)).await
     }
 }
 
-/// Append `text` to `out` a line at a time while it fits `budget`, ending with the truncation
-/// notice when it does not; `true` when every line went in.
+/// Append `text` to `out` a line at a time while it fits `budget`, ending with `marker` when it
+/// does not; `true` when every line went in.
 ///
 /// `#2321`: `skill_view` formatted a whole body — or a whole linked file — into one string and
 /// handed it to [`crate::tools::cap_lines`] to cut. A skill file may be `skills::MAX_SKILL_FILE_BYTES`
 /// long, so walking the lines stops the copy at the cap instead of making a second one of the lot.
-fn push_capped(out: &mut String, text: &str, budget: usize) -> bool {
-    let marker = crate::tools::TRUNCATION_MARKER;
+fn push_capped_with(out: &mut String, text: &str, budget: usize, marker: &str) -> bool {
     let room = budget.saturating_sub(marker.len());
     for line in text.split_inclusive('\n') {
         if out.len() + line.len() > room {
@@ -185,7 +194,65 @@ fn push_capped(out: &mut String, text: &str, budget: usize) -> bool {
     true
 }
 
-fn render_skill(found: &Found, max_bytes: usize) -> String {
+fn push_capped(out: &mut String, text: &str, budget: usize) -> bool {
+    push_capped_with(out, text, budget, crate::tools::TRUNCATION_MARKER)
+}
+
+fn skill_already_loaded_note(name: &str, path: Option<&str>, prev_seq: u64) -> String {
+    match path {
+        Some(path) => format!(
+            "# skill: {name} — {path}{SKILL_ALREADY_LOADED_MARKER}{prev_seq} in this session \
+             (unchanged on disk); refer to it there."
+        ),
+        None => format!(
+            "# skill: {name}{SKILL_ALREADY_LOADED_MARKER}{prev_seq} in this session \
+             (unchanged on disk); refer to it there."
+        ),
+    }
+}
+
+fn spill_marker(spill: Option<&Spill>, full: &str, budget: usize) -> Option<String> {
+    let spill = spill?;
+    let path = spill.path(full);
+    let note = format!(
+        "\n[output truncated: the whole {} bytes are in {} — read_file opens it]",
+        full.len(),
+        path.display()
+    );
+    if note.len() + 16 <= budget {
+        Some(note)
+    } else {
+        None
+    }
+}
+
+fn render_skill_full(found: &Found, linked: &[String]) -> String {
+    let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
+    let mut out = format!(
+        "# skill: {} ({}, {})\n\n",
+        found.name,
+        found.source.label(),
+        found.dir.display()
+    );
+    out.push_str(body);
+    out.push('\n');
+    if !linked.is_empty() {
+        out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
+        for file in linked {
+            out.push_str("- ");
+            out.push_str(file);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_skill_capped(
+    found: &Found,
+    linked: &[String],
+    max_bytes: usize,
+    marker: &str,
+) -> (String, bool) {
     let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
     let mut out = format!(
         "# skill: {} ({}, {})\n\n",
@@ -197,34 +264,89 @@ fn render_skill(found: &Found, max_bytes: usize) -> String {
     // directory. Both used to be one unbounded string cut by the caller's cap, with nothing saying
     // which tool had been cut — the room `LINKED_RESERVE` keeps back is for that list, and never more
     // than a quarter of the cap, so a small cap still shows the body rather than only the notice.
-    let reserved = LINKED_RESERVE.min(max_bytes / 4);
+    let reserved = if linked.is_empty() {
+        0
+    } else {
+        LINKED_RESERVE.min(max_bytes / 4)
+    };
+    let mut truncated = false;
     // `#2321`: the body and the list below go in a line at a time, up to the room each has.
-    if push_capped(&mut out, body, max_bytes.saturating_sub(reserved)) {
+    if push_capped_with(&mut out, body, max_bytes.saturating_sub(reserved), marker) {
         out.push('\n');
+    } else {
+        truncated = true;
     }
-    let linked = skills::linked_files(&found.dir);
     if !linked.is_empty() {
         // `#2394`: the header went in unconditionally, and on a cap small enough that
         // `reserved` drops under its own length the answer crossed `max_bytes` before the first
         // entry was weighed. It is measured like every other line now, and a cap that cannot
         // carry it ends the answer here instead of overrunning.
-        if !push_capped(
+        if !push_capped_with(
             &mut out,
             "\nLinked files (read one with `skill_view` and `path`):\n",
             max_bytes,
+            marker,
         ) {
-            return out;
+            return (out, true);
         }
-        for file in &linked {
-            if !push_capped(&mut out, &format!("- {file}\n"), max_bytes) {
-                return out;
+        for file in linked {
+            if !push_capped_with(&mut out, &format!("- {file}\n"), max_bytes, marker) {
+                return (out, true);
             }
         }
     }
-    out
+    (out, truncated)
 }
 
-fn read_linked(found: &Found, path: &str, max_bytes: usize) -> Result<String, ToolError> {
+fn render_skill_scoped(found: &Found, max_bytes: usize, scope: Option<&CallScope<'_>>) -> String {
+    let linked = skills::linked_files(&found.dir);
+    let full = render_skill_full(found, &linked);
+    let full_fp = crate::memory_bank::fingerprint(&full);
+    let spill = scope.and_then(|s| s.run.spill.as_ref());
+    let reserved = if linked.is_empty() {
+        0
+    } else {
+        LINKED_RESERVE.min(max_bytes / 4)
+    };
+    let note = if full.len() > max_bytes {
+        spill_marker(spill, &full, max_bytes.saturating_sub(reserved))
+    } else {
+        None
+    };
+    let marker = note.as_deref().unwrap_or(crate::tools::TRUNCATION_MARKER);
+    let (rendered, truncated) = if full.len() <= max_bytes {
+        (full.clone(), false)
+    } else {
+        render_skill_capped(found, &linked, max_bytes, marker)
+    };
+    if let Some(scope) = scope {
+        let displayed_fp = crate::memory_bank::fingerprint(&rendered);
+        if let Some(prev_seq) = scope.find_loaded_skill(&found.name, None, full_fp, displayed_fp) {
+            return skill_already_loaded_note(&found.name, None, prev_seq);
+        }
+    }
+    if truncated && note.is_some() {
+        if let Some(spill) = spill {
+            if spill.write(&full).is_none() {
+                return render_skill_capped(
+                    found,
+                    &linked,
+                    max_bytes,
+                    crate::tools::TRUNCATION_MARKER,
+                )
+                .0;
+            }
+        }
+    }
+    rendered
+}
+
+fn read_linked_scoped(
+    found: &Found,
+    path: &str,
+    max_bytes: usize,
+    scope: Option<&CallScope<'_>>,
+) -> Result<String, ToolError> {
     let refuse = |why: String| failed(format!("skill {:?}: refused {path:?}: {why}", found.name));
     let resolved = skills::resolve_inside(&found.dir, path).map_err(refuse)?;
     let meta = std::fs::metadata(&resolved).map_err(|e| {
@@ -248,13 +370,47 @@ fn read_linked(found: &Found, path: &str, max_bytes: usize) -> Result<String, To
     }
     let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
-    let mut out = format!("# skill: {} — {path}\n\n", found.name);
-    // `#2127`: this answer had no ceiling of its own, so a `references/` file past
-    // `tools.max_output_bytes` was built in full and then cut by the caller's cap wherever it
-    // fell — mid-line, with nothing saying which tool had been cut (`#2014`'s shape, one verb on).
-    // `#2321`: the file's lines go in one at a time, so the copy stops at that same ceiling.
-    push_capped(&mut out, &text, max_bytes);
-    Ok(out)
+    let header = format!("# skill: {} — {path}\n\n", found.name);
+    let mut full = String::with_capacity(header.len() + text.len());
+    full.push_str(&header);
+    full.push_str(&text);
+    let full_fp = crate::memory_bank::fingerprint(&full);
+    let spill = scope.and_then(|s| s.run.spill.as_ref());
+    let note = if full.len() > max_bytes {
+        spill_marker(spill, &full, max_bytes)
+    } else {
+        None
+    };
+    let marker = note.as_deref().unwrap_or(crate::tools::TRUNCATION_MARKER);
+    let (rendered, truncated) = if full.len() <= max_bytes {
+        (full.clone(), false)
+    } else {
+        let mut out = header.clone();
+        // `#2127`: this answer had no ceiling of its own, so a `references/` file past
+        // `tools.max_output_bytes` was built in full and then cut by the caller's cap wherever it
+        // fell — mid-line, with nothing saying which tool had been cut (`#2014`'s shape, one verb on).
+        // `#2321`: the file's lines go in one at a time, so the copy stops at that same ceiling.
+        let fit = push_capped_with(&mut out, &text, max_bytes, marker);
+        (out, !fit)
+    };
+    if let Some(scope) = scope {
+        let displayed_fp = crate::memory_bank::fingerprint(&rendered);
+        if let Some(prev_seq) =
+            scope.find_loaded_skill(&found.name, Some(path), full_fp, displayed_fp)
+        {
+            return Ok(skill_already_loaded_note(&found.name, Some(path), prev_seq));
+        }
+    }
+    if truncated && note.is_some() {
+        if let Some(spill) = spill {
+            if spill.write(&full).is_none() {
+                let mut out = header;
+                push_capped(&mut out, &text, max_bytes);
+                return Ok(out);
+            }
+        }
+    }
+    Ok(rendered)
 }
 
 /// `skill_search`: the fourth verb, for the skills the index could not fit (`#350`).
@@ -1868,5 +2024,208 @@ mod tests {
             .await);
         assert!(message.contains("limit"), "{message}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    fn skill_view_exchange(
+        call_id: &str,
+        args: &Value,
+        result: &str,
+        seq: u64,
+    ) -> [crate::message::Message; 2] {
+        let ask = crate::message::Message::assistant_tool_calls(
+            None,
+            vec![crate::message::ToolCall {
+                id: call_id.to_string(),
+                kind: "function".to_string(),
+                function: crate::message::FunctionCall {
+                    name: "skill_view".to_string(),
+                    arguments: args.to_string(),
+                },
+            }],
+        );
+        let mut ans = crate::message::Message::tool_result(call_id, result);
+        ans.seq = Some(seq);
+        [ask, ans]
+    }
+
+    /// `#3253`: repeated `skill_view` calls within the active request window return a short
+    /// back-reference naming `message #seq`, while disk edits or compaction/pruning reload the
+    /// full body.
+    #[tokio::test]
+    async fn skill_view_deduplicates_in_active_window_and_invalidates_on_edit_or_compaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let tool = SkillViewTool::new(root(tmp.path()));
+        let run = crate::tools::RunScope::new("s-dedup");
+        let registry = crate::tools::ToolRegistry::new(crate::tools::DEFAULT_OUTPUT_CAP);
+        let approver = crate::tools::AllowAll;
+        let scope = CallScope {
+            approver: &approver,
+            run: &run,
+            registry: &registry,
+            call_id: Some("c1"),
+            authority: Default::default(),
+        };
+
+        // Call 1 returns the full skill body.
+        let args = json!({"name": "backup"});
+        let first = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert!(first.contains("Run the script."), "{first}");
+
+        // Sync active request window with call 1 at message #2; call 2 deduplicates.
+        let mut window = Vec::new();
+        window.extend(skill_view_exchange("c1", &args, &first, 2));
+        run.loaded_skills.sync_from_messages(&window);
+        let second = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert_eq!(
+            second,
+            "# skill: backup — already loaded verbatim at message #2 in this session \
+             (unchanged on disk); refer to it there."
+        );
+
+        // Linked files deduplicate independently by (name, path).
+        let linked_args = json!({"name": "backup", "path": "references/layout.md"});
+        let linked_first = tool.call_scoped(linked_args.clone(), &scope).await.unwrap();
+        assert!(linked_first.contains("the layout"), "{linked_first}");
+        window.extend(skill_view_exchange("c2", &linked_args, &linked_first, 5));
+        run.loaded_skills.sync_from_messages(&window);
+        let linked_second = tool.call_scoped(linked_args.clone(), &scope).await.unwrap();
+        assert_eq!(
+            linked_second,
+            "# skill: backup — references/layout.md — already loaded verbatim at message #5 \
+             in this session (unchanged on disk); refer to it there."
+        );
+
+        // Editing SKILL.md on disk changes the fingerprint, so the next call returns the new body.
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            "---\nname: backup\ndescription: Back up the host.\n---\nRun the updated script.\n",
+        );
+        let updated = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert!(updated.contains("Run the updated script."), "{updated}");
+
+        // Sync the updated body at message #8, then simulate pruning/compaction dropping #8.
+        window.extend(skill_view_exchange("c3", &args, &updated, 8));
+        run.loaded_skills.sync_from_messages(&window);
+        let dedup_updated = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert!(dedup_updated.contains("message #8"), "{dedup_updated}");
+
+        // Pruned stub no longer starts with `# skill: ` -> reloads full body.
+        let mut pruned_window = window.clone();
+        if let Some(last) = pruned_window.last_mut() {
+            last.content = Some("[pruned: earlier tool result]".to_string());
+        }
+        // Also drop the earlier #2 copy so only the pruned #8 remains.
+        pruned_window.drain(0..2);
+        run.loaded_skills.sync_from_messages(&pruned_window);
+        let after_prune = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert!(
+            after_prune.contains("Run the updated script."),
+            "{after_prune}"
+        );
+
+        // Compaction removes the skill_view messages completely -> reloads full body.
+        run.loaded_skills.sync_from_messages(&[]);
+        let after_compact = tool.call_scoped(args, &scope).await.unwrap();
+        assert!(
+            after_compact.contains("Run the updated script."),
+            "{after_compact}"
+        );
+    }
+
+    /// `#3253`: oversized `skill_view` outputs spill the full rendered text via `Spill`, point the
+    /// model to `read_file`, deduplicate against the spilled load, and still detect edits past the
+    /// truncation boundary.
+    #[tokio::test]
+    async fn skill_view_spills_on_truncation_and_tracks_full_content_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let tail_v1 = "FINAL_TAIL_MARKER_V1\n";
+        let long_body = format!("{}{tail_v1}", "line of the procedure\n".repeat(400));
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            &format!("---\nname: backup\ndescription: Run the script.\n---\n{long_body}"),
+        );
+        let long_ref = format!("{}LINKED_TAIL_V1\n", "reference row\n".repeat(400));
+        write(
+            &tmp.path().join("skills/backup/references/layout.md"),
+            &long_ref,
+        );
+
+        let spill = Spill {
+            root: tmp.path().join("state/tool-output"),
+            session: "s-spill".to_string(),
+        };
+        let tool = SkillViewTool::new(root(tmp.path())).with_max_bytes(2048);
+        let run = crate::tools::RunScope::new("s-spill").with_spill(Some(spill));
+        let registry = crate::tools::ToolRegistry::new(crate::tools::DEFAULT_OUTPUT_CAP);
+        let approver = crate::tools::AllowAll;
+        let scope = CallScope {
+            approver: &approver,
+            run: &run,
+            registry: &registry,
+            call_id: Some("c1"),
+            authority: Default::default(),
+        };
+
+        let args = json!({"name": "backup"});
+        let first = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert!(first.len() <= 2048, "{} bytes", first.len());
+        assert!(first.contains("read_file opens it]"), "{first}");
+        assert!(first.contains("Linked files"), "{first}");
+
+        // Extract the spilled file path and verify it holds the complete untruncated body.
+        let path_start = first.find(" are in ").unwrap() + " are in ".len();
+        let path_end = first[path_start..].find(" — read_file opens it]").unwrap() + path_start;
+        let spilled_text = std::fs::read_to_string(&first[path_start..path_end]).unwrap();
+        assert!(
+            spilled_text.contains("FINAL_TAIL_MARKER_V1"),
+            "{spilled_text}"
+        );
+        assert!(
+            spilled_text.contains("- references/layout.md"),
+            "{spilled_text}"
+        );
+
+        // Sync active window: second call deduplicates against the spilled message #7.
+        let window = skill_view_exchange("c1", &args, &first, 7);
+        run.loaded_skills.sync_from_messages(&window);
+        let second = tool.call_scoped(args.clone(), &scope).await.unwrap();
+        assert_eq!(
+            second,
+            "# skill: backup — already loaded verbatim at message #7 in this session \
+             (unchanged on disk); refer to it there."
+        );
+
+        // Edit only the tail *past* the 2048-byte cutoff: the full fingerprint must change and reload.
+        let long_body_v2 = format!(
+            "{}FINAL_TAIL_MARKER_V2\n",
+            "line of the procedure\n".repeat(400)
+        );
+        write(
+            &tmp.path().join("skills/backup/SKILL.md"),
+            &format!("---\nname: backup\ndescription: Run the script.\n---\n{long_body_v2}"),
+        );
+        let third = tool.call_scoped(args, &scope).await.unwrap();
+        assert!(third.contains("read_file opens it]"), "{third}");
+        let p2_start = third.find(" are in ").unwrap() + " are in ".len();
+        let p2_end = third[p2_start..].find(" — read_file opens it]").unwrap() + p2_start;
+        let spilled_v2 = std::fs::read_to_string(&third[p2_start..p2_end]).unwrap();
+        assert!(spilled_v2.contains("FINAL_TAIL_MARKER_V2"));
+
+        // Linked file truncation also spills cleanly.
+        let linked = tool
+            .call_scoped(
+                json!({"name": "backup", "path": "references/layout.md"}),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert!(linked.len() <= 2048, "{} bytes", linked.len());
+        assert!(linked.contains("read_file opens it]"), "{linked}");
+        let lp_start = linked.find(" are in ").unwrap() + " are in ".len();
+        let lp_end = linked[lp_start..].find(" — read_file opens it]").unwrap() + lp_start;
+        let linked_spilled = std::fs::read_to_string(&linked[lp_start..lp_end]).unwrap();
+        assert!(linked_spilled.contains("LINKED_TAIL_V1"));
     }
 }
