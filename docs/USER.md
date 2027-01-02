@@ -6094,7 +6094,7 @@ allow = []
 ```
 
 `eclipse config init` writes this block; `eclipse config show` prints the effective order and,
-for each hook, the point it is wired at (`redact-secrets @ on_outcome`). Loading refuses, naming
+for each hook, the point it is wired at (`redact-secrets @ on_dispatch, on_outcome, on_run_settled`). Loading refuses, naming
 the key and the file:
 
 - a name in `order` that no build knows (the message lists the names that exist);
@@ -7617,9 +7617,9 @@ and leaves the file `0600`. The password itself is never printed, never written 
 your shell history. Restart the dashboard; the form now asks for a user and a password, which a
 password manager can fill.
 
-The name is needed on the first run and remembered after: `--stdin` without `--user` and with no
-`ECLIPSE_WEB_USER` in `.env` is refused, because a pipe has nothing to answer a prompt with and the
-first line of it is the password.
+The name is needed on the first run and remembered after: `--stdin` without a `<user>` argument
+and with no `ECLIPSE_WEB_USER` in `.env` is refused, because a pipe has nothing to answer a prompt
+with and the first line of it is the password.
 
 **With the token** (what every install has before that): the form asks for one thing, the value of
 `web.auth_token`. Once a password is set the token stops signing in at the form — the password is
@@ -7632,8 +7632,9 @@ Either way, a right sign-in sets a cookie
 as for a wrong password, so the form cannot be used to find out which usernames exist.
 `POST /logout` clears the cookie.
 
-- **Repeated failures slow down.** Four free attempts, then a wait that doubles up to five minutes,
-  answered with HTTP 429 and the seconds remaining. A locked-out attempt costs nothing to refuse.
+- **Repeated failures slow down.** Two free attempts, then a wait that doubles from 1 second up to
+  60 seconds, answered with HTTP 429 and the seconds remaining. A locked-out attempt costs nothing
+  to refuse.
 - The cookie is an opaque random id, not the token. Logins are kept **in memory** for
   12 hours; at most 32 are kept at once (the oldest is evicted); restarting the server
   signs everyone out.
@@ -8237,7 +8238,8 @@ compaction and the `verify` gate all work end to end and are covered by the test
 beyond Telegram, non-OpenAI provider protocols, any plugin runtime other than "run a command" (no
 WASM, no in-process scripting), a security boundary around `shell` (`shell_isolate` bounds what a
 call can touch; it is namespaces and cgroups, not seccomp), TLS and multi-user auth on the
-dashboard, and a browser. All four crates are on crates.io, and release binaries exist for every
+dashboard, and a bundled browser (the five `browser_*` tools drive an external Chrome/CDP or
+camoufox instance you run). All four crates are on crates.io, and release binaries exist for every
 tag, up to and including the newest — `git tag --sort=-v:refname | head -1` names it. The
 authoritative list is [what it does not do](../README.md#what-it-does-not-do); this guide describes
 the code as it is and should be updated together with it.
