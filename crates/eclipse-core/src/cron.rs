@@ -706,6 +706,28 @@ fn ensure_parses(path: &Path, text: &str) -> Result<()> {
         })
 }
 
+/// `#3209`: semantic check for `replace_job` so an invalid edit (duplicate name, broken
+/// `context_from` ordering, empty prompt, prompt+script conflict) is rejected before writing.
+fn validate_jobs_text(path: &Path, text: &str) -> Result<()> {
+    let raw: RawFile = toml::from_str(text).map_err(|e| Error::Parse {
+        path: path.to_path_buf(),
+        message: format!("the new job list would not parse, so nothing was written: {e}"),
+    })?;
+    let mut validated: Vec<Job> = Vec::with_capacity(raw.jobs.len());
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in raw.jobs {
+        if !names.insert(r.name.clone()) {
+            return Err(Error::Config(format!(
+                "duplicate job name `{}` in job list",
+                r.name
+            )));
+        }
+        let built = build_job(r, &validated)?;
+        validated.push(built);
+    }
+    Ok(())
+}
+
 /// Append a job to the file, creating it with a one-line explanation if it does not exist.
 ///
 /// Appending never touches what is already there, so comments and hand-formatting survive a
@@ -807,6 +829,9 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let updated = with_block_replaced(&text, job)
         .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
     ensure_parses(&path, &updated)?;
+    // `#3209`: validate the updated file semantically (names, duplicates, prompt/script rules,
+    // `context_from` order) before atomically replacing `jobs.toml`, matching `append_job`.
+    validate_jobs_text(&path, &updated)?;
     let before = load(root)
         .ok()
         .and_then(|jobs| jobs.into_iter().find(|j| j.name == job.name));
@@ -1060,7 +1085,11 @@ async fn monitor_text_capped(
             let (program, args) = argv
                 .split_first()
                 .ok_or_else(|| Error::Monitor("an empty `monitor` command".to_string()))?;
-            let mut child = tokio::process::Command::new(program)
+            let mut cmd = tokio::process::Command::new(program);
+            // `#3210`: scrub the parent environment before spawning external monitor scripts so
+            // provider API keys and secrets are never leaked to monitor subprocesses.
+            crate::childenv::scrub(&mut cmd);
+            let mut child = cmd
                 .args(args)
                 .current_dir(cwd)
                 .stdout(std::process::Stdio::piped())

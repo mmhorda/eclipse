@@ -353,7 +353,10 @@ mod tests {
              [[channel]]\nname = \"signal\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
         )
         .unwrap();
-        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["lanep".into()]);
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust.push("lanep".into());
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["lanep".into()])
+            .with_config_mcp(&cfg);
         assert!(plugins.problems.is_empty(), "{:?}", plugins.problems);
 
         let provider = std::sync::Arc::new(Fixed {
@@ -424,7 +427,10 @@ mod tests {
              [[channel]]\nname = \"mutelane\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
         )
         .unwrap();
-        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["mute".into()]);
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust.push("mute".into());
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["mute".into()])
+            .with_config_mcp(&cfg);
         let provider = std::sync::Arc::new(Fixed {
             reply: "must never answer".into(),
             seen: std::sync::Mutex::new(Vec::new()),
@@ -497,7 +503,10 @@ mod tests {
              [[channel]]\nname = \"threadlane\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
         )
         .unwrap();
-        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["router".into()]);
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust.push("router".into());
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["router".into()])
+            .with_config_mcp(&cfg);
         let provider = std::sync::Arc::new(Fixed {
             reply: "no model turn".into(),
             seen: std::sync::Mutex::new(Vec::new()),
@@ -561,7 +570,10 @@ mod tests {
              [[channel]]\nname = \"blanklane\"\ncommand = [\"sh\", \"c.sh\"]\ncwd = \"plugin\"\n",
         )
         .unwrap();
-        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["blank".into()]);
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust.push("blank".into());
+        let plugins = crate::plugins::load(&[tmp.path().join("plugins")], &["blank".into()])
+            .with_config_mcp(&cfg);
         let provider = std::sync::Arc::new(Fixed {
             reply: "the model answered instead".into(),
             seen: std::sync::Mutex::new(Vec::new()),

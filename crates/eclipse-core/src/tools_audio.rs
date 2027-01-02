@@ -185,7 +185,7 @@ impl Tool for TranscribeTool {
                     media.name
                 )));
             }
-            None if ext_is_pcm => {}
+            None if crate::audio::is_iso_bmff(&bytes) || ext_is_pcm => {}
             None => {
                 return Err(ToolError::Failed(format!(
                     "`{requested}` has neither an audio header nor a `.pcm` name: transcribing \
@@ -494,6 +494,9 @@ impl Tool for SpeakTool {
                 format!(", {container}")
             }
             Some(container) => format!(", {container} bytes rather than {format}"),
+            None if crate::audio::is_iso_bmff(&audio_bytes) => {
+                format!(", MP4 bytes rather than {format}")
+            }
             None if format == "pcm" => ", pcm (headerless)".to_string(),
             None => ", audio".to_string(),
         };

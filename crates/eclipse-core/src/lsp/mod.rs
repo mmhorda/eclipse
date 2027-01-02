@@ -187,6 +187,9 @@ impl LspConfig {
     /// The first server that answers for `ext` (`.rs`, `rs`, `RS` are the same extension).
     pub fn server_for(&self, ext: &str) -> Option<&ServerSpec> {
         let wanted = normalise_ext(ext);
+        if wanted.is_empty() {
+            return None;
+        }
         self.server
             .iter()
             .find(|spec| spec.extensions.iter().any(|e| normalise_ext(e) == wanted))
@@ -212,6 +215,12 @@ impl LspConfig {
             if spec.extensions.is_empty() {
                 return Err(crate::Error::Config(format!(
                     "lsp.server: `{}` names no `extensions`, so no file can ever reach it",
+                    spec.name
+                )));
+            }
+            if spec.extensions.iter().any(|e| normalise_ext(e).is_empty()) {
+                return Err(crate::Error::Config(format!(
+                    "lsp.server: `{}` contains an empty or dot-only entry in `extensions`",
                     spec.name
                 )));
             }
@@ -282,9 +291,13 @@ pub fn extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// One spelling for an extension: lowercase, with the leading dot.
+/// One spelling for an extension: lowercase, with the leading dot, or `""` when empty/dot-only
+/// (`#3200`).
 pub fn normalise_ext(ext: &str) -> String {
     let trimmed = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
     format!(".{trimmed}")
 }
 

@@ -414,40 +414,70 @@ pub fn table_aligns(line: &str, columns: usize) -> Option<Vec<Align>> {
 /// rendered the other lost its table altogether. The backticks are kept in the cell; `inline` is
 /// what turns them into a code span. A backtick run with no closing run of the same length is not
 /// a code span, so one stray backtick cannot swallow the rest of the row.
+///
+/// `#3205`: pre-index all backtick runs in a single linear pass so a line with `|` and many
+/// unmatched backticks runs in O(n) time instead of O(n²).
 fn table_row(line: &str) -> Option<Vec<String>> {
     let t = line.trim();
     if !t.contains('|') {
         return None;
     }
+    let bytes = t.as_bytes();
+    let mut by_len: std::collections::HashMap<usize, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    {
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'`' {
+                let start = idx;
+                while idx < bytes.len() && bytes[idx] == b'`' {
+                    idx += 1;
+                }
+                by_len.entry(idx - start).or_default().push_back(start);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     let mut cells: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut chars = t.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&'|') => {
-                chars.next();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
                 cur.push('|');
+                i += 2;
             }
-            '`' => {
-                let mut run = String::from('`');
-                while chars.peek() == Some(&'`') {
-                    run.push(chars.next().unwrap_or('`'));
+            b'`' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
                 }
-                let n = run.chars().count();
-                cur.push_str(&run);
-                // When this run opens a code span, take the rest of it — backticks included — into
-                // the cell, so a pipe inside it is text rather than a cell edge.
-                let rest: String = chars.clone().collect();
-                if let Some(span) = code_span_text(&rest, n) {
-                    let tail = span.to_string();
-                    cur.push_str(&tail);
-                    for _ in 0..tail.chars().count() {
-                        chars.next();
+                let n = i - start;
+                let closer = by_len.get_mut(&n).and_then(|q| {
+                    while q.front().is_some_and(|&pos| pos <= start) {
+                        q.pop_front();
                     }
+                    q.front().copied()
+                });
+                if let Some(close_start) = closer {
+                    let end = close_start + n;
+                    cur.push_str(&t[start..end]);
+                    i = end;
+                } else {
+                    cur.push_str(&t[start..i]);
                 }
             }
-            '|' => cells.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
+            b'|' => {
+                cells.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+            _ => {
+                let ch = t[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
     cells.push(cur);
@@ -461,32 +491,6 @@ fn table_row(line: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(cells.iter().map(|c| c.trim().to_string()).collect())
-}
-
-/// How much of `rest` a code-span run of `run` backticks spans, when it spans anything: the
-/// closing run and everything between (`#2888`).
-///
-/// A code span is allowed to contain a `|`, which is the whole point — the run is paired with the
-/// next run of the *same length* anywhere on the line, and the pipes between them are its text.
-/// `None` when there is no such run, so a backtick that opens nothing leaves the row split on its
-/// pipes exactly as it was.
-fn code_span_text(rest: &str, run: usize) -> Option<&str> {
-    let mut i = 0usize;
-    let bytes = rest.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            if i - start == run {
-                return Some(&rest[..i]);
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
 }
 
 /// The alignments a `|---|:---:|---:|` delimiter row asks for, and only when it has exactly one

@@ -6676,6 +6676,10 @@ Rules, and an answer that breaks them is thrown away whole:
         // every turn in between read `ctx N tokens · no budget` and compacted against nothing.
         self.learn_window_for_this_run().await;
         let run_provider = self.provider_for_run()?;
+        // `#3214`: persist queued steers beside the session so steers pushed before a crash,
+        // exit, or approval defer survive into the resumed run.
+        opts.steer
+            .attach_backing(self.store.dir().join(format!("{session_id}.steer.json")));
         let scope = crate::tools::RunScope::new(&session_id)
             .cancellable(cancel)
             .with_calls(&opts.calls)

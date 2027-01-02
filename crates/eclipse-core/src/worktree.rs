@@ -218,21 +218,25 @@ impl WorktreeRun {
             //
             // Only a branch this add *created* is ours to delete: if the name was taken before we
             // asked, git refused it and the existing ref is the person's, not debris.
-            let branch_was_there = git_run(
-                &me.repo_root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{branch}"),
-                ],
-            )
-            .is_ok_and(|out| out.status.success());
+            // `#3215`: three-way check — only exit code 1 ("ref does not exist") confirms the
+            // branch was absent; rev-parse errors or timeouts must NOT trigger `branch -D`.
+            let branch_was_absent = matches!(
+                git_run(
+                    &me.repo_root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{branch}"),
+                    ],
+                ),
+                Ok(out) if out.status.code() == Some(1)
+            );
             let added = git_run(
                 &me.repo_root,
                 &["worktree", "add", "-b", &branch, &wt_str, &me.base_commit],
             );
-            if !branch_was_there && !matches!(&added, Ok(out) if out.status.success()) {
+            if branch_was_absent && !matches!(&added, Ok(out) if out.status.success()) {
                 let _ = git_run(&me.repo_root, &["branch", "-D", &branch]);
             }
             let added = added?;
