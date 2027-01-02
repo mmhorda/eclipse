@@ -1386,6 +1386,7 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
         gate: Duration::from_secs(GATE_SECS),
         // `#1670`: what the progress block may draw is decided by the chat.
         dm: message.chat.is_dm(),
+        requester: message.from.as_ref().and_then(|u| u.id),
     };
     // `#1487`: ⚡ before anything else, and before `ingest` in particular — a
     // 300 s download is exactly the wait this answers. A reaction costs no
@@ -1393,50 +1394,9 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
     // spending the chat's attention.
     let reactor = Reactor::new(turn_lane.clone(), reply_to, turn_reacts);
     reactor.set(Stage::Accepted).await;
-    // `#1138`: the bytes are fetched inside the turn, so the lane has already
-    // asked Telegram for the next update while this one is still downloading.
-    let got = ingest(
-        &turn_state,
-        &turn_client,
-        &turn_base,
-        &turn_token,
-        &message,
-        send_timeout,
-    )
-    .await;
-    // `#1174`: say what was heard before the answer. A transcript nobody sees is a
-    // fact the turn is acting on that the person cannot check.
-    for heard in &got.heard {
-        let line = transcript_echo(heard);
-        if let Err(err) = send_message(
-            &turn_client,
-            &turn_base,
-            &turn_token,
-            chat_id,
-            Reply::progress(&line, thread),
-            send_timeout,
-        )
-        .await
-        {
-            let clean = sanitize(&err, &turn_token);
-            eprintln!("[telegram] lane ({turn_label}): could not echo a transcript: {clean}");
-        }
-    }
-    let prompt = if got.notes.is_empty() {
-        prompt
-    } else {
-        format!("{}\n\n{prompt}", got.notes.join("\n"))
-    };
-    // `#1095`: a line that names a command is answered by the table, in this
-    // task and before the agent can see it. `/help` used to be a prompt — the
-    // model answered what it thought the word meant — and `/stop` could not stop
-    // the turn it was sent to stop.
-    // `#1773`: a command's finish mark is the lane's to paint *after* the answer is
-    // delivered, so the reactor comes back with the answer instead of being painted
-    // here — a reply that never sent used to be marked 🔥 anyway.
-    // `#2030`: the finish mark is not painted here. `command` owns the reactor a
-    // command answers with; `turn` owns the one a model turn does, and it is painted
-    // below, once the delivery has said whether the words reached the chat.
+    // `#1095`, `#3168`: check `turn_answered` (e.g. `/stop` answered in the poll loop) and
+    // `lane_command` BEFORE running `ingest`, so slash commands sent as media captions never waste
+    // download/transcription work or echo transcripts before discarding them.
     let mut turn: Option<Reactor> = None;
     let mut stopped = false;
     let mut leftover: Vec<String> = Vec::new();
@@ -1446,9 +1406,44 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
         None => match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
             // `#1487`: a command the table answered is a finished turn too.
             Some(answer) => (Ok(answer), Some(reactor)),
-            // A model turn: the reactor goes back to the caller of `run_bot_turn`,
-            // because only the delivery below knows whether the answer landed.
+            // A model turn: now download/transcribe attachments and run the turn.
             None => {
+                // `#1138`: the bytes are fetched inside the turn, so the lane has already
+                // asked Telegram for the next update while this one is still downloading.
+                let got = ingest(
+                    &turn_state,
+                    &turn_client,
+                    &turn_base,
+                    &turn_token,
+                    &message,
+                    send_timeout,
+                )
+                .await;
+                // `#1174`: say what was heard before the answer. A transcript nobody sees is a
+                // fact the turn is acting on that the person cannot check.
+                for heard in &got.heard {
+                    let line = transcript_echo(heard);
+                    if let Err(err) = send_message(
+                        &turn_client,
+                        &turn_base,
+                        &turn_token,
+                        chat_id,
+                        Reply::progress(&line, thread),
+                        send_timeout,
+                    )
+                    .await
+                    {
+                        let clean = sanitize(&err, &turn_token);
+                        eprintln!(
+                            "[telegram] lane ({turn_label}): could not echo a transcript: {clean}"
+                        );
+                    }
+                }
+                let prompt = if got.notes.is_empty() {
+                    prompt
+                } else {
+                    format!("{}\n\n{prompt}", got.notes.join("\n"))
+                };
                 // `#2374`: the queue this run drains, reachable by the poll loop while it works
                 // and by the dashboard's `steer` row while it is live.
                 let steer = Steer::new();
@@ -1676,19 +1671,35 @@ async fn run_turn(job: TurnJob) -> Vec<String> {
                     message_id: id,
                 },
             );
-    } else if let LaneAnswer::Card {
-        slot: Some(slot), ..
-    } = &answer
-    {
-        // `#1523`: the send failed, so there is no message to press — and the
-        // token it minted is now unreachable: `CARDS` would hold it for the life of
-        // the process. The slot has nothing to point at either (it is only written
-        // on success), so both halves go.
-        cards()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&slot.token);
-        forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
+    } else if drawn.is_none() {
+        if let LaneAnswer::Card { markup, slot, .. } = &answer {
+            // `#1523`, `#3167`: the send failed, so there is no message to press — remove the token
+            // from `CARDS` whether the card took a conversation slot (`slot: Some`) or not (e.g.
+            // `budget_card`'s `CardKind::Continue`, `slot: None`, which holds a boxed `TurnJob`).
+            let mut map = cards().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = slot {
+                map.remove(&slot.token);
+                drop(map);
+                forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
+            } else if let Some(rows) = markup
+                .get("inline_keyboard")
+                .and_then(serde_json::Value::as_array)
+            {
+                for row in rows {
+                    if let Some(buttons) = row.as_array() {
+                        for btn in buttons {
+                            if let Some(tok) = btn
+                                .get("callback_data")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|d| d.split(':').next())
+                            {
+                                map.remove(tok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     leftover
 }
@@ -2021,6 +2032,9 @@ fn membership_note(chat: i64, title: Option<&str>, was: &str, now: &str, allowed
 
 #[derive(Clone, Deserialize)]
 struct TelegramUser {
+    /// `#3166`: sender user id, used to verify group secret-prompt replies belong to the requester.
+    #[serde(default)]
+    id: Option<i64>,
     #[serde(default)]
     is_bot: bool,
     /// Names who was quoted in a reply (`#1070`); absent in fixtures that only check routing.
@@ -4769,10 +4783,17 @@ async fn press(
     // nothing — the redraw had minted a token the slot never learned — so the live card stayed on
     // screen and the toast claimed it was closed.
     if choice == "x" {
-        let slot = card_slots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&slot_key(&card.bot, chat, api_base));
+        // `#3169`: only remove and delete the conversation's slot when this press's token is still
+        // the live slot holder, matching `retoken` and `forget_card`.
+        let slot = {
+            let mut slots = card_slots().lock().unwrap_or_else(|e| e.into_inner());
+            let key = slot_key(&card.bot, chat, api_base);
+            if slots.get(&key).is_some_and(|s| s.token == token) {
+                slots.remove(&key)
+            } else {
+                None
+            }
+        };
         // `#2198`: `deleteMessage` is network I/O, and the press has to be acknowledged before the
         // work it starts (`#1143`) — so the delete is deferred the way a restart is (`#1612`). The
         // token is already out of `CARDS`: the right to press the card must not wait for the
@@ -5479,7 +5500,16 @@ async fn lane_command(
     // `#1507`: read, never create. This was `lane_session`, which *mints* the bot's row on demand,
     // so every command in a fresh chat left an empty conversation behind and `/new` could never
     // tell "nothing to file" from "a row exists". Both lookups here are reads.
-    let session = lane_row(&state, bot_name, chat).map(|row| row.id);
+    // `#3171`: run synchronous SQLite lookups off the lane's `current_thread` poll runtime so
+    // `/stop` never blocks polling for other bots/chats sharing the lane.
+    let session = tokio::task::spawn_blocking({
+        let state = state.clone();
+        let bot = bot_name.to_string();
+        move || lane_row(&state, &bot, chat).map(|row| row.id)
+    })
+    .await
+    .ok()
+    .flatten();
     match commands::parse(&line, Front::Telegram) {
         // `/model` is the lane's own (`#1095`): it draws a picker, and it acts on the *bot's*
         // agent. `verb::serve` would answer with the dashboard's read-out sentence and, worse,
@@ -6269,8 +6299,8 @@ enum Piece {
         /// How many identical calls this line stands for, so a retry loop is one row and not forty.
         count: usize,
     },
-    /// What a call produced, under it.
-    Verdict { ok: bool, text: String },
+    /// What a call produced, under it (`#3170`: three-state outcome so cancelled calls paint `■`).
+    Verdict { state: VerdictState, text: String },
     /// `#1485`: the settled memory write, as its own last line — the only line in the block that is
     /// about the turn rather than about what the model did with it.
     Retain(String),
@@ -6507,8 +6537,15 @@ impl Progress {
                     self.calls.remove(&call_id);
                     return false;
                 }
+                let state = if eclipse_core::cancel::is_cancelled_sentence(&output) {
+                    VerdictState::Cancelled
+                } else if is_error {
+                    VerdictState::Failed
+                } else {
+                    VerdictState::Ok
+                };
                 let piece = Piece::Verdict {
-                    ok: !is_error,
+                    state,
                     text: eclipse_core::present::verdict(&name, &output, is_error),
                 };
                 match self.calls.remove(&call_id) {
@@ -6832,15 +6869,15 @@ impl Progress {
                     out.push_str(block);
                 }
             }
-            (Piece::Verdict { ok, text }, Flavour::Html) => {
+            (Piece::Verdict { state, text }, Flavour::Html) => {
                 out.push_str(&format!(
                     "<blockquote>{} {}</blockquote>",
-                    mark(*ok),
+                    mark(*state),
                     escape(text)
                 ));
             }
-            (Piece::Verdict { ok, text }, Flavour::Plain) => {
-                out.push_str(&format!("   {} {text}", mark(*ok)));
+            (Piece::Verdict { state, text }, Flavour::Plain) => {
+                out.push_str(&format!("   {} {text}", mark(*state)));
             }
             // `#1611`: drawn the way a call is drawn — a bold header through `present::line`, whose
             // empty face leaves no dangling space (`#1124`) — and never a `<pre>`: there is no
@@ -6946,10 +6983,10 @@ impl Progress {
                 };
                 Self::header_fitted(&head, &suffix, room)
             }
-            (Piece::Verdict { ok, text }, Flavour::Html) => {
+            (Piece::Verdict { state, text }, Flavour::Html) => {
                 // Two blockquote tags and the mark with its space are twenty-seven.
                 let inner = Self::clip_units(&escape(text), room.saturating_sub(27));
-                format!("<blockquote>{} {inner}</blockquote>", mark(*ok))
+                format!("<blockquote>{} {inner}</blockquote>", mark(*state))
             }
             // `#1611`: the clock line is short enough never to reach here, but a `<b>` cut in half
             // is a `400`, so the words inside it are what gets clipped if it ever does.
@@ -6984,12 +7021,19 @@ impl Progress {
     }
 }
 
-/// `✔`/`✖`, the pair every Eclipse surface draws a verdict with.
-fn mark(ok: bool) -> &'static str {
-    if ok {
-        "✔"
-    } else {
-        "✖"
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerdictState {
+    Ok,
+    Failed,
+    Cancelled,
+}
+
+/// `✔`/`■`/`✖`, the three-state marks every Eclipse surface draws a verdict with (`#3170`).
+fn mark(state: VerdictState) -> &'static str {
+    match state {
+        VerdictState::Ok => "✔",
+        VerdictState::Cancelled => "■",
+        VerdictState::Failed => "✖",
     }
 }
 
@@ -7645,6 +7689,9 @@ struct Lane {
     /// group has more readers than the person whose workspace they came from, so the block asks
     /// this before it draws them.
     dm: bool,
+    /// `#3166`: the Telegram user id that triggered this turn, so group secret prompts accept only
+    /// replies from the requesting user.
+    requester: Option<i64>,
 }
 
 /// A gate card a run is waiting on (`#1140`).
@@ -7915,6 +7962,8 @@ struct SecretWaiter {
     tx: tokio::sync::oneshot::Sender<String>,
     prompt_message: i64,
     generation: u64,
+    /// `#3166`: user id of the requester; required to match in non-DM chats.
+    requester: Option<i64>,
 }
 
 /// Whether `message` is the answer to an open secret prompt in `bot`'s chat.
@@ -7940,11 +7989,20 @@ fn answers_open_secret(entry: &SecretWaiter, message: &TelegramMessage) -> bool 
         .text
         .as_deref()
         .is_some_and(|t| !t.trim().is_empty() && !t.trim_start().starts_with('/'));
+    if !text_only {
+        return false;
+    }
+    if message.chat.is_dm() {
+        return true;
+    }
     let quotes_prompt = message
         .reply_to_message
         .as_ref()
         .is_some_and(|r| r.message_id == entry.prompt_message);
-    text_only && (quotes_prompt || message.chat.is_dm())
+    // `#3166`: in group chats, require both quoting the prompt AND matching the requester's user id.
+    let same_sender =
+        entry.requester.is_some() && message.from.as_ref().and_then(|u| u.id) == entry.requester;
+    quotes_prompt && same_sender
 }
 
 fn pending_secrets() -> &'static PendingSecrets {
@@ -8212,6 +8270,7 @@ impl Approver for TelegramApprover {
                     tx,
                     prompt_message: 0,
                     generation,
+                    requester: self.lane.requester,
                 },
             );
         }
@@ -10003,6 +10062,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             gate: Duration::from_secs(1),
             dm: true,
+            requester: None,
         }
     }
 
@@ -12270,6 +12330,7 @@ mod tests {
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
                 dm: true,
+                requester: None,
             },
             last: std::sync::Mutex::new(None),
             display,
@@ -12294,6 +12355,7 @@ mod tests {
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
                 dm,
+                requester: None,
             },
             last: std::sync::Mutex::new(None),
             // The default: what a config that sets nothing draws (`#2272`).
@@ -14517,6 +14579,7 @@ mod tests {
             tx: tokio::sync::oneshot::channel().0,
             prompt_message: 0,
             generation: 1,
+            requester: Some(100),
         };
         assert!(
             !answers_open_secret(&unposted, &dm("my password")),
@@ -14528,6 +14591,7 @@ mod tests {
             tx: tokio::sync::oneshot::channel().0,
             prompt_message: 7,
             generation: 2,
+            requester: Some(100),
         };
         assert!(
             answers_open_secret(&posted, &dm("my password")),
@@ -14536,15 +14600,20 @@ mod tests {
         // A command is never the secret, with or without a prompt id.
         assert!(!answers_open_secret(&posted, &dm("/stop")));
         // In a group, an ordinary unquoted message is not the secret either — only one quoting
-        // the prompt.
-        let group = |reply_to: Option<i64>| TelegramMessage {
+        // the prompt from the same requesting user (`#3166`).
+        let group = |reply_to: Option<i64>, sender: Option<i64>| TelegramMessage {
             message_id: 21,
             chat: TelegramChat {
                 id: 43,
                 title: Some("team".to_string()),
                 kind: Some("group".to_string()),
             },
-            from: None,
+            from: sender.map(|id| TelegramUser {
+                id: Some(id),
+                is_bot: false,
+                first_name: None,
+                username: None,
+            }),
             text: Some("my password".to_string()),
             caption: None,
             message_thread_id: None,
@@ -14575,15 +14644,19 @@ mod tests {
             video: None,
         };
         assert!(
-            !answers_open_secret(&posted, &group(None)),
+            !answers_open_secret(&posted, &group(None, Some(100))),
             "an unquoted group message is not the secret"
         );
         assert!(
-            answers_open_secret(&posted, &group(Some(7))),
-            "a reply to the prompt is"
+            answers_open_secret(&posted, &group(Some(7), Some(100))),
+            "a reply to the prompt from the requester is"
         );
         assert!(
-            !answers_open_secret(&posted, &group(Some(8))),
+            !answers_open_secret(&posted, &group(Some(7), Some(200))),
+            "another group member quoting the prompt must not hijack the secret (#3166)"
+        );
+        assert!(
+            !answers_open_secret(&posted, &group(Some(8), Some(100))),
             "a reply to something else is not"
         );
     }
