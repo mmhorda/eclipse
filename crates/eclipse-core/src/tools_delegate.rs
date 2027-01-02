@@ -331,6 +331,214 @@ fn count_tokens(n: Option<u64>) -> String {
     n.map_or_else(|| "?".to_string(), |n| n.to_string())
 }
 
+/// Maximum number of preloaded `files` entries on a single `delegate` or `flares` job (`#3240`).
+pub(crate) const MAX_PRELOAD_FILES: usize = 16;
+
+/// Maximum total bytes of preloaded `files` injected into a child's initial prompt (`#3240`).
+pub(crate) const MAX_PRELOAD_BYTES: usize = 32 * 1024;
+
+/// Format a child's ledger-backed edit summary (`#3240`).
+pub(crate) fn edits_summary(edits: usize, files: usize) -> String {
+    if edits == 0 {
+        return "0 edits".to_string();
+    }
+    let edit_word = if edits == 1 { "edit" } else { "edits" };
+    if files == 0 {
+        return format!("{edits} {edit_word}");
+    }
+    let file_word = if files == 1 { "file" } else { "files" };
+    format!("{edits} {edit_word} in {files} {file_word}")
+}
+
+/// Parse an optional `path` or `path:start-end` / `path:line` specifier (1-indexed inclusive).
+fn parse_file_spec(spec: &str) -> Result<(&str, Option<(usize, usize)>), ToolError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "`files` entries must be non-empty paths".into(),
+        ));
+    }
+    if let Some((path, suffix)) = trimmed.rsplit_once(':') {
+        if !path.is_empty()
+            && !suffix.is_empty()
+            && suffix.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
+            if let Some((a, b)) = suffix.split_once('-') {
+                let start: usize = a.parse().map_err(|_| {
+                    ToolError::InvalidArgs(format!(
+                        "invalid line range in `files` entry {spec:?} (expected `path:start-end`)"
+                    ))
+                })?;
+                let end: usize = b.parse().map_err(|_| {
+                    ToolError::InvalidArgs(format!(
+                        "invalid line range in `files` entry {spec:?} (expected `path:start-end`)"
+                    ))
+                })?;
+                if start == 0 || end < start {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "invalid line range in `files` entry {spec:?}: start must be >= 1 and end >= start"
+                    )));
+                }
+                return Ok((path, Some((start, end))));
+            }
+            let line: usize = suffix.parse().map_err(|_| {
+                ToolError::InvalidArgs(format!("invalid line number in `files` entry {spec:?}"))
+            })?;
+            if line == 0 {
+                return Err(ToolError::InvalidArgs(format!(
+                    "invalid line number in `files` entry {spec:?}: line must be >= 1"
+                )));
+            }
+            return Ok((path, Some((line, line))));
+        }
+    }
+    Ok((trimmed, None))
+}
+
+/// Parse and validate the optional `files` array on a `delegate` or `flares` job (`#3240`).
+pub(crate) fn parse_files_arg(args: &Value) -> Result<Vec<String>, ToolError> {
+    let Some(raw) = args.get("files").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(ToolError::InvalidArgs(
+            "`files` must be a list of workspace-relative file paths".into(),
+        ));
+    };
+    if items.len() > MAX_PRELOAD_FILES {
+        return Err(ToolError::InvalidArgs(format!(
+            "`files` has {} entries, which exceeds the limit of {MAX_PRELOAD_FILES}",
+            items.len()
+        )));
+    }
+    let mut specs = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return Err(ToolError::InvalidArgs(
+                "every entry in `files` must be a string".into(),
+            ));
+        };
+        parse_file_spec(s)?;
+        specs.push(s.trim().to_string());
+    }
+    Ok(specs)
+}
+
+/// Resolve and read workspace-confined file slices into a bounded prompt prefix (`#3240`).
+pub(crate) fn preload_files(
+    workspace: &Path,
+    specs: &[String],
+    max_bytes: usize,
+) -> Result<String, ToolError> {
+    if specs.is_empty() {
+        return Ok(String::new());
+    }
+    let canon_root = std::fs::canonicalize(workspace).map_err(|e| {
+        ToolError::Failed(format!(
+            "cannot preload `files`: workspace directory is unavailable ({e})"
+        ))
+    })?;
+    let budget = max_bytes.min(MAX_PRELOAD_BYTES);
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    for (idx, spec) in specs.iter().enumerate() {
+        let (rel, range) = parse_file_spec(spec)?;
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ToolError::InvalidArgs(format!(
+                "refused `files` entry {spec:?}: path must stay inside the workspace"
+            )));
+        }
+        let joined = canon_root.join(rel_path);
+        let resolved = std::fs::canonicalize(&joined).map_err(|e| {
+            ToolError::Failed(format!("cannot preload `files` entry {spec:?}: {e}"))
+        })?;
+        if !resolved.starts_with(&canon_root) {
+            return Err(ToolError::InvalidArgs(format!(
+                "refused `files` entry {spec:?}: path escapes the workspace"
+            )));
+        }
+        let meta = std::fs::metadata(&resolved).map_err(|e| {
+            ToolError::Failed(format!("cannot preload `files` entry {spec:?}: {e}"))
+        })?;
+        if !meta.is_file() {
+            return Err(ToolError::InvalidArgs(format!(
+                "refused `files` entry {spec:?}: not a regular file"
+            )));
+        }
+        let bytes = std::fs::read(&resolved).map_err(|e| {
+            ToolError::Failed(format!("cannot preload `files` entry {spec:?}: {e}"))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ToolError::Failed(format!(
+                "cannot preload `files` entry {spec:?}: file is not UTF-8 text"
+            ))
+        })?;
+
+        let header = match range {
+            Some((start, end)) => format!("### Preloaded file: `{rel}` (lines {start}-{end})\n"),
+            None => format!("### Preloaded file: `{rel}`\n"),
+        };
+        let marker = "\n[preloaded file truncated at byte cap]\n";
+        if out.len() + header.len() + marker.len() > budget {
+            omitted = specs.len() - idx;
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&header);
+        let mut truncated = false;
+        for (line_idx, line) in text.split_inclusive('\n').enumerate() {
+            let line_no = line_idx + 1;
+            if let Some((start, end)) = range {
+                if line_no < start {
+                    continue;
+                }
+                if line_no > end {
+                    break;
+                }
+            }
+            if out.len() + line.len() + marker.len() > budget {
+                out.push_str(marker);
+                truncated = true;
+                break;
+            }
+            out.push_str(line);
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if truncated {
+            omitted = specs.len().saturating_sub(idx + 1);
+            break;
+        }
+    }
+    if omitted > 0 {
+        let note = format!(
+            "\n[preloaded files capped at {budget} bytes; {omitted} additional file{} omitted]\n",
+            if omitted == 1 { "" } else { "s" }
+        );
+        if out.len() + note.len() <= budget + note.len() {
+            out.push_str(&note);
+        }
+    }
+    Ok(out)
+}
+
+/// Prepend a non-empty preloaded file block ahead of a child's job prompt (`#3240`).
+pub(crate) fn prepend_preloaded(preloaded: &str, prompt: &str) -> String {
+    if preloaded.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{preloaded}\n---\n\n{prompt}")
+    }
+}
+
 fn usage_line(prompt: Option<u64>, completion: Option<u64>, iterations: usize) -> String {
     let iterations = format!(
         "{iterations} iteration{}",
@@ -681,6 +889,10 @@ pub struct ChildOutcome {
     /// final answer. The parent then judges partial work instead of parsing an error string: the
     /// answer is the child's own account of what it did, where it stopped and what is left.
     pub partial: bool,
+    /// `#3240`: distinct files written by this child, read from its write ledger.
+    pub files_written: usize,
+    /// `#3240`: total file edits recorded in this child's write ledger.
+    pub edits: usize,
 }
 
 impl ChildOutcome {
@@ -742,6 +954,11 @@ impl Tool for DelegateTool {
                     "description": format!(
                         "How many model requests the subagent may make (default {DEFAULT_CHILD_ITERATIONS})."
                     )
+                },
+                "files": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional workspace-relative files or line ranges (`path` or `path:start-end`, 1-indexed inclusive) preloaded into the subagent's initial prompt."
                 }
             },
             "required": ["prompt"]
@@ -793,6 +1010,9 @@ impl Tool for DelegateTool {
         }
         let system = optional_string(&args, "system")?;
         let budget = budget_arg(&args)?;
+        let files = parse_files_arg(&args)?;
+        let preloaded = preload_files(&self.gate.1, &files, self.settings.max_output_bytes)?;
+        let effective_prompt = prepend_preloaded(&preloaded, prompt);
         // `#1188`: a named worker answers instead of a route, so a route is neither resolved nor
         // required — resolving one first would refuse a job that never needed a model.
         let worker = match args.get("worker") {
@@ -838,7 +1058,7 @@ impl Tool for DelegateTool {
                 Arc::clone(&self.tools),
                 ChildJob {
                     session_id: &session_id,
-                    prompt,
+                    prompt: &effective_prompt,
                     system,
                     route: &route_name,
                     worker: worker.as_deref(),
@@ -870,10 +1090,14 @@ impl Tool for DelegateTool {
             tracing::debug!("child run not recorded: {e:#}");
         }
         scope.run.children.record(child);
-        let footer = usage_line(
-            outcome.prompt_tokens,
-            outcome.completion_tokens,
-            outcome.iterations,
+        let footer = format!(
+            "{}, {}",
+            usage_line(
+                outcome.prompt_tokens,
+                outcome.completion_tokens,
+                outcome.iterations,
+            ),
+            edits_summary(outcome.edits, outcome.files_written)
         );
         // Named before the answer is moved out of it.
         let what = outcome.what();
@@ -915,8 +1139,14 @@ impl DelegateTool {
         self.tools.only(crate::flares::READ_TOOLS)
     }
 
-    /// The registry a write-capable flare runs with (`#171` slice 3): the read-only allowlist
-    /// ([`crate::flares::READ_TOOLS`]) plus worktree-confined `write_file` and `patch`, with
+    /// The workspace root this delegate tool is rooted at (`#3240`).
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.gate.1
+    }
+
+    /// The registry a write-capable flare runs with (`#171` slice 3, `#3240`): the read-only
+    /// allowlist ([`crate::flares::READ_TOOLS`]) plus worktree-confined `write_file`, `patch`,
+    /// worktree-scoped LSP write diagnostics, and `diagnostics` (when enabled on the lead), with
     /// `read_file` and `search_files` re-rooted at `worktree_root`.
     ///
     /// Built from the same allowlist as [`Self::flare_registry`] — never a subtraction — so
@@ -931,7 +1161,12 @@ impl DelegateTool {
         worktree_root: &std::path::Path,
         rewrite_guard_bytes: usize,
     ) -> ToolRegistry {
-        let mut reg = self.tools.only(crate::flares::READ_TOOLS);
+        let mut reg = self.tools.only(crate::flares::READ_TOOLS).with_lsp(
+            self.tools.lsp_hook().for_workspace(
+                std::fs::canonicalize(worktree_root)
+                    .unwrap_or_else(|_| worktree_root.to_path_buf()),
+            ),
+        );
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let max_bytes = self.tools.max_output_bytes();
@@ -963,13 +1198,15 @@ impl DelegateTool {
                 policy,
             );
         }
+        let lsp_slot = reg.lsp_slot();
         // The write tools stay `Allow` — the run was approved once, on the `flares` call, and a prompt
         // per file would train the answer `y` — but only when the lead has them at all.
         if lead_policy("write_file").is_some() {
             reg.register(
                 Arc::new(
                     crate::tools::WriteFile::new(canon.clone(), None)
-                        .guard_bytes(rewrite_guard_bytes),
+                        .guard_bytes(rewrite_guard_bytes)
+                        .with_lsp_slot(lsp_slot.clone()),
                 ),
                 crate::config::Policy::Allow,
             );
@@ -977,8 +1214,23 @@ impl DelegateTool {
         if lead_policy("patch").is_some() {
             reg.register(
                 Arc::new(crate::tools_patch::Patch::new(
-                    crate::tools::WriteFile::new(canon, None),
+                    crate::tools::WriteFile::new(canon.clone(), None).with_lsp_slot(lsp_slot),
                 )),
+                crate::config::Policy::Allow,
+            );
+        }
+        // `#3240`: surface bounded, project-declared build diagnostics inside the flare's own
+        // worktree without exposing `shell`, `execute_code`, or `script`. Respects operator
+        // `diagnostics` deny/disable and `shell = deny` / disabled.
+        if lead_policy("diagnostics").is_some() {
+            let diag_consent = match self.tools.policy_and_disabled("shell") {
+                Some((crate::config::Policy::Deny, _)) | Some((_, true)) => {
+                    crate::verify_gate::Consent::Refused
+                }
+                _ => crate::verify_gate::Consent::Granted,
+            };
+            reg.register(
+                Arc::new(crate::diagnostics::Diagnostics::new(canon).with_consent(diag_consent)),
                 crate::config::Policy::Allow,
             );
         }
@@ -1129,6 +1381,8 @@ impl DelegateTool {
             iterations: 0,
             calls: 0,
             partial: false,
+            files_written: 0,
+            edits: 0,
         };
         if let Some(name) = job.worker {
             return self
@@ -1219,6 +1473,10 @@ impl DelegateTool {
         // an error, and says so — the parent judges partial work instead of reading a count. The
         // `MaxIterations` arm is kept for a cap reached with nothing to say.
         outcome.partial = matches!(&run, Ok(done) if done.ended.budget_reached());
+        if let Ok(done) = &run {
+            outcome.files_written = done.files_written;
+            outcome.edits = done.edits;
+        }
         outcome.answer = match run {
             Ok(done) if !done.reply.trim().is_empty() => Ok(done.reply),
             Ok(_) => Err("it finished without any text to return".to_string()),
@@ -1955,7 +2213,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(
             out,
-            "the answer\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration"
+            "the answer\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration, 0 edits"
         );
         let children = run.children.runs();
         assert_eq!(children.len(), 1);
@@ -2139,7 +2397,8 @@ for line in sys.stdin:
         let events = events.into_inner().unwrap();
 
         // The child's final text is the tool result, with its usage beside it.
-        let want = "CHILD ANSWER\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration";
+        let want =
+            "CHILD ANSWER\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration, 0 edits";
         let result = events
             .iter()
             .find_map(|e| match e {
@@ -2350,7 +2609,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert!(
-            out.ends_with("child usage: tokens not reported by the server, 1 iteration"),
+            out.ends_with("child usage: tokens not reported by the server, 1 iteration, 0 edits"),
             "{out}"
         );
     }
@@ -2868,7 +3127,7 @@ for line in sys.stdin:
         .unwrap();
         assert!(out.len() <= 4096, "{}", out.len());
         assert!(out.contains("[output truncated]"));
-        assert!(out.ends_with("child usage: 5 prompt / 5 completion tokens, 1 iteration"));
+        assert!(out.ends_with("child usage: 5 prompt / 5 completion tokens, 1 iteration, 0 edits"));
     }
 
     #[test]
@@ -2951,6 +3210,207 @@ for line in sys.stdin:
         assert_eq!(
             marked.facts, parent.facts,
             "the facts travel with the request"
+        );
+    }
+
+    /// `#3240`: `delegate` preloads workspace-confined `files` (`path` or `path:start-end`),
+    /// enforces byte capping, and refuses escaping paths/symlinks and invalid ranges.
+    #[tokio::test]
+    async fn preloaded_files_confine_to_workspace_slice_line_ranges_and_enforce_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(ws.join("src/big.rs"), "long line of code\n".repeat(300)).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "top secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws.join("src/escape.txt")).unwrap();
+
+        let big = Recording::new(vec![Ok(Message::assistant("patched"))], Some((40, 5)));
+        let tools = Arc::new(ToolRegistry::from_config(
+            &ToolsConfig::default(),
+            ws.clone(),
+        ));
+        let tool = DelegateTool::new(
+            Arc::new(Fixed {
+                routes: vec![("big".into(), big.clone())],
+                default: "big".into(),
+            }),
+            tools,
+            SessionStore::new(dir.path().join("sessions")),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                max_identical_calls: 3,
+                tool_concurrency: 2,
+                lock_wait: Duration::from_secs(1),
+            },
+            Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, ws.clone()),
+            crate::config::ToolImages::Native,
+        );
+
+        let run = crate::tools::RunScope::new("p-preload");
+        let _ = call(
+            &tool,
+            &run,
+            &AllowAll,
+            json!({
+                "prompt": "edit line2",
+                "files": ["src/a.rs:2-3"]
+            }),
+        )
+        .await
+        .unwrap();
+        let sent = big.texts().join("\n");
+        assert!(
+            sent.contains("### Preloaded file: `src/a.rs` (lines 2-3)"),
+            "{sent}"
+        );
+        assert!(sent.contains("line2\nline3\n"), "{sent}");
+        assert!(!sent.contains("line1"), "{sent}");
+        assert!(!sent.contains("line4"), "{sent}");
+
+        // Escaping paths, absolute paths, symlinks outside workspace, and bad ranges are refused.
+        for bad in [
+            "../secret.txt",
+            "/etc/passwd",
+            "src/a.rs:5-2",
+            "src/a.rs:0-2",
+            #[cfg(unix)]
+            "src/escape.txt",
+        ] {
+            let err = call(
+                &tool,
+                &run,
+                &AllowAll,
+                json!({ "prompt": "x", "files": [bad] }),
+            )
+            .await
+            .expect_err(&format!("expected refusal for {bad}"));
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "refusal for {bad}: {err:?}"
+            );
+        }
+
+        // Byte cap truncates oversized preloaded files cleanly.
+        let capped = preload_files(&ws, &["src/big.rs".to_string()], 256).unwrap();
+        assert!(capped.len() <= 256, "len = {}", capped.len());
+        assert!(
+            capped.contains("[preloaded file truncated at byte cap]"),
+            "{capped}"
+        );
+    }
+
+    /// `#3240`: the `delegate` footer reports the child's actual edit/file count from its write
+    /// ledger (never trusting prose claims) and injects a zero-edit budget nudge at 2 turns left.
+    #[tokio::test]
+    async fn delegate_footer_reports_ledger_edits_and_nudges_zero_edit_write_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "hello\n").unwrap();
+
+        let write_call = |id: &str, content: &str| {
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "write_file".into(),
+                        arguments: json!({"path": "note.txt", "content": content}).to_string(),
+                    },
+                }],
+            )
+        };
+        let read_call = |id: &str| {
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: json!({"path": "note.txt"}).to_string(),
+                    },
+                }],
+            )
+        };
+
+        // Child 1 performs 2 writes to 1 file -> footer reports `2 edits in 1 file`.
+        let writer = Recording::new(
+            vec![
+                Ok(write_call("w1", "v1\n")),
+                Ok(write_call("w2", "v2\n")),
+                Ok(Message::assistant("done writing")),
+            ],
+            Some((100, 20)),
+        );
+        // Child 2 reads for 2 turns (hitting turn 3 of 4 with 0 edits -> receives zero-edit nudge),
+        // then lies in prose that it edited 5 files -> footer still reports `0 edits`.
+        let wanderer = Recording::new(
+            vec![
+                Ok(read_call("r1")),
+                Ok(read_call("r2")),
+                Ok(Message::assistant("I edited 5 files!")),
+            ],
+            Some((50, 10)),
+        );
+        let tools_cfg = ToolsConfig {
+            write_file: Policy::Allow,
+            read_file: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let tools = Arc::new(ToolRegistry::from_config(&tools_cfg, ws.clone()));
+        let tool = DelegateTool::new(
+            Arc::new(Fixed {
+                routes: vec![
+                    ("writer".into(), writer.clone()),
+                    ("wanderer".into(), wanderer.clone()),
+                ],
+                default: "writer".into(),
+            }),
+            tools,
+            SessionStore::new(dir.path().join("sessions")),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                max_identical_calls: 3,
+                tool_concurrency: 2,
+                lock_wait: Duration::from_secs(1),
+            },
+            Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, ws),
+            crate::config::ToolImages::Native,
+        );
+        let run = crate::tools::RunScope::new("p-edits");
+
+        let out1 = call(
+            &tool,
+            &run,
+            &AllowAll,
+            json!({"prompt": "update note", "route": "writer", "max_iterations": 4}),
+        )
+        .await
+        .unwrap();
+        assert!(out1.contains("2 edits in 1 file"), "{out1}");
+
+        let out2 = call(
+            &tool,
+            &run,
+            &AllowAll,
+            json!({"prompt": "update note", "route": "wanderer", "max_iterations": 4}),
+        )
+        .await
+        .unwrap();
+        assert!(out2.contains(", 0 edits"), "{out2}");
+        let wanderer_prompts = wanderer.texts().join("\n");
+        assert!(
+            wanderer_prompts.contains("2 turns left and 0 edits made"),
+            "write-capable child with 0 edits must receive zero-edit budget nudge: {wanderer_prompts}"
         );
     }
 }

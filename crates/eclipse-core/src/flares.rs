@@ -81,9 +81,10 @@ pub const READ_TOOLS: &[&str] = &[
     "skill_search",
 ];
 
-/// The tools a write-capable flare holds (`#171` slice 3): [`READ_TOOLS`] plus worktree-confined
-/// `write_file` and `patch`. `shell`, `execute_code`, `script`, `memory`, `cronjob_manage`,
-/// `skill_manage`, plugin tools, MCP tools and `tool_call` are never in the registry.
+/// The tools a write-capable flare holds (`#171` slice 3, `#3240`): [`READ_TOOLS`] plus
+/// worktree-confined `write_file`, `patch`, and `diagnostics`. `shell`, `execute_code`, `script`,
+/// `memory`, `cronjob_manage`, `skill_manage`, plugin tools, MCP tools and `tool_call` are never
+/// in the registry.
 pub const WRITE_TOOLS: &[&str] = &[
     "read_file",
     "search_files",
@@ -93,7 +94,13 @@ pub const WRITE_TOOLS: &[&str] = &[
     "skill_search",
     "write_file",
     "patch",
+    "diagnostics",
 ];
+
+/// Default iteration budget for a `write: true` flare when neither the job nor `[flares]` overrides
+/// `max_iterations` (`#3240`): higher than the 6-turn read-only default so a cold child has room
+/// to read, patch, and check diagnostics without starving, still bounded by `total_iterations`.
+pub const WRITE_FLARE_DEFAULT_ITERATIONS: usize = 10;
 
 /// The most jobs one call may name. A model that wants more has not split the task, it has
 /// multiplied it; the CLI's `-n` is where a bigger number is typed deliberately.
@@ -108,6 +115,8 @@ pub struct FlareJob {
     pub worker: Option<String>,
     pub max_iterations: Option<usize>,
     pub system: Option<String>,
+    /// `#3240`: optional workspace-relative file/line-range slices preloaded into the child prompt.
+    pub files: Vec<String>,
 }
 
 /// How a run's answers come back.
@@ -160,6 +169,12 @@ pub struct FlareLine {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub iterations: usize,
+    /// `#3240`: distinct files written by this flare, read from its write ledger.
+    pub files_written: usize,
+    /// `#3240`: total edits recorded in this flare's write ledger.
+    pub edits: usize,
+    /// `#3240`: whether the flare stopped on its iteration cap with a partial summary.
+    pub partial: bool,
 }
 
 impl FlareLine {
@@ -174,6 +189,9 @@ impl FlareLine {
             prompt_tokens: None,
             completion_tokens: None,
             iterations: 0,
+            files_written: 0,
+            edits: 0,
+            partial: false,
         }
     }
 }
@@ -584,6 +602,11 @@ impl Tool for FlareTool {
                             "system": {
                                 "type": "string",
                                 "description": "Extra instructions for this agent, added to its preamble."
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional workspace-relative files or line ranges (`path` or `path:start-end`, 1-indexed inclusive) preloaded into this agent's initial prompt."
                             }
                         },
                         "required": ["prompt"]
@@ -671,6 +694,21 @@ impl Tool for FlareTool {
         };
 
         let jobs = self.parse_jobs(raw, write)?;
+        // `#3240`: validate preloaded `files` entries against the workspace up front before
+        // creating worktrees or ledger rows so escaping/missing paths fail fast.
+        let preload_root = self
+            .workspace
+            .as_deref()
+            .unwrap_or_else(|| self.runner.workspace());
+        let preload_cap = self.tools.max_output_bytes();
+        let mut preloaded_blocks = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            preloaded_blocks.push(crate::tools_delegate::preload_files(
+                preload_root,
+                &job.files,
+                preload_cap,
+            )?);
+        }
         let run = self.store.new_id();
         // `#171` slice 3: write-capable flares require isolated git worktrees before anything runs.
         // If worktrees cannot be created, refuse immediately with the named error — no model calls
@@ -729,7 +767,14 @@ impl Tool for FlareTool {
             .and_then(|id| scope.run.calls.get(id))
             .unwrap_or_else(|| scope.run.cancel.clone());
         let mut result = self
-            .execute(&run, &jobs, merge, worktrees.as_ref(), &call_cancel)
+            .execute(
+                &run,
+                &jobs,
+                &preloaded_blocks,
+                merge,
+                worktrees.as_ref(),
+                &call_cancel,
+            )
             .await;
 
         // `#757`: committing and merging shell out to `git` as well. Bounded per call now, but a
@@ -891,12 +936,16 @@ impl RunResult {
         );
         for line in &self.lines {
             out.push_str(&format!(
-                "  {}. {} on {} \u{b7} {}",
+                "  {}. {} on {} \u{b7} {} \u{b7} {}",
                 line.n,
                 line.state.word(),
                 line.route,
-                line.session_id.as_deref().unwrap_or("-")
+                line.session_id.as_deref().unwrap_or("-"),
+                crate::tools_delegate::edits_summary(line.edits, line.files_written),
             ));
+            if line.partial {
+                out.push_str(" \u{b7} partial");
+            }
             if let Some(why) = &line.why {
                 out.push_str(&format!(" \u{b7} {why}"));
             }
@@ -930,9 +979,10 @@ impl Approver for NoChildApprovals {
 }
 
 const WORKTREE_SYSTEM_NOTE: &str = "You are working in an isolated git worktree branch for this \
-flare run. You may edit files with `write_file` and `patch` inside this worktree; only touch files \
-that belong to your job, because disjoint branches are merged back together once at the end and \
-colliding writes to the same file are refused.";
+flare run. You may edit files with `write_file` and `patch` and check project build errors on \
+files you wrote with `diagnostics` inside this worktree; only touch files that belong to your job, \
+because disjoint branches are merged back together once at the end and colliding writes to the \
+same file are refused.";
 
 impl FlareTool {
     /// The jobs a call names, checked before anything runs — including `worker` (`#1188`, `#1282`).
@@ -992,6 +1042,7 @@ impl FlareTool {
                     return Err(ToolError::InvalidArgs(why));
                 }
             }
+            let files = crate::tools_delegate::parse_files_arg(job)?;
             jobs.push(FlareJob {
                 prompt: prompt.to_string(),
                 route: Some(route.unwrap_or_else(|| self.default_route())),
@@ -1001,6 +1052,7 @@ impl FlareTool {
                     .get("system")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                files,
             });
         }
 
@@ -1019,6 +1071,7 @@ impl FlareTool {
         &self,
         run: &str,
         jobs: &[FlareJob],
+        preloaded_blocks: &[String],
         _merge: Merge,
         worktrees: Option<&WorktreeRun>,
         cancel: &Cancel,
@@ -1115,10 +1168,15 @@ impl FlareTool {
                     }
                     let take = {
                         let mut left = budget.lock().unwrap_or_else(|e| e.into_inner());
-                        let want = job
-                            .max_iterations
-                            .unwrap_or(self.cfg.per_flare())
-                            .min(*left);
+                        let default_budget = if worktrees.is_some()
+                            && self.cfg.max_iterations
+                                == crate::tools_delegate::DEFAULT_CHILD_ITERATIONS
+                        {
+                            WRITE_FLARE_DEFAULT_ITERATIONS
+                        } else {
+                            self.cfg.per_flare()
+                        };
+                        let want = job.max_iterations.unwrap_or(default_budget).min(*left);
                         *left -= want;
                         want
                     };
@@ -1158,13 +1216,19 @@ impl FlareTool {
                         }
                         None => (Arc::clone(&tools), job.system.clone()),
                     };
+                    let preloaded = preloaded_blocks
+                        .get(n - 1)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let effective_prompt =
+                        crate::tools_delegate::prepend_preloaded(preloaded, &job.prompt);
                     let outcome = gated(
                         &gate,
                         runner.run_child(
                             child_tools,
                             ChildJob {
                                 session_id: &session_id,
-                                prompt: &job.prompt,
+                                prompt: &effective_prompt,
                                 system: child_system.as_deref(),
                                 route: &route,
                                 worker: job.worker.as_deref(),
@@ -1244,6 +1308,9 @@ impl FlareTool {
                             prompt_tokens: outcome.prompt_tokens,
                             completion_tokens: outcome.completion_tokens,
                             iterations: outcome.iterations,
+                            files_written: outcome.files_written,
+                            edits: outcome.edits,
+                            partial: outcome.partial,
                         },
                         run,
                     );
@@ -2666,12 +2733,14 @@ for line in sys.stdin:
         assert!(!ro_names.iter().any(|n| n == "write_file"));
         assert!(!ro_names.iter().any(|n| n == "patch"));
 
-        // Write-capable registry holds readers + write_file + patch and NONE of the forbidden tools.
+        // Write-capable registry holds readers + write_file + patch + diagnostics and NONE of the
+        // forbidden tools (`#3240`).
         let rw = delegate.flare_write_registry(wt_dir.path(), 0);
         let rw_names = rw.names();
         assert_eq!(
             rw_names,
             [
+                "diagnostics",
                 "fetch",
                 "patch",
                 "read_file",
@@ -2681,7 +2750,7 @@ for line in sys.stdin:
                 "skill_view",
                 "write_file",
             ],
-            "a write-capable flare holds readers + write_file + patch and nothing else"
+            "a write-capable flare holds readers + write_file + patch + diagnostics and nothing else"
         );
         for forbidden in [
             "shell",
@@ -3033,6 +3102,9 @@ for line in sys.stdin:
                 prompt_tokens: Some(44_317),
                 completion_tokens: Some(0),
                 iterations: 14,
+                files_written: 0,
+                edits: 0,
+                partial: false,
             },
             FlareLine {
                 n: other,
@@ -3044,6 +3116,9 @@ for line in sys.stdin:
                 prompt_tokens: Some(10),
                 completion_tokens: Some(2),
                 iterations: 1,
+                files_written: 0,
+                edits: 0,
+                partial: false,
             },
         ];
 
@@ -3253,6 +3328,9 @@ for line in sys.stdin:
             prompt_tokens: None,
             completion_tokens: None,
             iterations: 1,
+            files_written: 0,
+            edits: 0,
+            partial: false,
         };
         let mut failed = done.clone();
         failed.n = 2;
@@ -3368,5 +3446,210 @@ for line in sys.stdin:
         }
         assert!(child.is_cancelled(), "a live watcher still stops its child");
         watch.abort();
+    }
+
+    /// `#3240`: write-capable flares preload `files`, expose worktree-scoped `diagnostics` (and
+    /// LSP write hook wiring) without exposing `shell`, and report ledger-backed edit counts on
+    /// every `FlareLine`.
+    #[tokio::test]
+    async fn write_flares_preload_files_surface_diagnostics_and_report_ledger_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".eclipse")).unwrap();
+        std::fs::write(repo.join("src/a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        // A tiny declared build recipe that prints a gcc-style diagnostic for src/a.txt.
+        std::fs::write(
+            repo.join(".eclipse/verify.toml"),
+            "build = \"printf 'src/a.txt:1:1: error: bad token\\n' >&2; exit 1\"\n",
+        )
+        .unwrap();
+        // Backdate the recipe so `#1659` sees it as pre-existing (not written during this run).
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Backdate `.eclipse/verify.toml` mtime on worktree files is handled by checking the
+        // `diagnostics` tool output; also verify `diagnostics` is in the offered tools and
+        // `shell` is absent.
+        struct WriteAndDiagnose {
+            calls: Mutex<usize>,
+            seen_prompts: Mutex<Vec<String>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+            seen_diag: Mutex<Option<String>>,
+        }
+        #[async_trait]
+        impl ChatProvider for WriteAndDiagnose {
+            async fn chat(
+                &self,
+                messages: &[Message],
+                tools: &[ToolSpec],
+            ) -> crate::Result<Message> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(tools.iter().map(|t| t.function.name.clone()).collect());
+                for m in messages {
+                    if let Some(c) = &m.content {
+                        if m.role == crate::message::Role::User {
+                            self.seen_prompts.lock().unwrap().push(c.clone());
+                        }
+                        if m.role == crate::message::Role::Tool && c.contains("diagnostics") {
+                            *self.seen_diag.lock().unwrap() = Some(c.clone());
+                        }
+                    }
+                }
+                let step = {
+                    let mut n = self.calls.lock().unwrap();
+                    let cur = *n;
+                    *n += 1;
+                    cur
+                };
+                match step {
+                    0 => Ok(Message::assistant_tool_calls(
+                        None,
+                        vec![crate::message::ToolCall {
+                            id: "w1".into(),
+                            kind: "function".into(),
+                            function: crate::message::FunctionCall {
+                                name: "write_file".into(),
+                                arguments: json!({
+                                    "path": "src/a.txt",
+                                    "content": "updated\n"
+                                })
+                                .to_string(),
+                            },
+                        }],
+                    )),
+                    1 => Ok(Message::assistant_tool_calls(
+                        None,
+                        vec![crate::message::ToolCall {
+                            id: "d1".into(),
+                            kind: "function".into(),
+                            function: crate::message::FunctionCall {
+                                name: "diagnostics".into(),
+                                arguments: "{}".into(),
+                            },
+                        }],
+                    )),
+                    _ => Ok(Message::assistant("wrote and checked")),
+                }
+            }
+        }
+
+        let provider = Arc::new(WriteAndDiagnose {
+            calls: Mutex::new(0),
+            seen_prompts: Mutex::default(),
+            seen_tools: Mutex::default(),
+            seen_diag: Mutex::default(),
+        });
+        let tools_cfg = crate::config::ToolsConfig {
+            shell: crate::config::Policy::Allow,
+            diagnostics: crate::config::Policy::Allow,
+            write_file: crate::config::Policy::Allow,
+            patch: crate::config::Policy::Allow,
+            ..crate::config::ToolsConfig::default()
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut child_tools = crate::tools::ToolRegistry::from_config(&tools_cfg, repo.clone());
+        child_tools.register(Arc::new(Named("fetch")), crate::config::Policy::Allow);
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(Routes {
+                routes: vec![("local".into(), provider.clone())],
+                default: "local".into(),
+            }),
+            Arc::new(child_tools),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8192,
+                max_malformed_calls: 3,
+                max_identical_calls: 3,
+                tool_concurrency: 2,
+                lock_wait: Duration::from_secs(1),
+            },
+            Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, repo.clone()),
+            crate::config::ToolImages::Native,
+        ));
+        let cfg = FlaresConfig {
+            max_iterations: 6,
+            total_iterations: 16,
+            ..FlaresConfig::default()
+        };
+        let flare = FlareTool::new(
+            delegate,
+            store,
+            cfg,
+            vec![RouteSlot {
+                name: "local".into(),
+                parallel: 1,
+                group: None,
+            }],
+        )
+        .with_workspace(repo.clone(), 0);
+        let run = crate::tools::RunScope::new("lead-3240");
+        let reg = crate::tools::ToolRegistry::new(4096);
+        let scope = CallScope {
+            approver: &crate::tools::AllowAll,
+            run: &run,
+            registry: &reg,
+            call_id: None,
+            authority: Default::default(),
+        };
+
+        // Escaping preloaded path is refused before any worktree runs.
+        let escaped = flare
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [{"prompt": "x", "files": ["../escape.txt"]}]
+                }),
+                &scope,
+            )
+            .await;
+        assert!(escaped.is_err(), "escaping file must be refused");
+
+        // Valid write flare with preloaded slice + write + diagnostics call.
+        let out = flare
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [{
+                        "prompt": "update src/a.txt and run diagnostics",
+                        "files": ["src/a.txt:1-2"]
+                    }]
+                }),
+                &scope,
+            )
+            .await
+            .unwrap();
+
+        assert!(out.contains("1 edit in 1 file"), "{out}");
+        let prompts = provider.seen_prompts.lock().unwrap().join("\n");
+        assert!(
+            prompts.contains("### Preloaded file: `src/a.txt` (lines 1-2)"),
+            "{prompts}"
+        );
+        assert!(prompts.contains("alpha\nbeta\n"), "{prompts}");
+        assert!(!prompts.contains("gamma"), "{prompts}");
+        let offered = provider.seen_tools.lock().unwrap();
+        assert!(offered[0].iter().any(|t| t == "diagnostics"), "{offered:?}");
+        assert!(!offered[0].iter().any(|t| t == "shell"), "{offered:?}");
+        assert!(
+            provider.seen_diag.lock().unwrap().is_some(),
+            "diagnostics tool result must be returned to the write flare"
+        );
     }
 }

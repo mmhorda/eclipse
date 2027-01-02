@@ -73,6 +73,13 @@ impl Hook {
         }
     }
 
+    /// `#3240`: clone this hook's `[lsp]` configuration for an isolated worktree directory with
+    /// its own baseline/note store, so write-capable flares surface LSP diagnostics scoped strictly
+    /// to their worktree without leaking notes into the lead's store.
+    pub fn for_workspace(&self, workspace: PathBuf) -> Self {
+        Self::from_config(&self.cfg, workspace)
+    }
+
     /// Whether an edit could produce a verdict at all. A read of two fields and nothing else, so
     /// `enabled = false` costs a write no read, no spawn and no task.
     pub fn enabled(&self) -> bool {

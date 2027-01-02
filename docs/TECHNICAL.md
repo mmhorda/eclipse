@@ -1955,10 +1955,13 @@ says what the edits broke and then what the whole recipe said.
 tool and by the rung — and the block says nothing was proven. The tool also decides consent from
 `verify_gate::consent` on the registry's `shell` policy, exactly as the gate does, and asks with
 `approved_build`, a card naming the `build` command only (`#1513`: consent is to what was shown).
-Registration left `diagnostics` out of `flares::READ_TOOLS`/`WRITE_TOOLS` on purpose — a flare holds
-no `shell`, and a read-only flare that can compile arbitrary project code is not read-only — and the
-other tool-name tables (`judge::write_paths`, `compact::FILE_VERBS`, `checkpoints::mutating_path`)
-need no entry because it writes nothing and returns a block rather than a file.
+Registration keeps `diagnostics` out of `flares::READ_TOOLS` on purpose — a read-only flare that
+can compile arbitrary project code is not read-only — while `write: true` flares (`#3240`) receive
+worktree-scoped `diagnostics` (plus LSP write hooks) alongside `write_file` and `patch` (respecting
+lead `diagnostics`/`shell` deny/disable and still excluding `shell`, `execute_code`, `script`,
+plugins, and MCP). The other tool-name tables (`judge::write_paths`, `compact::FILE_VERBS`,
+`checkpoints::mutating_path`) need no entry because it writes nothing and returns a block rather
+than a file.
 
 ## A language server's opinion, and a write that never waits for it (`#1621`)
 
