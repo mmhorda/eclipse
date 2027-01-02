@@ -525,17 +525,10 @@ pub async fn chat_completions(
         )
             .into_response();
     }
-    // `#2999`: the caller's own function definitions, and what it said about using them. A name
-    // Eclipse already has is dropped (see `caller_specs`) — the caller cannot replace one of
-    // Eclipse's tools by describing it. A `tool_choice` this endpoint cannot read is refused
-    // rather than quietly treated as `auto`.
-    let eclipse_names: Vec<String> = {
-        let mut names = Vec::new();
-        for tool in eclipse_core::tools::ToolRegistry::default().specs() {
-            names.push(tool.function.name);
-        }
-        names
-    };
+    // `#2999`, `#3179`: the caller's own function definitions, and what it said about using them.
+    // Derive Eclipse's tool names from the live `agent` (including built-ins, plugins, and MCP
+    // tools) so colliding caller tool names are actually dropped rather than shadowing them.
+    let eclipse_names: Vec<String> = agent.tool_names();
     let caller_tools = caller_specs(&body.tools, &eclipse_names);
     let tool_choice = match caller_tool_choice(body.tool_choice.as_ref()) {
         Ok(choice) => choice,
@@ -711,7 +704,13 @@ async fn stream_completions(
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    // `#3178`: use an unbounded channel so fast streaming `Delta` and `TurnStats` frames are never
+    // silently dropped by `try_send` while the receiver is still open.
+    // `#3180`: tie a `Cancel` token to the SSE receiver's drop so a disconnected client (or
+    // shutdown dropping open streams) cancels the spawned agent run instead of leaking it.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel = eclipse_core::cancel::Cancel::new();
+    let run_cancel = cancel.clone();
     let session = session_id.to_string();
     let model = answering.clone();
     let prompt = prompt.to_string();
@@ -755,15 +754,16 @@ async fn stream_completions(
                 _ => None,
             };
             if let Some(frame) = frame {
-                let _ = events.try_send(frame.to_string());
+                let _ = events.send(frame.to_string());
             }
         };
         let result = agent
-            .run_with(
+            .run_cancellable_with(
                 Some(&session),
                 &prompt,
                 &eclipse_core::tools::DenyAll,
                 &sink,
+                &run_cancel,
                 &opts,
             )
             .await;
@@ -779,26 +779,32 @@ async fn stream_completions(
                 } else {
                     json!({})
                 };
-                let _ = tx
-                    .send(chunk_frame(&id, created, &model, delta, Some(finish)).to_string())
-                    .await;
-                let _ = tx.send("[DONE]".to_string()).await;
+                let _ = tx.send(chunk_frame(&id, created, &model, delta, Some(finish)).to_string());
+                let _ = tx.send("[DONE]".to_string());
             }
             Err(e) => {
                 let (_, kind, message) = failure(&e);
                 eprintln!("[api] the streamed run failed: {e}");
-                let _ = tx
-                    .send(json!({"error": {"message": message, "type": kind}}).to_string())
-                    .await;
-                let _ = tx.send("[DONE]".to_string()).await;
+                let _ = tx.send(json!({"error": {"message": message, "type": kind}}).to_string());
+                let _ = tx.send("[DONE]".to_string());
             }
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|line| {
+    struct CancelOnDrop {
+        rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+        cancel: eclipse_core::cancel::Cancel,
+    }
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+    let state = CancelOnDrop { rx, cancel };
+    let stream = futures_util::stream::unfold(state, |mut state| async move {
+        state.rx.recv().await.map(|line| {
             (
                 Ok::<_, std::convert::Infallible>(Event::default().data(line)),
-                rx,
+                state,
             )
         })
     });
