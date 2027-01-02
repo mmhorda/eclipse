@@ -192,6 +192,10 @@ pub fn cooldown_secs(bench: Bench, trips: u32, cooldown_override: u64) -> u64 {
 }
 
 /// The state after one failed attempt, given the provider's own reset time when it said one.
+/// Upper cap on a server-supplied `Retry-After` header (`#3149`): prevents a huge header value
+/// from overflowing `secs * 1000` or benching a route for years.
+const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+
 ///
 /// `retry_after_secs` wins over the ladder: waiting 30 minutes for a limit that lifts in 90
 /// seconds is a self-inflicted outage.
@@ -207,21 +211,22 @@ pub fn after_failure(
     let mut next = before.clone();
     next.last_error = Some(error.to_string());
     next.last_at_ms = now_ms;
+    let capped_retry_after = retry_after_secs
+        .filter(|&s| s > 0)
+        .map(|s| s.min(MAX_RETRY_AFTER_SECS));
 
     if bench == Bench::Revoked {
         next.terminal = true;
         next.trips = before.trips + 1;
-        next.open_until_ms = now_ms + BILLING_TTL_SECS * 1000;
+        next.open_until_ms = now_ms.saturating_add(BILLING_TTL_SECS.saturating_mul(1000));
         return next;
     }
 
     if bench == Bench::Billing || bench == Bench::Exhausted {
         // A hard trip: one failure is enough, and the window is that reason's own TTL.
         next.trips = before.trips + 1;
-        let secs = match retry_after_secs {
-            Some(s) if s > 0 => s,
-            _ => cooldown_secs(bench, next.trips, cooldown_override),
-        };
+        let secs = capped_retry_after
+            .unwrap_or_else(|| cooldown_secs(bench, next.trips, cooldown_override));
         // `#2794`: this set `open_until_ms = now_ms + secs` unconditionally, so a `Bench::Exhausted`
         // from a *fallback* hop clobbered a far longer cooldown the primary already had — a 3600 s
         // `Billing` or a 1800 s ladder rung shrank to 30 s and the dead route re-entered rotation.
@@ -230,7 +235,16 @@ pub fn after_failure(
             next.last_error = before.last_error.clone();
             return next;
         }
-        next.open_until_ms = before.open_until_ms.max(now_ms + secs * 1000);
+        next.open_until_ms = before
+            .open_until_ms
+            .max(now_ms.saturating_add(secs.saturating_mul(1000)));
+        return next;
+    }
+
+    // `#3148`: a terminal row (Revoked) keeps its own error and open window even when hit again
+    // by a transient error.
+    if before.terminal {
+        next.last_error = before.last_error.clone();
         return next;
     }
 
@@ -244,23 +258,22 @@ pub fn after_failure(
         return next;
     }
     next.trips = before.trips + 1;
-    let secs = match retry_after_secs {
-        Some(s) if s > 0 => s,
-        _ => {
-            let rung = cooldown_secs(bench, next.trips, cooldown_override);
-            // A transient blip clears in about a minute whatever the ladder says: the ladder is
-            // for the route that keeps failing, and a first trip is not that.
-            //
-            // `#2636`: unless the operator stated a cooldown — `cooldown_override` "replaces the
-            // ladder when it is a positive number", and capping it at 60 s quietly overrode them.
-            if next.trips == 1 && cooldown_override == 0 {
-                rung.min(TRANSIENT_TTL_SECS)
-            } else {
-                rung
-            }
+    let secs = capped_retry_after.unwrap_or_else(|| {
+        let rung = cooldown_secs(bench, next.trips, cooldown_override);
+        // A transient blip clears in about a minute whatever the ladder says: the ladder is
+        // for the route that keeps failing, and a first trip is not that.
+        //
+        // `#2636`: unless the operator stated a cooldown — `cooldown_override` "replaces the
+        // ladder when it is a positive number", and capping it at 60 s quietly overrode them.
+        if next.trips == 1 && cooldown_override == 0 {
+            rung.min(TRANSIENT_TTL_SECS)
+        } else {
+            rung
         }
-    };
-    next.open_until_ms = now_ms + secs * 1000;
+    });
+    next.open_until_ms = before
+        .open_until_ms
+        .max(now_ms.saturating_add(secs.saturating_mul(1000)));
     next
 }
 
@@ -334,6 +347,11 @@ fn verdict_raw(failure: &ProviderFailure) -> Verdict {
 /// cannot say: an out-of-credit account behind a 429, and a policy refusal behind a 400.
 fn verdict_for_status(h: &HttpFailure) -> Verdict {
     let body = h.body.to_ascii_lowercase();
+    // `#3150`: 402 is unconditionally a billing outage — check it before content-policy body
+    // matching so a 402 mentioning "safety" or "moderation" is never misread as PolicyRefusal.
+    if h.status == 402 {
+        return Verdict::Broken(Bench::Billing);
+    }
     // A content-policy refusal is not an outage. Aggregators and local servers report it as 400
     // or 403 with their own words; some as a 200 with an error body, which never reaches here.
     if body.contains("content policy")
@@ -346,15 +364,14 @@ fn verdict_for_status(h: &HttpFailure) -> Verdict {
     {
         return Verdict::PolicyRefusal;
     }
-    // 402 is the status OpenAI-compatible servers use for an account out of credit. It is not in
-    // `is_retryable_status`, so today an out-of-credit route failed the run instead of hopping to
-    // a healthy one behind it.
-    if h.status == 402
-        || body.contains("insufficient_quota")
-        || body.contains("insufficient quota")
-        || body.contains("out of credit")
-        || body.contains("exceeded your current quota")
-        || body.contains("billing")
+    // `#3150`: billing/quota body phrases belong to 400/429 (and 402 above), never 401/403
+    // wrong-key responses that happen to link to a billing settings page.
+    if matches!(h.status, 400 | 429)
+        && (body.contains("insufficient_quota")
+            || body.contains("insufficient quota")
+            || body.contains("out of credit")
+            || body.contains("exceeded your current quota")
+            || body.contains("billing"))
     {
         return Verdict::Broken(Bench::Billing);
     }
@@ -364,10 +381,17 @@ fn verdict_for_status(h: &HttpFailure) -> Verdict {
     // outage, and recording it as a dead route would hide a wrong key behind a slower success on
     // the next run. The run still fails and still names the route; nothing is benched.
     if h.status == 401 || h.status == 403 {
+        let credential_context = body.contains("key")
+            || body.contains("token")
+            || body.contains("account")
+            || body.contains("credential")
+            || body.contains("user")
+            || body.contains("org")
+            || body.contains("access");
         if body.contains("revoked")
-            || body.contains("disabled")
             || body.contains("suspended")
             || body.contains("deactivated")
+            || (body.contains("disabled") && credential_context)
         {
             return Verdict::Broken(Bench::Revoked);
         }
@@ -943,5 +967,92 @@ mod tests {
             None,
         );
         assert!(describe_row(&dead, now).contains("benched until fixed"));
+    }
+
+    #[test]
+    fn transient_failures_preserve_longer_cooldown_and_terminal_revocation() {
+        let now = 1_000_000;
+        let billing = after_failure(&health("r"), Bench::Billing, now, "HTTP 402", 1, 0, None);
+        let after = after_failure(&billing, Bench::Transient, now, "HTTP 429", 1, 0, Some(5));
+        assert!(
+            after.open_until_ms >= billing.open_until_ms,
+            "transient Retry-After must not shorten billing cooldown"
+        );
+
+        let revoked = after_failure(&health("r"), Bench::Revoked, now, "key revoked", 1, 0, None);
+        let after_rev = after_failure(&revoked, Bench::Transient, now, "HTTP 503", 1, 0, None);
+        assert!(after_rev.terminal);
+        assert_eq!(after_rev.last_error.as_deref(), Some("key revoked"));
+    }
+
+    #[test]
+    fn huge_retry_after_secs_does_not_overflow_and_is_capped() {
+        let now = 1_000_000;
+        let h = after_failure(
+            &health("r"),
+            Bench::Transient,
+            now,
+            "HTTP 429",
+            1,
+            0,
+            Some(u64::MAX),
+        );
+        assert_eq!(h.open_until_ms, now + MAX_RETRY_AFTER_SECS * 1000);
+        let b = after_failure(
+            &health("r"),
+            Bench::Billing,
+            now,
+            "HTTP 402",
+            1,
+            0,
+            Some(18_446_744_073_709_552),
+        );
+        assert_eq!(b.open_until_ms, now + MAX_RETRY_AFTER_SECS * 1000);
+    }
+
+    #[test]
+    fn status_verdicts_do_not_misclassify_401_402_403_bodies() {
+        // 402 mentioning safety/moderation stays Billing.
+        let f402 = ProviderFailure::Http(HttpFailure {
+            status: 402,
+            body: "account credit exhausted; see safety and billing docs".into(),
+            request_id: None,
+            retry_after_secs: None,
+            hint: None,
+        });
+        assert_eq!(verdict_for(&f402, false), Verdict::Broken(Bench::Billing));
+
+        // 401 wrong key mentioning billing stays Neutral (config error, not Billing bench).
+        let f401 = ProviderFailure::Unauthorized(HttpFailure {
+            status: 401,
+            body: "invalid api key; check your billing settings".into(),
+            request_id: None,
+            retry_after_secs: None,
+            hint: None,
+        });
+        assert_eq!(verdict_for(&f401, false), Verdict::Neutral);
+
+        // 403 model disabled for your tier stays Neutral (not terminal Revoked).
+        let f403 = ProviderFailure::Unauthorized(HttpFailure {
+            status: 403,
+            body: "model disabled for your tier".into(),
+            request_id: None,
+            retry_after_secs: None,
+            hint: None,
+        });
+        assert_eq!(verdict_for(&f403, false), Verdict::Neutral);
+
+        // 403 API key disabled still marks Revoked.
+        let f403_key = ProviderFailure::Unauthorized(HttpFailure {
+            status: 403,
+            body: "api key disabled".into(),
+            request_id: None,
+            retry_after_secs: None,
+            hint: None,
+        });
+        assert_eq!(
+            verdict_for(&f403_key, false),
+            Verdict::Broken(Bench::Revoked)
+        );
     }
 }

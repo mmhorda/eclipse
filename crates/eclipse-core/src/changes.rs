@@ -53,9 +53,9 @@ impl Change {
         (!rows.is_empty()).then(|| Change::of(rows))
     }
 
-    /// The change a set of rows describes, or `None` when they describe none. The counts and the
-    /// label are always derived from the rows, never stored separately and never formatted by a
-    /// caller, so a replayed row cannot disagree with a live one about `+5 −3`.
+    /// Build a [`Change`] from `rows`, always deriving `added`, `removed`, and `label` from the
+    /// rows themselves so a replayed row cannot disagree with a live one about `+5 −3` (`#3158`).
+    /// Callers that treat empty rows as "no change" check `rows.is_empty()` before calling this.
     pub fn of(rows: Vec<Row>) -> Change {
         let (added, removed) = diff::change(&rows);
         Change {
@@ -67,36 +67,66 @@ impl Change {
     }
 }
 
-/// The change one call carries, or `None` when it carries none.
+/// Three-way result of inspecting a tool call for file changes (`#3158`).
 ///
-/// `patch` reads its own result. A `write_file` needs four answers: its arguments (the file the
-/// model wrote), whether the result was the success sentence at all, and the store's `before-copy`
-/// of that path. A write that did not succeed reports no rows: its result is the tool's complaint,
-/// not a file, and the path it names may well have been left exactly as it was.
+/// Keeps "no checkpoint store was available to know what the file looked like before `write_file`"
+/// (`Unknown`) distinct from "the call genuinely changed nothing" (`Unchanged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeLookup {
+    Changed(Change),
+    Unchanged,
+    Unknown,
+}
+
+/// Inspect one call for file changes without collapsing missing checkpoint state into "no change".
+pub fn lookup_change(
+    name: &str,
+    arguments: &str,
+    result: &str,
+    store: Option<&Checkpoints>,
+) -> ChangeLookup {
+    let rows = match name {
+        "write_file" => {
+            // The success sentence, which is also what the verdict reads: a failure is not a file
+            // and its path is not evidence of one.
+            if result.strip_prefix("wrote ").is_none() {
+                return ChangeLookup::Unchanged;
+            }
+            let Some(path) = written_path(arguments) else {
+                return ChangeLookup::Unchanged;
+            };
+            let before = match store {
+                Some(store) => store.before_write(Path::new(&path)),
+                None => return ChangeLookup::Unknown,
+            };
+            if matches!(before, Before::Unknown) {
+                return ChangeLookup::Unknown;
+            }
+            diff::of_write(arguments, &before)
+        }
+        _ => diff::of_tool(name, result),
+    };
+    if rows.is_empty() {
+        ChangeLookup::Unchanged
+    } else {
+        ChangeLookup::Changed(Change::of(rows))
+    }
+}
+
+/// The change one call carries, or `None` when it carries none or prior state is unknown.
+///
+/// Callers that need to distinguish "checkpoint store unavailable (`Before::Unknown`)" from "the
+/// call changed nothing" should call [`lookup_change`]; this helper collapses both into `None`.
 pub fn change(
     name: &str,
     arguments: &str,
     result: &str,
     store: Option<&Checkpoints>,
 ) -> Option<Change> {
-    let rows = match name {
-        "write_file" => {
-            // The success sentence, which is also what the verdict reads: a failure is not a file
-            // and its path is not evidence of one.
-            result.strip_prefix("wrote ")?;
-            let path = written_path(arguments)?;
-            let before = match store {
-                Some(store) => store.before_write(Path::new(&path)),
-                None => Before::Unknown,
-            };
-            diff::of_write(arguments, &before)
-        }
-        _ => diff::of_tool(name, result),
-    };
-    if rows.is_empty() {
-        return None;
+    match lookup_change(name, arguments, result, store) {
+        ChangeLookup::Changed(c) => Some(c),
+        ChangeLookup::Unchanged | ChangeLookup::Unknown => None,
     }
-    Some(Change::of(rows))
 }
 
 /// `arguments.path` of the call whose path it is, unparsed by the caller.
@@ -173,6 +203,19 @@ mod tests {
     /// answer is `Unknown` — no rows at all, rather than an all-additions drawing of a rewrite.
     #[test]
     fn a_write_with_no_store_claims_nothing() {
+        assert_eq!(
+            lookup_change(
+                "write_file",
+                r#"{"path":"a.md","content":"x\n"}"#,
+                "wrote `a.md` (1 line)",
+                None
+            ),
+            ChangeLookup::Unknown
+        );
+        assert_eq!(
+            lookup_change("read_file", "{}", "hello", None),
+            ChangeLookup::Unchanged
+        );
         assert!(change(
             "write_file",
             r#"{"path":"a.md","content":"x\n"}"#,
